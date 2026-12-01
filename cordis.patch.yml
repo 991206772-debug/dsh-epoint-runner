@@ -1,0 +1,3 @@
+- insert:
+    - id: f10-runner
+      name: '@local/dsh-f10-runner'

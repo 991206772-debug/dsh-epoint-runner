@@ -1,0 +1,3857 @@
+window.__ModuleLoader__.load({
+  id: '@local/dsh-f10-runner',
+  factory(require) {
+    const React = require('react')
+    const h = React.createElement
+    const { useEffect, useMemo, useRef, useState } = React
+    const API = '/api/f10-runner'
+    const PREFS_KEY = 'f10_runner_prefs_v1'
+
+    const states = {
+      idle: '尚未启动',
+      starting: '正在启动',
+      'waiting-debugger': '等待调试器',
+      running: '运行中',
+      stopping: '正在停止',
+      stopped: '已停止',
+      failed: '失败',
+    }
+
+    const frameworkLabels = {
+      f10: 'F10',
+      f9: 'F9',
+      frontend: '前端',
+    }
+
+    const ICONS = {
+      play: 'M7 5.5 18.5 12 7 18.5z',
+      debug: 'M5 8l4 4-4 4M11 16h8',
+      restart: 'M20 12a8 8 0 1 1-2.3-5.7M20 4v5h-5',
+      stop: 'M6.5 6.5h11v11h-11z',
+      search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM16 16l4 4',
+      copy: 'M9 9h10v10H9zM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1',
+      link: 'M9 12h6M7 8H6a4 4 0 0 0 0 8h1M17 8h1a4 4 0 0 1 0 8h-1',
+      external: 'M14 5h5v5M10 14 19 5M19 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5',
+      refresh: 'M4 12a8 8 0 0 1 14.9-4M20 4v5h-5M20 12a8 8 0 0 1-14.9 4M4 20v-5h5',
+      trash: 'M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3',
+      db: 'M12 4c4.4 0 8 1.3 8 3s-3.6 3-8 3-8-1.3-8-3 3.6-3 8-3zM4 7v5c0 1.7 3.6 3 8 3s8-1.3 8-3V7M4 12v5c0 1.7 3.6 3 8 3s8-1.3 8-3v-5',
+      eye: 'M2 12s3.5-6 10-6 10 6 10 6-3.5 6-10 6-10-6-10-6zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z',
+      save: 'M5 4h11l3 3v13H5zM8 4v5h7V4M8 20v-6h8v6',
+      web: 'M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18zM3.6 9h16.8M3.6 15h16.8M12 3a13 13 0 0 1 0 18M12 3a13 13 0 0 0 0 18',
+      bolt: 'M13 2 4 14h7l-1 8 9-12h-7z',
+      download: 'M12 4v11M7.5 11.5 12 16l4.5-4.5M5 20h14',
+      folder: 'M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z',
+      chevron: 'm9 6 6 6-6 6',
+      plus: 'M12 5v14M5 12h14',
+      close: 'M6 6l12 12M18 6 6 18',
+      back: 'M15 18l-6-6 6-6',
+      pause: 'M8 5v14M16 5v14',
+      stepOver: 'M5 14a7 7 0 0 1 13-3M15 7l4 4-4 1M4 18h16',
+      stepInto: 'M12 4v11M8 11l4 4 4-4M5 19h14',
+      stepOut: 'M12 15V4M8 8l4-4 4 4M5 19h14',
+      fold: 'M7 4l5 5 5-5M7 20l5-5 5 5',
+      unfold: 'M7 9l5-5 5 5M7 15l5 5 5-5',
+      panelLeft: 'M4 4h16a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1zM9 4v16',
+      pkg: 'M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3zM12 12l8-4.5M12 12v9M12 12L4 7.5',
+      settings: 'M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM19.4 15a1.6 1.6 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.6 1.6 0 0 0-1.8-.3 1.6 1.6 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.6 1.6 0 0 0-1-1.5 1.6 1.6 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.6 1.6 0 0 0 .3-1.8 1.6 1.6 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.6 1.6 0 0 0 1.5-1 1.6 1.6 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.6 1.6 0 0 0 1.8.3h.1a1.6 1.6 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.6 1.6 0 0 0 1 1.5 1.6 1.6 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.6 1.6 0 0 0-.3 1.8v.1a1.6 1.6 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.6 1.6 0 0 0-1.5 1z',
+    }
+
+    const css = [
+      '.f10-panel{--f10-ink:var(--dsw-alias-fg-default,#e9f0f5);--f10-faint:var(--dsw-alias-fg-muted,#93a6b4);--f10-surface:var(--dsw-alias-bg-layer-1,#1d252c);--f10-raised:var(--dsw-alias-bg-layer-2,#26303a);--f10-line:var(--dsw-alias-border-default,#3a4853);--f10-accent:#37b6bb;--f10-accent-soft:rgba(55,182,187,.14);--f10-ok:#48c68f;--f10-warn:#e2ac57;--f10-bad:#ef7070;position:relative;display:flex;flex-direction:column;box-sizing:border-box;width:100%;height:100%;min-height:0;overflow:hidden;color:var(--f10-ink);background:var(--f10-surface);font:13px/1.45 "Segoe UI","Microsoft YaHei",sans-serif}',
+      '.f10-panel *{box-sizing:border-box}',
+      '.f10-panel :is(button,a,select,input,textarea):focus-visible{outline:2px solid var(--f10-accent);outline-offset:1px}',
+      '.f10-panel svg{width:14px;height:14px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex:none}',
+      '.f10-shell{display:grid;grid-template-columns:312px minmax(0,1fr);flex:1 1 auto;min-height:0;overflow:hidden}',
+      '.f10-shell--single{grid-template-columns:minmax(0,1fr)}',
+      '.f10-sidebar{display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--f10-line);background:var(--f10-raised)}',
+      '.f10-side-head{padding:10px 10px 9px;border-bottom:1px solid var(--f10-line);display:flex;flex-direction:column;gap:7px;flex:0 0 auto}',
+      '.f10-side-title-row{display:flex;align-items:center;justify-content:space-between;gap:8px;min-width:0}',
+      '.f10-brand{display:flex;align-items:center;gap:7px;min-width:0}',
+      '.f10-mark{flex:none;width:24px;height:24px;border-radius:6px;display:grid;place-items:center;background:linear-gradient(135deg,#1c767c,#3bbdc2);color:#fff;font:700 10px Consolas,monospace}',
+      '.f10-side-title{font-size:13.5px;font-weight:700;white-space:nowrap}',
+      '.f10-side-tools{display:flex;align-items:center;gap:5px;flex-wrap:wrap;width:100%}',
+      '.f10-side-tools-right{margin-left:auto;display:inline-flex;align-items:center;gap:4px}',
+      ".f10-badge{display:inline-flex;align-items:center;gap:4px;padding:1px 6px;border-radius:999px;font:600 11px Consolas,\"Microsoft YaHei\",sans-serif;border:1px solid var(--f10-line);background:var(--f10-surface);color:var(--f10-faint);white-space:nowrap;flex:none}",
+      '.f10-badge--ok{border-color:rgba(72,198,143,.4);background:rgba(72,198,143,.12);color:var(--f10-ok)}',
+      '.f10-badge--warn{border-color:rgba(226,172,87,.4);background:rgba(226,172,87,.12);color:var(--f10-warn)}',
+      '.f10-badge--accent{border-color:rgba(55,182,187,.45);background:var(--f10-accent-soft);color:var(--f10-accent)}',
+      '.f10-badge--f9{border-color:rgba(130,170,255,.45);background:rgba(130,170,255,.12);color:#9dc0ff}',
+      '.f10-badge--f10{border-color:rgba(55,182,187,.45);background:var(--f10-accent-soft);color:var(--f10-accent)}',
+      '.f10-badge--fe{border-color:rgba(72,198,143,.45);background:rgba(72,198,143,.12);color:var(--f10-ok)}',
+      '.f10-pills{display:flex;gap:6px}',
+      '.f10-pill{flex:1 1 0;min-height:27px;padding:2px 8px;border-radius:6px;border:1px solid var(--f10-line);background:var(--f10-surface);color:var(--f10-faint);font:inherit;font-size:11.5px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:5px}',
+      '.f10-pill[aria-pressed=true]{border-color:var(--f10-accent);background:var(--f10-accent-soft);color:var(--f10-ink)}',
+      '.f10-panel :is(select,input[type=text],input[type=password],input[type=number],input[type=search]){min-height:29px;width:100%;border:1px solid var(--f10-line);border-radius:6px;background:var(--f10-surface);color:var(--f10-ink);padding:4px 8px;font:inherit;font-size:12px}',
+      '.f10-panel select{cursor:pointer}',
+      '.f10-panel :is(select,input,textarea):disabled{cursor:default;opacity:.55}',
+      '.f10-search{position:relative;width:100%}',
+      '.f10-search svg{position:absolute;left:9px;top:50%;transform:translateY(-50%);width:13px;height:13px;stroke:var(--f10-faint);pointer-events:none}',
+      '.f10-panel .f10-search input{padding-left:28px}',
+      '.f10-list{flex:1 1 auto;min-height:0;overflow:auto;padding:6px;display:flex;flex-direction:column;gap:4px}',
+      '.f10-folder-box{border:1px solid rgba(255,255,255,.06);border-radius:7px;background:rgba(255,255,255,.015);overflow:hidden;flex:none;transition:border-color .15s,background .15s}',
+      '.f10-folder-box:hover{border-color:rgba(55,182,187,.35)}',
+      '.f10-folder-box[data-selected=true]{border-color:var(--f10-accent);background:rgba(55,182,187,.07)}',
+      '.f10-folder-head{display:flex;align-items:center;justify-content:space-between;gap:4px;padding:5px 6px;background:rgba(255,255,255,.025)}',
+      '.f10-folder-caret{border:0;background:transparent;color:var(--f10-faint);width:20px;height:20px;padding:0;border-radius:4px;display:grid;place-items:center;cursor:pointer;flex:none}',
+      '.f10-folder-caret:hover{background:var(--f10-raised);color:var(--f10-ink)}',
+      '.f10-folder-caret svg{transition:transform .15s}',
+      '.f10-folder-caret[data-open=true] svg{transform:rotate(90deg)}',
+      '.f10-folder-main{border:0;background:transparent;color:inherit;font:inherit;display:flex;align-items:center;gap:6px;min-width:0;flex:1 1 auto;text-align:left;cursor:pointer;padding:2px 3px;border-radius:4px}',
+      '.f10-folder-main svg{color:var(--f10-accent);opacity:.9}',
+      '.f10-folder-main:hover{color:var(--f10-accent)}',
+      '.f10-folder-name{font-size:12.5px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}',
+      '.f10-folder-count{font-size:11px;color:var(--f10-faint);white-space:nowrap;flex:none}',
+      '.f10-folder-actions{display:flex;align-items:center;gap:3px;flex:none}',
+      '.f10-folder-apps{margin:2px 5px 5px 15px;padding-left:10px;border-left:1px solid rgba(147,166,180,.28);display:flex;flex-direction:column;gap:2px}',
+      '.f10-item{border:0;border-radius:5px;background:transparent;padding:5px 7px;cursor:pointer;display:flex;flex-direction:column;gap:2px;transition:background .15s,box-shadow .15s;text-align:left;width:100%;color:inherit;font:inherit;flex:none}',
+      '.f10-item:hover{background:rgba(255,255,255,.055)}',
+      '.f10-item[data-selected=true]{background:rgba(55,182,187,.15);box-shadow:inset 0 0 0 1px rgba(55,182,187,.48)}',
+      '.f10-item-top{display:flex;align-items:center;justify-content:space-between;gap:5px}',
+      '.f10-item-title{display:flex;align-items:center;gap:5px;min-width:0;flex:1 1 auto}',
+      '.f10-item-name{font-size:12.5px;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}',
+      '.f10-item-right{display:inline-flex;align-items:center;gap:4px;flex:none}',
+      '.f10-item-port{font:11px Consolas,monospace;color:var(--f10-faint)}',
+      '.f10-item-sub{display:flex;align-items:center;gap:6px;padding-left:12px;font-size:11px;color:var(--f10-faint);min-width:0}',
+      '.f10-item-state{flex:none;font-weight:600}',
+      '.f10-item-state--bad{color:var(--f10-bad)}',
+      '.f10-item-state--warn{color:var(--f10-warn)}',
+      '.f10-item-state--accent{color:var(--f10-accent)}',
+      '.f10-item-subpath{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}',
+      '.f10-dot{width:7px;height:7px;border-radius:50%;background:var(--f10-faint);flex:none}',
+      '.f10-dot[data-state=running]{background:var(--f10-ok)}',
+      '.f10-dot[data-state=failed]{background:var(--f10-bad)}',
+      '.f10-dot:is([data-state=starting],[data-state=waiting-debugger],[data-state=stopping]){background:var(--f10-warn)}',
+      '.f10-mini-btn{min-height:21px;padding:1px 6px;border-radius:5px;border:1px solid var(--f10-line);background:var(--f10-raised);color:var(--f10-ink);font:inherit;font-size:11px;font-weight:600;cursor:pointer;flex:none;text-decoration:none;display:inline-flex;align-items:center;justify-content:center}',
+      '.f10-mini-btn--start{border-color:rgba(55,182,187,.5);color:var(--f10-accent)}',
+      '.f10-mini-btn--stop{border-color:rgba(239,112,112,.5);color:var(--f10-bad)}',
+      '.f10-mini-btn--visit{border-color:rgba(72,198,143,.55);background:rgba(72,198,143,.15);color:var(--f10-ok)}',
+      '.f10-mini-btn--ghost{border-color:transparent;background:transparent;color:var(--f10-faint);padding:1px 4px}',
+      '.f10-mini-btn--ghost:hover{color:var(--f10-ink);background:var(--f10-raised)}',
+      '.f10-hover-x{opacity:0;pointer-events:none;transition:opacity .12s,color .12s,background .12s}',
+      '.f10-folder-head:hover .f10-hover-x,.f10-folder-head:focus-within .f10-hover-x,.f10-item:hover .f10-hover-x,.f10-item:focus-within .f10-hover-x{opacity:.85;pointer-events:auto}',
+      '.f10-hover-x:hover{opacity:1;color:var(--f10-bad);background:rgba(239,112,112,.14)}',
+      '@media (hover:none){.f10-hover-x{opacity:.75;pointer-events:auto}}',
+      '.f10-side-undo{flex:0 0 auto;border-top:1px solid rgba(55,182,187,.45);background:rgba(55,182,187,.11);padding:7px 9px;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px}',
+      '.f10-side-undo-text{min-width:0;flex:1 1 auto}',
+      '.f10-side-undo-title{font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--f10-ink)}',
+      '.f10-side-undo-sub{font-size:11px;color:var(--f10-faint)}',
+      '.f10-mini-btn:disabled{opacity:.42;cursor:default}',
+      '.f10-main{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden}',
+      '.f10-head{padding:12px 16px;border-bottom:1px solid var(--f10-line);background:var(--f10-surface);display:flex;flex-direction:column;gap:8px;flex:0 0 auto}',
+      '.f10-head-row{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}',
+      '.f10-head-info{min-width:0;flex:1 1 240px}',
+      '.f10-head-title{display:flex;align-items:center;gap:7px;flex-wrap:wrap}',
+      '.f10-head-title h2{margin:0;font-size:15.5px;font-weight:700;letter-spacing:-.01em}',
+      '.f10-path{margin-top:2px;font:11.5px/1.35 Consolas,"Microsoft YaHei",monospace;color:var(--f10-faint);overflow-wrap:anywhere}',
+      '.f10-status{display:inline-flex;align-items:center;gap:6px;padding:2px 9px;border-radius:999px;border:1px solid var(--f10-line);background:var(--f10-raised);font-size:11.5px;font-weight:600;white-space:nowrap}',
+      '.f10-head-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}',
+      '.f10-btn{min-height:29px;border:1px solid var(--f10-line);border-radius:6px;background:var(--f10-raised);color:var(--f10-ink);padding:4px 10px;font:inherit;font-size:12px;font-weight:600;display:inline-flex;align-items:center;justify-content:center;gap:5px;cursor:pointer;text-decoration:none;transition:background .15s,border-color .15s}',
+      '.f10-btn:hover:not(:disabled){border-color:var(--f10-accent);background:var(--f10-accent-soft)}',
+      '.f10-btn:disabled{opacity:.42;cursor:default}',
+      '.f10-btn--primary{background:var(--f10-accent);border-color:var(--f10-accent);color:#06282b}',
+      '.f10-btn--primary:hover:not(:disabled){background:#4acace;border-color:#4acace;color:#06282b}',
+      '.f10-btn--success{background:var(--f10-ok);border-color:var(--f10-ok);color:#06281b}',
+      '.f10-btn--success:hover:not(:disabled){background:#5ad69f;border-color:#5ad69f;color:#06281b}',
+      '.f10-btn--danger{color:var(--f10-bad)}',
+      '.f10-btn--danger:hover:not(:disabled){border-color:var(--f10-bad);background:rgba(239,112,112,.12)}',
+      '.f10-btn--sm{min-height:25px;padding:2px 8px;font-size:11.5px}',
+      '.f10-subbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px}',
+      '.f10-inline-field{display:inline-flex;align-items:center;gap:6px}',
+      '.f10-inline-field label{font-size:11.5px;color:var(--f10-faint);white-space:nowrap}',
+      '.f10-inline-field select{width:auto;min-width:130px;min-height:27px;padding:2px 7px}',
+      '.f10-chips{display:flex;align-items:center;gap:6px;flex-wrap:wrap}',
+      '.f10-chip{display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:6px;border:1px solid var(--f10-line);background:var(--f10-raised);font:11.5px Consolas,"Microsoft YaHei",monospace;color:var(--f10-ink);max-width:100%;overflow-wrap:anywhere}',
+      '.f10-link{color:var(--f10-accent);text-decoration:none;display:inline-flex;align-items:center;gap:4px}',
+      '.f10-link:hover{text-decoration:underline}',
+      '.f10-notice{padding:7px 10px;border-radius:6px;border:1px solid rgba(226,172,87,.35);background:rgba(226,172,87,.09);font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;overflow-wrap:anywhere}',
+      '.f10-notice--info{border-color:rgba(55,182,187,.35);background:rgba(55,182,187,.08);color:var(--f10-faint)}',
+      '.f10-notice--error{border-color:rgba(239,112,112,.45);background:rgba(239,112,112,.11);color:#ffc2c2}',
+      '.f10-notice--ok{border-color:rgba(72,198,143,.45);background:rgba(72,198,143,.1)}',
+      '.f10-tabs{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 16px;border-bottom:1px solid var(--f10-line);background:var(--f10-raised);flex:0 0 auto}',
+      '.f10-tab-list{display:flex;gap:4px}',
+      '.f10-tab{position:relative;padding:9px 12px;border:0;background:transparent;color:var(--f10-faint);font:inherit;font-size:12.5px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;gap:6px}',
+      '.f10-tab[aria-selected=true]{color:var(--f10-ink)}',
+      '.f10-tab[aria-selected=true]::after{content:"";position:absolute;left:8px;right:8px;bottom:0;height:2px;background:var(--f10-accent);border-radius:2px}',
+      '.f10-dirty-dot{width:6px;height:6px;border-radius:50%;background:var(--f10-warn)}',
+      '.f10-body{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;padding:12px 16px;overflow:hidden}',
+      '.f10-body--scroll{overflow:auto;gap:12px}',
+      '.f10-log-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;flex:0 0 auto}',
+      '.f10-log-search{flex:1 1 150px;min-width:120px}',
+      '.f10-toggle{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--f10-faint);white-space:nowrap;cursor:pointer}',
+      '.f10-toggle input{accent-color:var(--f10-accent);width:13px;height:13px;margin:0}',
+      '.f10-count{font:11.5px Consolas,monospace;color:var(--f10-faint);margin-left:auto}',
+      '.f10-console{flex:1 1 auto;min-height:180px;overflow:auto;border:1px solid #2c3d48;border-radius:8px;background:#111c24;color:#d3e2ea;padding:10px 12px;font:12px/1.6 "Cascadia Code",Consolas,"Microsoft YaHei",monospace;white-space:pre-wrap;overflow-wrap:anywhere}',
+      '.f10-console::-webkit-scrollbar,.f10-list::-webkit-scrollbar,.f10-body--scroll::-webkit-scrollbar,.f10-events-list::-webkit-scrollbar{width:8px;height:8px}',
+      '.f10-console::-webkit-scrollbar-thumb,.f10-list::-webkit-scrollbar-thumb,.f10-body--scroll::-webkit-scrollbar-thumb,.f10-events-list::-webkit-scrollbar-thumb{background:#38505d;border-radius:4px}',
+      '.f10-log-line{padding:1px 0}',
+      '.f10-log-error{color:#ff9e96}',
+      '.f10-log-warn{color:#f4cc86}',
+      '.f10-log-accent{color:#7fd2d6}',
+      '.f10-empty{color:#7f95a3;font-style:italic}',
+      '.f10-cfg-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:9px 12px;border:1px solid var(--f10-line);border-radius:8px;background:var(--f10-raised);flex:0 0 auto}',
+      '.f10-cfg-card{border:1px solid var(--f10-line);border-radius:8px;background:var(--f10-raised);padding:12px;display:flex;flex-direction:column;gap:10px}',
+      '.f10-cfg-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}',
+      '.f10-cfg-title{font-size:12.5px;font-weight:700;display:inline-flex;align-items:center;gap:6px}',
+      '.f10-cfg-sub{font:11.5px Consolas,monospace;color:var(--f10-faint)}',
+      '.f10-form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px}',
+      '.f10-field{display:flex;flex-direction:column;gap:4px;min-width:0}',
+      '.f10-field--full{grid-column:1 / -1}',
+      '.f10-field-label{font-size:11.5px;color:var(--f10-faint);display:flex;align-items:center;justify-content:space-between;gap:6px}',
+      '.f10-input-group{display:flex;gap:6px;align-items:center}',
+      '.f10-input-group input{flex:1 1 auto;min-width:0}',
+      '.f10-editor{flex:1 1 auto;min-height:260px;width:100%;resize:none;border:1px solid #2c3d48;border-radius:8px;background:#111c24;color:#d3e2ea;padding:12px;font:12px/1.6 "Cascadia Code",Consolas,"Microsoft YaHei",monospace;tab-size:4}',
+      '.f10-empty-panel{margin:auto;max-width:480px;border:1px solid var(--f10-line);border-radius:10px;background:var(--f10-raised);padding:18px;display:flex;flex-direction:column;gap:10px}',
+      '.f10-ov-card{border:1px solid var(--f10-line);border-radius:8px;background:var(--f10-raised);padding:11px 13px;display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap}',
+      '.f10-ov-card:hover{border-color:rgba(55,182,187,.5)}',
+      '.f10-ov-info{min-width:0;flex:1 1 260px;display:flex;flex-direction:column;gap:6px}',
+      '.f10-ov-title{display:flex;align-items:center;gap:7px;flex-wrap:wrap}',
+      '.f10-ov-name{border:0;background:transparent;color:var(--f10-ink);font:inherit;font-size:13.5px;font-weight:700;padding:0;cursor:pointer;text-align:left}',
+      '.f10-ov-name:hover{color:var(--f10-accent);text-decoration:underline}',
+      '.f10-ov-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;flex:none}',
+      '.f10-events-card{border:1px solid var(--f10-line);border-radius:8px;background:var(--f10-raised);overflow:hidden}',
+      '.f10-events-head{padding:8px 12px;border-bottom:1px solid var(--f10-line);display:flex;align-items:center;justify-content:space-between;gap:8px}',
+      '.f10-events-list{max-height:220px;overflow:auto;padding:8px 12px;display:flex;flex-direction:column;gap:5px;font:12px Consolas,"Microsoft YaHei",monospace}',
+      '.f10-event-row{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;padding:3px 0;border-bottom:1px solid rgba(255,255,255,.04)}',
+      '.f10-event-row:last-child{border-bottom:0}',
+      '.f10-toast{position:absolute;bottom:14px;right:16px;z-index:30;max-width:420px;border:1px solid var(--f10-accent);border-radius:8px;background:var(--f10-raised);box-shadow:0 8px 24px rgba(0,0,0,.38);padding:10px 12px;display:flex;flex-direction:column;gap:7px;font-size:12px}',
+      '.f10-modal-backdrop{position:absolute;inset:0;z-index:40;background:rgba(10,16,20,.65);backdrop-filter:blur(2px);display:flex;align-items:center;justify-content:center;padding:16px}',
+      '.f10-modal{width:100%;max-width:560px;max-height:85vh;display:flex;flex-direction:column;border:1px solid var(--f10-line);border-radius:10px;background:var(--f10-surface);box-shadow:0 12px 36px rgba(0,0,0,.45);overflow:hidden}',
+      '.f10-modal--wide{max-width:740px}',
+      '.f10-env-hint{font:11px/1.4 Consolas,"Microsoft YaHei",monospace;color:var(--f10-faint);overflow-wrap:anywhere}',
+      '.f10-env-hint--warn{color:var(--f10-warn)}',
+      '.f10-env-hint--err{color:var(--f10-bad)}',
+      '.f10-env-field--warn input,.f10-env-field--focus input{border-color:var(--f10-warn);box-shadow:0 0 0 1px rgba(226,172,87,.35)}',
+      '.f10-env-alert{border:1px solid rgba(226,172,87,.5);border-radius:8px;background:rgba(226,172,87,.1);padding:10px 12px;display:flex;flex-direction:column;gap:7px}',
+      '.f10-env-alert-title{font-size:12.5px;font-weight:700;color:var(--f10-warn);display:flex;align-items:center;justify-content:space-between;gap:8px}',
+      '.f10-env-alert-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:12px;padding:4px 8px;border-radius:6px;background:rgba(0,0,0,.18)}',
+      '.f10-modal-head{padding:11px 14px;border-bottom:1px solid var(--f10-line);display:flex;align-items:center;justify-content:space-between;gap:8px;flex:0 0 auto}',
+      '.f10-modal-head h3{margin:0;font-size:14px;font-weight:700}',
+      '.f10-modal-body{padding:14px;overflow:auto;display:flex;flex-direction:column;gap:12px;flex:1 1 auto;min-height:0}',
+      '.f10-modal-foot{padding:10px 14px;border-top:1px solid var(--f10-line);display:flex;align-items:center;justify-content:flex-end;gap:8px;flex:0 0 auto}',
+      '.f10-clean-list{border:1px solid var(--f10-line);border-radius:8px;overflow:hidden}',
+      '.f10-side-subhead{padding:9px 10px 8px;border-bottom:1px solid var(--f10-line);display:flex;flex-direction:column;gap:7px;flex:0 0 auto;background:rgba(255,255,255,.02)}',
+      '.f10-side-subback{display:flex;align-items:center;justify-content:space-between;gap:6px}',
+      '.f10-dbg-topbar{padding:7px 12px;border-bottom:1px solid var(--f10-line);background:var(--f10-raised);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;flex:0 0 auto}',
+      '.f10-dbg-topbar-left{display:flex;align-items:center;gap:7px;min-width:0;flex:1 1 220px;flex-wrap:wrap}',
+      '.f10-dbg-topbar-title{font-size:13.5px;font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.f10-dbg-wrap{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;gap:6px;padding:8px 10px;overflow:hidden}',
+      '.f10-dbg-editor{flex:1 1 auto;min-height:160px;display:flex;flex-direction:column;min-width:0;border:1px solid var(--f10-line);border-radius:8px;background:var(--f10-raised);overflow:hidden}',
+      '.f10-dbg-pane{display:flex;flex-direction:column;min-width:0;min-height:0;border:1px solid var(--f10-line);border-radius:8px;background:var(--f10-raised);overflow:hidden}',
+      '.f10-dbg-pane-head{padding:6px 10px;border-bottom:1px solid var(--f10-line);display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;font-weight:700;flex:0 0 auto;background:rgba(255,255,255,.02)}',
+      '.f10-dbg-head-left{display:flex;align-items:center;gap:6px;min-width:0;flex:1 1 auto}',
+      '.f10-dbg-crumb{display:flex;align-items:center;gap:5px;min-width:0;overflow:hidden;font-weight:600;color:var(--f10-faint);font-size:12px}',
+      '.f10-dbg-crumb strong{color:var(--f10-ink);font-weight:700;white-space:nowrap}',
+      '.f10-dbg-crumb span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.f10-dbg-find{display:flex;align-items:center;gap:4px;flex:none}',
+      '.f10-dbg-find input{min-height:24px;height:24px;width:165px;padding:2px 7px;font-size:11.5px}',
+      '.f10-dbg-tree{flex:1 1 auto;min-height:0;overflow:auto;padding:5px;display:flex;flex-direction:column;gap:1px}',
+      '.f10-dbg-tree-row{border:0;border-radius:5px;background:transparent;color:var(--f10-ink);font:inherit;font-size:12px;padding:3.5px 6px;text-align:left;cursor:pointer;display:flex;align-items:center;gap:5px;width:100%;min-width:0;flex:none}',
+      '.f10-dbg-tree-row:hover{background:rgba(255,255,255,.055)}',
+      '.f10-dbg-tree-row[data-selected=true]{background:rgba(55,182,187,.16);color:#fff;box-shadow:inset 0 0 0 1px rgba(55,182,187,.45)}',
+      '.f10-dbg-tree-row[data-empty=true]{opacity:.52}',
+      '.f10-dbg-tree-caret{transition:transform .12s;color:var(--f10-faint)}',
+      '.f10-dbg-tree-caret[data-open=true]{transform:rotate(90deg)}',
+      '.f10-dbg-tree-group{margin-left:10px;padding-left:8px;border-left:1px solid rgba(147,166,180,.24);display:flex;flex-direction:column;gap:1px}',
+      '.f10-dbg-tree-label{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;flex:1 1 auto}',
+      '.f10-dbg-tree-sub{font:10.5px Consolas,monospace;color:var(--f10-faint);max-width:96px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:none}',
+      '.f10-dbg-tree-cnt{font:10.5px Consolas,monospace;color:var(--f10-faint);flex:none}',
+      '.f10-dbg-tree-c{width:14px;height:14px;border-radius:50%;display:inline-grid;place-items:center;font:700 9.5px Consolas,monospace;background:rgba(79,144,232,.18);color:#7cb7ff;border:1px solid rgba(124,183,255,.35);flex:none}',
+      '.f10-dbg-tree-bp{width:6px;height:6px;border-radius:50%;background:#ef7070;flex:none}',
+      '.f10-dbg-code{flex:1 1 auto;min-height:0;overflow:auto;background:#111c24;color:#d3e2ea;font:12.5px/1.6 "Cascadia Code",Consolas,"Microsoft YaHei",monospace;padding:6px 0}',
+      '.f10-dbg-line{display:flex;align-items:stretch;min-height:20px;padding:0 12px 0 0;cursor:pointer;border-left:3px solid transparent;min-width:max-content}',
+      '.f10-dbg-line:hover{background:rgba(55,182,187,.09)}',
+      '.f10-dbg-line--bp{background:rgba(239,112,112,.11)}',
+      '.f10-dbg-line--paused{background:rgba(226,172,87,.2);border-left-color:var(--f10-warn)}',
+      '.f10-dbg-line--find{background:rgba(55,182,187,.14)}',
+      '.f10-dbg-gutter{width:54px;flex:none;display:inline-flex;align-items:center;justify-content:flex-end;gap:5px;padding-right:8px;color:#688291;user-select:none;border-right:1px solid #22323d;position:sticky;left:0;background:#111c24}',
+      '.f10-dbg-line:hover .f10-dbg-gutter{background:#152530}',
+      '.f10-dbg-line--paused .f10-dbg-gutter{background:#2d2a1b;color:#f4cc86;font-weight:700}',
+      '.f10-dbg-bp-dot{width:8px;height:8px;border-radius:50%;background:transparent;flex:none}',
+      '.f10-dbg-line--bp .f10-dbg-bp-dot{background:#ef7070;box-shadow:0 0 0 2px rgba(239,112,112,.25)}',
+      '.f10-dbg-src{flex:1 1 auto;padding-left:12px;white-space:pre;overflow-wrap:normal}',
+      '.f10-j-kw{color:#c792ea;font-weight:600}',
+      '.f10-j-ann{color:#e2ac57}',
+      '.f10-j-str{color:#8bd696}',
+      '.f10-j-com{color:#6a8795;font-style:italic}',
+      '.f10-j-num{color:#f78c6c}',
+      '.f10-dbg-mark{background:rgba(226,172,87,.38);color:#fff;border-radius:2px;padding:0 1px}',
+      '.f10-dbg-bottom{flex:0 0 220px;min-height:0;border:1px solid var(--f10-line);border-radius:8px;background:var(--f10-raised);display:flex;flex-direction:column;overflow:hidden}',
+      '.f10-dbg-bottom--collapsed{flex:0 0 auto}',
+      '.f10-dbg-toolhead{padding:5px 8px;border-bottom:1px solid var(--f10-line);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;background:rgba(255,255,255,.02);flex:0 0 auto}',
+      '.f10-dbg-bottom--collapsed .f10-dbg-toolhead{border-bottom:0}',
+      '.f10-dbg-actions{display:flex;align-items:center;gap:5px;flex-wrap:wrap}',
+      '.f10-dbg-subtabs{display:inline-flex;align-items:center;gap:3px;padding:2px;border-radius:6px;background:var(--f10-surface);border:1px solid var(--f10-line)}',
+      '.f10-dbg-subtab{border:0;border-radius:4px;background:transparent;color:var(--f10-faint);font:inherit;font-size:11.5px;font-weight:600;padding:2px 8px;cursor:pointer;display:inline-flex;align-items:center;gap:5px;white-space:nowrap}',
+      '.f10-dbg-subtab[aria-selected=true]{background:var(--f10-accent-soft);color:var(--f10-ink)}',
+      '.f10-dbg-bottom-body{flex:1 1 auto;min-height:0;overflow:hidden;display:flex;flex-direction:column}',
+      '.f10-dbg-split{flex:1 1 auto;min-height:0;display:grid;grid-template-columns:minmax(220px,38%) minmax(0,1fr);overflow:hidden}',
+      '.f10-dbg-col{display:flex;flex-direction:column;min-width:0;min-height:0;overflow:hidden}',
+      '.f10-dbg-col:first-child{border-right:1px solid var(--f10-line)}',
+      '.f10-dbg-col-head{padding:5px 9px;border-bottom:1px solid var(--f10-line);font-size:11.5px;font-weight:700;color:var(--f10-faint);display:flex;align-items:center;justify-content:space-between;gap:8px;flex:0 0 auto;background:var(--f10-surface)}',
+      '.f10-dbg-col-head span{white-space:nowrap}',
+      '.f10-dbg-scroll{flex:1 1 auto;min-height:0;overflow:auto;padding:6px 8px;display:flex;flex-direction:column;gap:4px;font:11.5px/1.45 Consolas,"Microsoft YaHei",monospace}',
+      '.f10-dbg-row-btn{border:0;background:transparent;color:var(--f10-ink);font:inherit;text-align:left;padding:3px 6px;border-radius:4px;cursor:pointer;display:flex;align-items:center;justify-content:space-between;gap:6px;width:100%}',
+      '.f10-dbg-row-btn:hover{background:var(--f10-accent-soft)}',
+      '.f10-dbg-kv{display:flex;align-items:flex-start;justify-content:space-between;gap:8px;padding:2px 0;border-bottom:1px solid rgba(255,255,255,.04);overflow-wrap:anywhere}',
+      '.f10-dbg-kv:last-child{border-bottom:0}',
+      '.f10-dbg-k{color:#7fd2d6;font-weight:600;flex:none}',
+      '.f10-dbg-v{color:#d3e2ea;text-align:right;word-break:break-all}',
+      '.f10-dbg-tree::-webkit-scrollbar,.f10-dbg-code::-webkit-scrollbar,.f10-dbg-scroll::-webkit-scrollbar{width:7px;height:7px}',
+      '.f10-dbg-tree::-webkit-scrollbar-thumb,.f10-dbg-code::-webkit-scrollbar-thumb,.f10-dbg-scroll::-webkit-scrollbar-thumb{background:#38505d;border-radius:4px}',
+      '@media (max-width:860px){.f10-dbg-split{grid-template-columns:1fr}.f10-dbg-col:first-child{border-right:0;border-bottom:1px solid var(--f10-line)}.f10-dbg-bottom{flex:0 0 260px}}',
+      '.f10-clean-row{padding:8px 10px;border-bottom:1px solid var(--f10-line);display:flex;align-items:center;justify-content:space-between;gap:10px;background:var(--f10-raised)}',
+      '.f10-clean-row:last-child{border-bottom:0}',
+      '.f10-mobile-bar{display:none;padding:8px 12px;border-bottom:1px solid var(--f10-line);background:var(--f10-raised);align-items:center;justify-content:space-between;gap:8px;flex:0 0 auto}',
+      '@media(max-width:860px){.f10-shell{grid-template-columns:minmax(0,1fr)}.f10-mobile-bar{display:flex}.f10-sidebar{display:none}.f10-sidebar[data-open=true]{display:flex;max-height:48vh;border-right:0;border-bottom:1px solid var(--f10-line)}.f10-head{padding:10px 12px}.f10-body{padding:10px 12px}.f10-tabs{padding:0 12px}}',
+    ].join('\n')
+
+    function icon(name) {
+      const path = ICONS[name]
+      return path ? h('svg', { viewBox: '0 0 24 24', 'aria-hidden': true }, h('path', { d: path })) : null
+    }
+
+    function readPrefs() {
+      try {
+        if (typeof localStorage === 'undefined') return {}
+        return JSON.parse(localStorage.getItem(PREFS_KEY) || '{}') || {}
+      } catch {
+        return {}
+      }
+    }
+
+    function writePrefs(patch) {
+      try {
+        if (typeof localStorage === 'undefined') return
+        const next = { ...readPrefs(), ...patch }
+        localStorage.setItem(PREFS_KEY, JSON.stringify(next))
+      } catch {
+        // ignore storage failures
+      }
+    }
+
+    async function json(path, options) {
+      const response = await fetch(API + path, options)
+      const text = await response.text()
+      let body = null
+      try {
+        body = text ? JSON.parse(text) : null
+      } catch {
+        const detail = text.trim().slice(0, 120) || '响应非 JSON'
+        throw new Error(`接口请求失败（HTTP ${response.status}：${detail}），若刚更新插件请重启 DSH`)
+      }
+      if (!response.ok) throw new Error(body?.error || `请求失败（HTTP ${response.status}）`)
+      return body
+    }
+
+    function isError(line) {
+      return /\b(?:ERROR|FATAL|SEVERE|BUILD FAILED|BUILD FAILURE)\b|^Caused by:|\b\w+(?:Exception|Error):/i.test(line)
+    }
+
+    function normKey(dirPath) {
+      return String(dirPath || '').trim().replace(/[\\/]+$/, '').toLowerCase()
+    }
+
+    function formatIsoTime(iso) {
+      if (!iso) return ''
+      try {
+        const d = new Date(iso)
+        return [d.getHours(), d.getMinutes(), d.getSeconds()].map(n => String(n).padStart(2, '0')).join(':')
+      } catch {
+        return ''
+      }
+    }
+
+    function readF9Prefs(projectDir, targetProject = null) {
+      const prefs = readPrefs()
+      const defaults = prefs.f9Defaults || {}
+      const proj = (projectDir && prefs.projectPrefs?.[projectDir]) || {}
+      const jrebelJar = proj.jrebelJar ?? defaults.jrebelJar ?? ''
+      const effectiveJrebelJar = jrebelJar || targetProject?.maven?.toolchain?.jrebelJar || ''
+      const hasAnyRebelXml = Boolean(
+        targetProject?.maven?.hasRebelXml || targetProject?.maven?.relatedModules?.some(m => m.hasRebelXml),
+      )
+      return {
+        syncModules: proj.syncModules !== undefined ? Boolean(proj.syncModules) : true,
+        jrebel: proj.jrebel !== undefined ? Boolean(proj.jrebel) : Boolean(effectiveJrebelJar && hasAnyRebelXml),
+        javaHome: proj.javaHome ?? defaults.javaHome ?? '',
+        mavenBin: proj.mavenBin ?? defaults.mavenBin ?? '',
+        mavenSettings: proj.mavenSettings ?? defaults.mavenSettings ?? '',
+        jrebelJar,
+      }
+    }
+
+    function resolveEffectiveUrl(app, runtime, customVisitPath) {
+      if (!app) return ''
+      const isFe = app.framework === 'frontend'
+      const rawDefault = (isFe ? (runtime?.url || app.url) : app.url) || ''
+      const custom = typeof customVisitPath === 'string' ? customVisitPath.trim() : ''
+      if (!custom) return rawDefault
+      if (/^https?:\/\//i.test(custom)) return custom
+      let origin = ''
+      try {
+        if (rawDefault) origin = new URL(rawDefault).origin
+      } catch {
+        origin = ''
+      }
+      if (!origin && app.port) origin = 'http://localhost:' + app.port
+      if (!origin) return rawDefault
+      return origin + (custom.startsWith('/') ? custom : '/' + custom)
+    }
+
+    function frameworkBadgeClass(framework) {
+      if (framework === 'f9') return 'f10-badge--f9'
+      if (framework === 'frontend') return 'f10-badge--fe'
+      return 'f10-badge--f10'
+    }
+
+    const JAVA_KEYWORDS = new Set([
+      'package', 'import', 'public', 'private', 'protected', 'class', 'interface', 'enum', 'record',
+      'extends', 'implements', 'static', 'final', 'abstract', 'synchronized', 'volatile', 'transient',
+      'native', 'void', 'boolean', 'byte', 'short', 'int', 'long', 'char', 'float', 'double',
+      'return', 'if', 'else', 'for', 'while', 'do', 'switch', 'case', 'default', 'break', 'continue',
+      'try', 'catch', 'finally', 'throw', 'throws', 'new', 'this', 'super', 'instanceof', 'true', 'false', 'null',
+    ])
+
+    function highlightNeedle(text, needle, keyPrefix) {
+      if (!needle || !text) return text
+      const lower = text.toLowerCase()
+      const idx = lower.indexOf(needle)
+      if (idx < 0) return text
+      const out = []
+      let pos = 0
+      let cur = idx
+      let k = 0
+      while (cur >= 0) {
+        if (cur > pos) out.push(text.slice(pos, cur))
+        out.push(h('mark', { key: `${keyPrefix}-m${k++}`, className: 'f10-dbg-mark' }, text.slice(cur, cur + needle.length)))
+        pos = cur + needle.length
+        cur = lower.indexOf(needle, pos)
+      }
+      if (pos < text.length) out.push(text.slice(pos))
+      return out
+    }
+
+    function renderJavaLine(lineText, findNeedle = '') {
+      if (!lineText) return ' '
+      const trimmed = lineText.trimStart()
+      if (trimmed.startsWith('*') || trimmed.startsWith('/*') || trimmed.startsWith('//')) {
+        return h('span', { className: 'f10-j-com' }, highlightNeedle(lineText, findNeedle, 'c'))
+      }
+      const tokenRe = /("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\/\/.*$|\/\*.*?\*\/|@[A-Za-z_]\w*|\b[A-Za-z_]\w*\b|\b\d+(?:\.\d+)?[lLfFdD]?\b)/g
+      const nodes = []
+      let last = 0
+      let match
+      let idx = 0
+      while ((match = tokenRe.exec(lineText)) !== null) {
+        if (match.index > last) {
+          nodes.push(highlightNeedle(lineText.slice(last, match.index), findNeedle, `t${idx++}`))
+        }
+        const tok = match[0]
+        let cls = ''
+        if (tok.startsWith('//') || tok.startsWith('/*')) cls = 'f10-j-com'
+        else if (tok.startsWith('"') || tok.startsWith("'")) cls = 'f10-j-str'
+        else if (tok.startsWith('@')) cls = 'f10-j-ann'
+        else if (/^\d/.test(tok)) cls = 'f10-j-num'
+        else if (JAVA_KEYWORDS.has(tok)) cls = 'f10-j-kw'
+        const content = highlightNeedle(tok, findNeedle, `s${idx++}`)
+        nodes.push(cls ? h('span', { key: `k${idx}`, className: cls }, content) : content)
+        last = tokenRe.lastIndex
+      }
+      if (last < lineText.length) {
+        nodes.push(highlightNeedle(lineText.slice(last), findNeedle, `e${idx}`))
+      }
+      return nodes.length ? nodes : ' '
+    }
+
+    function field(label, control, fullWidth = false) {
+      return h('label', { className: 'f10-field' + (fullWidth ? ' f10-field--full' : '') },
+        h('span', { className: 'f10-field-label' }, label), control)
+    }
+
+    function stateWeight(status) {
+      if (status === 'running') return 0
+      if (status === 'waiting-debugger' || status === 'starting' || status === 'stopping') return 1
+      if (status === 'failed') return 2
+      return 3
+    }
+
+    function Panel({ sessionId = '' }) {
+      const initialPrefs = useMemo(() => (sessionId ? {} : readPrefs()), [sessionId])
+      const [data, setData] = useState(null)
+      const [workspace, setWorkspace] = useState(initialPrefs.workspace || '')
+      const [viewMode, setViewMode] = useState(initialPrefs.viewMode || 'folder')
+      const [selectedFolder, setSelectedFolder] = useState(initialPrefs.selectedFolder || '')
+      const [selected, setSelected] = useState(initialPrefs.selected || '')
+      const [expandedMap, setExpandedMap] = useState({})
+      const [listFilter, setListFilter] = useState('all')
+      const [listSearch, setListSearch] = useState('')
+      const [mobileListOpen, setMobileListOpen] = useState(false)
+      const [activeTab, setActiveTab] = useState('logs')
+      const [profile, setProfile] = useState('')
+      const [busy, setBusy] = useState(false)
+      const [refreshNonce, setRefreshNonce] = useState(0)
+      const [connectionError, setConnectionError] = useState('')
+      const [actionError, setActionError] = useState('')
+      const [search, setSearch] = useState('')
+      const [errorsOnly, setErrorsOnly] = useState(false)
+      const [follow, setFollow] = useState(true)
+
+      const [configProject, setConfigProject] = useState('')
+      const [configData, setConfigData] = useState(null)
+      const [configDraft, setConfigDraft] = useState(null)
+      const [configDirty, setConfigDirty] = useState(false)
+      const [configLoading, setConfigLoading] = useState(false)
+      const [configSaving, setConfigSaving] = useState(false)
+      const [configNotice, setConfigNotice] = useState(null)
+      const [showPassword, setShowPassword] = useState(false)
+      const [syncFrontendProxy, setSyncFrontendProxy] = useState(false)
+      const [dbCheckState, setDbCheckState] = useState(null)
+
+      const [rawFileId, setRawFileId] = useState('jdbc.properties')
+      const [rawProject, setRawProject] = useState('')
+      const [rawLoadedFile, setRawLoadedFile] = useState('')
+      const [rawContent, setRawContent] = useState('')
+      const [rawSavedContent, setRawSavedContent] = useState('')
+      const [rawLoading, setRawLoading] = useState(false)
+      const [rawSaving, setRawSaving] = useState(false)
+      const [rawNotice, setRawNotice] = useState(null)
+
+      const [debugEnabledInput, setDebugEnabledInput] = useState(true)
+      const [debugPortInput, setDebugPortInput] = useState('5005')
+      const [frontendPortInput, setFrontendPortInput] = useState('5173')
+      const [customVisitInput, setCustomVisitInput] = useState('')
+      const [syncModulesInput, setSyncModulesInput] = useState(true)
+      const [jrebelInput, setJrebelInput] = useState(false)
+      const [javaHomeInput, setJavaHomeInput] = useState('')
+      const [mavenBinInput, setMavenBinInput] = useState('')
+      const [mavenSettingsInput, setMavenSettingsInput] = useState('')
+      const [jrebelJarInput, setJrebelJarInput] = useState('')
+
+      const [debugState, setDebugState] = useState(null)
+      const [debugBusy, setDebugBusy] = useState(false)
+      const [debugError, setDebugError] = useState('')
+      const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
+      const [sourceQuery, setSourceQuery] = useState('')
+      const [sourceFiles, setSourceFiles] = useState({ files: [], truncated: false, rootCount: 0 })
+      const [sourceTree, setSourceTree] = useState({ rootCount: 0, modules: [], packagesByModule: {}, legacyFallback: false })
+      const [sourceTreeExp, setSourceTreeExp] = useState({ modules: {}, pkgs: {} })
+      const [sourceTreeLoadingMod, setSourceTreeLoadingMod] = useState('')
+      const [sourceFilesProject, setSourceFilesProject] = useState('')
+      const [sourceListLoading, setSourceListLoading] = useState(false)
+      const [openSource, setOpenSource] = useState(null)
+      const [sourceLoading, setSourceLoading] = useState(false)
+      const [codeSearchOpen, setCodeSearchOpen] = useState(false)
+      const [codeSearchQuery, setCodeSearchQuery] = useState('')
+      const [codeMatchIdx, setCodeMatchIdx] = useState(0)
+      const [dbgBottomOpen, setDbgBottomOpen] = useState(false)
+      const [dbgBottomTab, setDbgBottomTab] = useState('debug')
+      const [evalExprInput, setEvalExprInput] = useState('')
+      const [evalResult, setEvalResult] = useState(null)
+      const [inspectorLogTab, setInspectorLogTab] = useState('console')
+
+      const [modalMode, setModalMode] = useState('') // '' | 'add' | 'clean' | 'settings'
+      const [addPathInput, setAddPathInput] = useState('')
+      const [modalError, setModalError] = useState('')
+      const [modalBusy, setModalBusy] = useState(false)
+      const [cleanChecked, setCleanChecked] = useState({})
+      const [envData, setEnvData] = useState(null)
+      const [envDraft, setEnvDraft] = useState(null)
+      const [envLoading, setEnvLoading] = useState(false)
+      const [envSaving, setEnvSaving] = useState(false)
+      const [envNotice, setEnvNotice] = useState(null)
+      const [envFocusKey, setEnvFocusKey] = useState('')
+      const [toast, setToast] = useState(null)
+
+      const consoleRef = useRef(null)
+      const codeViewRef = useRef(null)
+      const codeFindInputRef = useRef(null)
+      const envBodyRef = useRef(null)
+      const lastPausedKeyRef = useRef('')
+      const forceRefreshRef = useRef(false)
+      const toastTimerRef = useRef(null)
+
+      useEffect(() => {
+        let timer
+        const controller = new AbortController()
+        async function getState() {
+          const force = forceRefreshRef.current
+          forceRefreshRef.current = false
+          try {
+            const query = new URLSearchParams({ session: sessionId, workspace, project: selected })
+            if (force) query.set('refresh', '1')
+            const view = await json('/state?' + query, { signal: controller.signal })
+            if (!controller.signal.aborted) {
+              setData({ ...view, loadedWorkspace: workspace })
+              setConnectionError('')
+            }
+          } catch (error) {
+            if (!controller.signal.aborted) setConnectionError(error.message)
+          } finally {
+            if (!controller.signal.aborted) timer = setTimeout(getState, 1100)
+          }
+        }
+        void getState()
+        return () => {
+          controller.abort()
+          clearTimeout(timer)
+        }
+      }, [sessionId, workspace, selected, refreshNonce])
+
+      const envSummary = data?.envSummary || null
+      const globalDefaultDebugPort = envSummary?.defaultDebugPort || 5005
+      const projects = data?.projects || []
+      const serverFolders = data?.folders || []
+      const hiddenFolders = data?.hiddenFolders || []
+      const hiddenApps = data?.hiddenApps || []
+      const hiddenTotal = hiddenFolders.length + hiddenApps.length
+      const activeRuns = data?.activeRuns || []
+
+      const projectByDir = useMemo(() => {
+        const map = new Map()
+        for (const p of projects) map.set(p.directory, p)
+        return map
+      }, [projects])
+
+      const assembledFolders = useMemo(() => {
+        if (serverFolders.length > 0) {
+          return serverFolders.map(f => ({
+            ...f,
+            apps: (f.appDirs || []).map(dir => projectByDir.get(dir)).filter(Boolean),
+          })).filter(f => f.apps.length > 0)
+        }
+        const map = new Map()
+        for (const item of projects) {
+          const gPath = item.groupPath || item.workspaceRoot || item.directory
+          const key = normKey(gPath)
+          let entry = map.get(key)
+          if (!entry) {
+            entry = {
+              id: gPath,
+              name: item.groupName || item.workspaceTitle || item.name,
+              path: gPath,
+              source: item.folderSource || 'scanned',
+              apps: [],
+              activeCount: 0,
+              events: [],
+            }
+            map.set(key, entry)
+          }
+          entry.apps.push(item)
+          if (item.runtime?.active) entry.activeCount++
+        }
+        return [...map.values()]
+      }, [serverFolders, projects, projectByDir])
+
+      // 确定当前文件夹和当前应用（处理刷新/清理后的回退）
+      const activeFolderObj = useMemo(() => {
+        if (!assembledFolders.length) return null
+        if (selectedFolder) {
+          const hit = assembledFolders.find(f => normKey(f.path) === normKey(selectedFolder))
+          if (hit) return hit
+        }
+        if (selected) {
+          const hitByApp = assembledFolders.find(f => f.apps.some(a => a.directory === selected))
+          if (hitByApp) return hitByApp
+        }
+        return assembledFolders[0]
+      }, [assembledFolders, selectedFolder, selected])
+
+      const project = useMemo(() => {
+        if (!projects.length) return null
+        if (selected && projectByDir.has(selected)) return projectByDir.get(selected)
+        return activeFolderObj?.apps?.[0] || projects[0]
+      }, [projects, projectByDir, selected, activeFolderObj])
+
+      const effectiveViewMode = useMemo(() => {
+        if (!activeFolderObj) return 'empty'
+        if (viewMode === 'folder') return 'folder'
+        return project ? 'app' : 'empty'
+      }, [viewMode, activeFolderObj, project])
+
+      const runtime = project
+        ? (project.directory === data?.selected ? data?.runtime : project.runtime) || { status: 'idle', active: false, logs: [] }
+        : null
+      const appStatus = runtime?.status || 'idle'
+      const appActive = Boolean(runtime?.active)
+      const pendingSelection = Boolean(effectiveViewMode === 'app' && selected && project && selected !== project.directory)
+
+      const logs = runtime?.logs || []
+      const filterText = search.trim().toLowerCase()
+      const visibleLogs = logs.filter(line => (!errorsOnly || isError(line)) && (!filterText || line.toLowerCase().includes(filterText)))
+
+      useEffect(() => {
+        if (follow && consoleRef.current) consoleRef.current.scrollTop = consoleRef.current.scrollHeight
+      }, [logs.length, logs.at(-1), follow, search, errorsOnly, activeTab, effectiveViewMode])
+
+      useEffect(() => {
+        if (!project) return
+        const prefs = readPrefs().projectPrefs?.[project.directory] || {}
+        setDebugEnabledInput(prefs.debugEnabled !== undefined ? Boolean(prefs.debugEnabled) : true)
+        setDebugPortInput(String(prefs.debugPort || runtime?.debugPort || globalDefaultDebugPort))
+        setFrontendPortInput(String(prefs.frontendPort || project.port || 5173))
+        setCustomVisitInput(prefs.customVisitPath || '')
+        setDebugState(null)
+        setDebugError('')
+        setOpenSource(null)
+        setSourceFiles({ files: [], truncated: false, rootCount: 0 })
+        setSourceTree({ rootCount: 0, modules: [], packagesByModule: {}, legacyFallback: false })
+        setSourceTreeExp({ modules: {}, pkgs: {} })
+        setSourceTreeLoadingMod('')
+        setSourceFilesProject('')
+        setCodeSearchOpen(false)
+        setCodeSearchQuery('')
+        setCodeMatchIdx(0)
+        setDbgBottomOpen(false)
+        setEvalResult(null)
+        lastPausedKeyRef.current = ''
+        if (project.framework === 'frontend' && activeTab === 'debug') {
+          setActiveTab('logs')
+        }
+        if (project.framework === 'f9') {
+          const f9Prefs = readF9Prefs(project.directory, project)
+          setSyncModulesInput(f9Prefs.syncModules)
+          setJrebelInput(f9Prefs.jrebel)
+          setJavaHomeInput(f9Prefs.javaHome)
+          setMavenBinInput(f9Prefs.mavenBin)
+          setMavenSettingsInput(f9Prefs.mavenSettings)
+          setJrebelJarInput(f9Prefs.jrebelJar)
+        }
+        const serverFiles = data?.configFilesMap?.[project.framework]
+        if (Array.isArray(serverFiles) && serverFiles.length > 0 && !serverFiles.some(f => f.id === rawFileId)) {
+          setRawFileId(project.framework === 'frontend' ? (project.web?.viteConfigFile || serverFiles[0].id) : serverFiles[0].id)
+        }
+      }, [project?.directory, project?.framework, project?.port, project?.web?.viteConfigFile, globalDefaultDebugPort])
+
+      useEffect(() => {
+        if (sessionId) return
+        writePrefs({
+          workspace,
+          viewMode: effectiveViewMode === 'folder' ? 'folder' : 'app',
+          selectedFolder: activeFolderObj?.path || '',
+          selected: selected || project?.directory || '',
+        })
+      }, [sessionId, workspace, effectiveViewMode, activeFolderObj?.path, selected, project?.directory])
+
+      function showToast(nextToast) {
+        if (toastTimerRef.current) clearTimeout(toastTimerRef.current)
+        setToast(nextToast)
+        toastTimerRef.current = setTimeout(() => setToast(null), 6000)
+      }
+
+      function saveProjectPref(projectDir, patch) {
+        const prefs = readPrefs()
+        const current = prefs.projectPrefs || {}
+        writePrefs({
+          projectPrefs: {
+            ...current,
+            [projectDir]: { ...(current[projectDir] || {}), ...patch },
+          },
+        })
+      }
+
+      function saveF9Prefs(projectDir, patch, saveAsDefaults = false) {
+        const prefs = readPrefs()
+        const current = prefs.projectPrefs || {}
+        const next = {
+          projectPrefs: {
+            ...current,
+            [projectDir]: { ...(current[projectDir] || {}), ...patch },
+          },
+        }
+        if (saveAsDefaults) {
+          const { javaHome, mavenBin, mavenSettings, jrebelJar } = patch
+          const defPatch = {}
+          if (javaHome !== undefined) defPatch.javaHome = javaHome
+          if (mavenBin !== undefined) defPatch.mavenBin = mavenBin
+          if (mavenSettings !== undefined) defPatch.mavenSettings = mavenSettings
+          if (jrebelJar !== undefined) defPatch.jrebelJar = jrebelJar
+          if (Object.keys(defPatch).length) {
+            next.f9Defaults = { ...(prefs.f9Defaults || {}), ...defPatch }
+          }
+        }
+        writePrefs(next)
+      }
+
+      function getCustomVisitPath(projectDir) {
+        if (project && project.directory === projectDir && activeTab === 'config') {
+          return customVisitInput
+        }
+        return readPrefs().projectPrefs?.[projectDir]?.customVisitPath || ''
+      }
+
+      function findSiblingFrontendWithVar(backendProj) {
+        if (!backendProj || backendProj.framework === 'frontend') return null
+        const gKey = normKey(backendProj.groupPath)
+        return projects.find(p => p.framework === 'frontend' && normKey(p.groupPath) === gKey && p.web?.hasBackendUrlVar) || null
+      }
+
+      function findSiblingBackendForFrontend(feProj) {
+        if (!feProj || feProj.framework !== 'frontend') return null
+        const gKey = normKey(feProj.groupPath)
+        const backends = projects.filter(p => p.framework !== 'frontend' && normKey(p.groupPath) === gKey && p.port)
+        if (backends.length === 1) return backends[0]
+        if (backends.length > 1 && feProj.web?.matchedBackendPort) {
+          return backends.find(b => b.port === feProj.web.matchedBackendPort) || backends[0]
+        }
+        return backends[0] || null
+      }
+
+      async function loadStructuredConfig(targetProject, force = false) {
+        if (!targetProject) return
+        if (!force && configProject === targetProject.directory && configData) return
+        setConfigLoading(true)
+        setConfigNotice(null)
+        try {
+          const query = new URLSearchParams({
+            session: sessionId,
+            workspace,
+            project: targetProject.directory,
+          })
+          const cfg = await json('/config?' + query)
+          setConfigProject(targetProject.directory)
+          setConfigData(cfg)
+          setConfigDraft(JSON.parse(JSON.stringify(cfg)))
+          setConfigDirty(false)
+          setDbCheckState(null)
+          const sibFe = findSiblingFrontendWithVar(targetProject)
+          setSyncFrontendProxy(Boolean(targetProject.frontend?.proxyMismatch || sibFe?.web?.proxyMismatch))
+        } catch (error) {
+          setConfigNotice({ type: 'error', text: error.message })
+        } finally {
+          setConfigLoading(false)
+        }
+      }
+
+      async function loadRawFile(targetProject, fileId, force = false) {
+        if (!targetProject || !fileId) return
+        if (!force && rawProject === targetProject.directory && rawLoadedFile === fileId) return
+        setRawLoading(true)
+        setRawNotice(null)
+        try {
+          const query = new URLSearchParams({
+            session: sessionId,
+            workspace,
+            project: targetProject.directory,
+            file: fileId,
+          })
+          const res = await json('/config?' + query)
+          setRawProject(targetProject.directory)
+          setRawLoadedFile(fileId)
+          setRawContent(res.content || '')
+          setRawSavedContent(res.content || '')
+        } catch (error) {
+          setRawNotice({ type: 'error', text: error.message })
+        } finally {
+          setRawLoading(false)
+        }
+      }
+
+      async function loadDebugState(targetProject, signal) {
+        if (!targetProject || targetProject.framework === 'frontend') return
+        const query = new URLSearchParams({
+          session: sessionId,
+          workspace,
+          project: targetProject.directory,
+        })
+        const res = await json('/debug/state?' + query, { signal })
+        if (!signal?.aborted && res?.debug) {
+          setDebugState(res.debug)
+        }
+      }
+
+      async function loadSourceList(targetProject, q = '') {
+        if (!targetProject || targetProject.framework === 'frontend') return
+        setSourceListLoading(true)
+        try {
+          const query = new URLSearchParams({
+            session: sessionId,
+            workspace,
+            project: targetProject.directory,
+          })
+          if (q.trim()) query.set('q', q.trim())
+          const res = await json('/debug/sources?' + query)
+          setSourceFilesProject(targetProject.directory)
+          setSourceFiles({
+            files: res.files || [],
+            truncated: Boolean(res.truncated),
+            rootCount: res.rootCount || 0,
+          })
+        } catch (error) {
+          setDebugError(error.message)
+        } finally {
+          setSourceListLoading(false)
+        }
+      }
+
+      async function loadModulePackages(targetProject, moduleName, autoExpandPkg = true) {
+        if (!targetProject || !moduleName) return null
+        setSourceTreeLoadingMod(moduleName)
+        try {
+          const query = new URLSearchParams({
+            session: sessionId,
+            workspace,
+            project: targetProject.directory,
+            mode: 'tree',
+            module: moduleName,
+          })
+          const res = await json('/debug/sources?' + query)
+          const pkgs = res.packages || []
+          setSourceTree(prev => ({
+            ...prev,
+            packagesByModule: {
+              ...prev.packagesByModule,
+              [moduleName]: { fileCount: res.fileCount || 0, packages: pkgs },
+            },
+          }))
+          if (autoExpandPkg && pkgs.length > 0) {
+            setSourceTreeExp(prev => {
+              const nextPkgs = { ...prev.pkgs }
+              const autoList = pkgs.length <= 4 ? pkgs : [pkgs[0]]
+              for (const p of autoList) {
+                const pKey = `${moduleName}::${p.packageName}`
+                if (nextPkgs[pKey] === undefined) nextPkgs[pKey] = true
+              }
+              return { modules: { ...prev.modules, [moduleName]: true }, pkgs: nextPkgs }
+            })
+          }
+          return res
+        } catch (error) {
+          setDebugError(error.message)
+          return null
+        } finally {
+          setSourceTreeLoadingMod('')
+        }
+      }
+
+      function buildTreeFromFlatFiles(files = []) {
+        const modMap = new Map()
+        for (const f of files) {
+          const mName = f.moduleName || 'default'
+          if (!modMap.has(mName)) modMap.set(mName, new Map())
+          const pkgMap = modMap.get(mName)
+          const pName = f.packageName || '(default)'
+          if (!pkgMap.has(pName)) pkgMap.set(pName, [])
+          pkgMap.get(pName).push(f)
+        }
+        const modules = []
+        const packagesByModule = {}
+        const expModules = {}
+        const expPkgs = {}
+        let first = true
+        for (const [mName, pkgMap] of modMap.entries()) {
+          modules.push({ moduleName: mName, hasFiles: true })
+          const pkgs = [...pkgMap.entries()]
+            .sort((a, b) => a[0].localeCompare(b[0]))
+            .map(([packageName, list]) => ({
+              packageName,
+              files: list.slice().sort((a, b) => a.className.localeCompare(b.className)),
+            }))
+          const fileCount = pkgs.reduce((s, p) => s + p.files.length, 0)
+          packagesByModule[mName] = { fileCount, packages: pkgs }
+          if (first) {
+            first = false
+            expModules[mName] = true
+            for (const p of (pkgs.length <= 4 ? pkgs : pkgs.slice(0, 1))) {
+              expPkgs[`${mName}::${p.packageName}`] = true
+            }
+          }
+        }
+        return { modules, packagesByModule, expModules, expPkgs }
+      }
+
+      async function loadSourceTree(targetProject) {
+        if (!targetProject || targetProject.framework === 'frontend') return
+        setSourceListLoading(true)
+        try {
+          const query = new URLSearchParams({
+            session: sessionId,
+            workspace,
+            project: targetProject.directory,
+            mode: 'tree',
+          })
+          const res = await json('/debug/sources?' + query)
+          setSourceFilesProject(targetProject.directory)
+
+          if (!Array.isArray(res.modules) && Array.isArray(res.files)) {
+            const built = buildTreeFromFlatFiles(res.files)
+            setSourceTree({
+              rootCount: res.rootCount || built.modules.length,
+              modules: built.modules,
+              packagesByModule: built.packagesByModule,
+              legacyFallback: Boolean(res.truncated),
+            })
+            setSourceTreeExp({ modules: built.expModules, pkgs: built.expPkgs })
+            return
+          }
+
+          const packagesByModule = {}
+          const expModules = {}
+          const expPkgs = {}
+          if (res.initialModule?.moduleName) {
+            const mName = res.initialModule.moduleName
+            const pkgs = res.initialModule.packages || []
+            packagesByModule[mName] = { fileCount: res.initialModule.fileCount || 0, packages: pkgs }
+            expModules[mName] = true
+            const autoList = pkgs.length <= 4 ? pkgs : pkgs.slice(0, 1)
+            for (const p of autoList) expPkgs[`${mName}::${p.packageName}`] = true
+          }
+          setSourceTree({
+            rootCount: res.rootCount || 0,
+            modules: res.modules || [],
+            packagesByModule,
+            legacyFallback: false,
+          })
+          setSourceTreeExp({ modules: expModules, pkgs: expPkgs })
+        } catch (error) {
+          setDebugError(error.message)
+        } finally {
+          setSourceListLoading(false)
+        }
+      }
+
+      function applyOpenedSource(targetProject, res, scrollLine = 0) {
+        setOpenSource(res)
+        setCodeMatchIdx(0)
+        if (scrollLine > 0) {
+          setTimeout(() => {
+            const el = codeViewRef.current?.querySelector(`[data-line="${scrollLine}"]`)
+            if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' })
+          }, 40)
+        }
+        if (res && !res.notFound && res.moduleName) {
+          const mName = res.moduleName
+          const pkgKey = `${mName}::${res.packageName || '(default)'}`
+          setSourceTreeExp(prev => ({
+            modules: { ...prev.modules, [mName]: true },
+            pkgs: { ...prev.pkgs, [pkgKey]: true },
+          }))
+          if (!sourceTree.packagesByModule[mName]) {
+            void loadModulePackages(targetProject, mName, false)
+          }
+        }
+      }
+
+      async function openSourceFile(targetProject, moduleName, relativePath, scrollLine = 0) {
+        if (!targetProject || !relativePath) return
+        setSourceLoading(true)
+        setDebugError('')
+        try {
+          const query = new URLSearchParams({
+            session: sessionId,
+            workspace,
+            project: targetProject.directory,
+            file: relativePath,
+          })
+          if (moduleName) query.set('module', moduleName)
+          const res = await json('/debug/sources?' + query)
+          applyOpenedSource(targetProject, res, scrollLine)
+        } catch (error) {
+          setDebugError(error.message)
+        } finally {
+          setSourceLoading(false)
+        }
+      }
+
+      async function openSourceLocation(targetProject, fqcn, fileHint = '', scrollLine = 0) {
+        if (!targetProject || (!fqcn && !fileHint)) return
+        setSourceLoading(true)
+        setDebugError('')
+        try {
+          const query = new URLSearchParams({
+            session: sessionId,
+            workspace,
+            project: targetProject.directory,
+            fqcn: fqcn || '',
+          })
+          if (fileHint) query.set('file', fileHint)
+          const res = await json('/debug/sources?' + query)
+          if (res?.notFound) {
+            setOpenSource(res)
+            return
+          }
+          applyOpenedSource(targetProject, res, scrollLine)
+        } catch (error) {
+          setDebugError(error.message)
+        } finally {
+          setSourceLoading(false)
+        }
+      }
+
+      async function debugAct(action, extra = {}) {
+        if (!project || project.framework === 'frontend' || debugBusy) return
+        setDebugBusy(true)
+        setDebugError('')
+        try {
+          const payload = {
+            action,
+            session: sessionId,
+            workspace,
+            project: project.directory,
+            ...extra,
+          }
+          if (project.framework === 'f9' && javaHomeInput.trim() && !payload.javaHome) {
+            payload.javaHome = javaHomeInput.trim()
+          }
+          const res = await json('/debug/action', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+            body: JSON.stringify(payload),
+          })
+          if (res?.debug) setDebugState(res.debug)
+          if (action === 'eval') {
+            setEvalResult({ expr: res.expr, result: res.result })
+          } else if (action === 'thread-dump') {
+            setInspectorLogTab('dump')
+            showToast({ type: 'ok', title: '线程快照已采集', message: '已在右侧检验面板展示 jstack 输出。' })
+          }
+          return res
+        } catch (error) {
+          setDebugError(error.message)
+        } finally {
+          setDebugBusy(false)
+        }
+      }
+
+      function toggleLineBreakpoint(lineNumber) {
+        if (!openSource || openSource.notFound || !openSource.fqcn) return
+        const existing = (debugState?.breakpoints || []).find(
+          bp => bp.className === openSource.fqcn && bp.line === lineNumber,
+        )
+        if (existing) {
+          void debugAct('remove-breakpoint', { id: existing.id, className: existing.className, line: existing.line })
+        } else {
+          void debugAct('set-breakpoint', {
+            className: openSource.fqcn,
+            line: lineNumber,
+            moduleName: openSource.moduleName || '',
+            relativePath: openSource.relativePath || '',
+          })
+        }
+      }
+
+      async function copyDebugForAi() {
+        if (!project) return
+        const st = debugState || {}
+        const loc = st.location
+        const lines = [
+          `# DSH 调试现场`,
+          `- 应用: ${project.name} (${frameworkLabels[project.framework] || project.framework})`,
+          `- 目录: ${project.directory}`,
+          `- 调试状态: ${st.connected ? (st.paused ? '已在断点暂停' : '已挂载运行中') : '未挂载'}`,
+          st.thread ? `- 当前线程: ${st.thread}` : '',
+          loc ? `- 暂停位置: ${loc.className}.${loc.method || ''} (${loc.sourceFile?.relativePath || ''}:${loc.line})` : '',
+          '',
+          `## 断点列表 (${(st.breakpoints || []).length})`,
+          ...(st.breakpoints || []).map(bp => `- ${bp.className}:${bp.line} (${bp.error || (bp.verified ? 'verified' : bp.deferred ? 'deferred' : 'pending')})`),
+          '',
+          `## 调用栈 (where)`,
+          ...(st.frames || []).map(f => `- [${f.index}] ${f.raw || `${f.className}.${f.method} (${f.file}:${f.line})`}`),
+          '',
+          `## 局部变量 (locals)`,
+          ...(st.locals || []).map(v => `- (${v.group}) ${v.name} = ${v.value}`),
+          st.localsWarning ? `- 提示: ${st.localsWarning}` : '',
+          evalResult ? `\n## 最近求值\n- ${evalResult.expr} => ${evalResult.result}` : '',
+          st.lastThreadDump ? `\n## 最近线程快照 (${st.lastThreadDump.capturedAt || ''})\n\`\`\`\n${String(st.lastThreadDump.output || '').slice(0, 4000)}\n\`\`\`` : '',
+        ].filter(x => x !== null && x !== undefined)
+        const text = lines.join('\n')
+        try {
+          await navigator.clipboard.writeText(text)
+          showToast({ type: 'ok', title: '调试现场已复制', message: '可直接粘贴到 AI 对话中进行问题定位。' })
+        } catch {
+          setDebugError('剪贴板写入失败，请手动复制控制台内容')
+        }
+      }
+
+      useEffect(() => {
+        if (effectiveViewMode !== 'app' || !project) return
+        if (activeTab === 'config' && configProject !== project.directory) {
+          void loadStructuredConfig(project)
+        } else if (activeTab === 'raw' && (rawProject !== project.directory || rawLoadedFile !== rawFileId)) {
+          void loadRawFile(project, rawFileId)
+        } else if (activeTab === 'debug' && project.framework !== 'frontend') {
+          if (sourceFilesProject !== project.directory) {
+            if (sourceQuery.trim()) void loadSourceList(project, sourceQuery)
+            else void loadSourceTree(project)
+          }
+        }
+      }, [effectiveViewMode, activeTab, project?.directory, rawFileId])
+
+      useEffect(() => {
+        if (effectiveViewMode !== 'app' || !project || project.framework === 'frontend' || activeTab !== 'debug') return
+        let timer
+        const controller = new AbortController()
+        async function pollDebug() {
+          try {
+            await loadDebugState(project, controller.signal)
+          } catch {
+            // ignore transient polling error
+          } finally {
+            if (!controller.signal.aborted) timer = setTimeout(pollDebug, 750)
+          }
+        }
+        void pollDebug()
+        return () => {
+          controller.abort()
+          clearTimeout(timer)
+        }
+      }, [effectiveViewMode, activeTab, project?.directory, project?.framework, sessionId, workspace])
+
+      useEffect(() => {
+        if (effectiveViewMode !== 'app' || !project || project.framework === 'frontend' || activeTab !== 'debug') return
+        const q = sourceQuery.trim()
+        const timer = setTimeout(() => {
+          if (q) void loadSourceList(project, q)
+          else if (!sourceTree.modules.length || sourceFilesProject !== project.directory) void loadSourceTree(project)
+        }, 180)
+        return () => clearTimeout(timer)
+      }, [sourceQuery])
+
+      useEffect(() => {
+        if (!project || project.framework === 'frontend' || !debugState?.paused || !debugState?.location?.className) {
+          if (!debugState?.paused) lastPausedKeyRef.current = ''
+          return
+        }
+        const loc = debugState.location
+        const key = `${loc.className}:${loc.line}:${debugState.thread}`
+        if (key === lastPausedKeyRef.current) return
+        lastPausedKeyRef.current = key
+        setDbgBottomOpen(true)
+        setDbgBottomTab('debug')
+        if (loc.sourceFile?.relativePath) {
+          void openSourceFile(project, loc.sourceFile.moduleName || '', loc.sourceFile.relativePath, loc.line || 0)
+        } else {
+          void openSourceLocation(project, loc.className, debugState.frames?.[0]?.file || '', loc.line || 0)
+        }
+      }, [debugState?.paused, debugState?.location?.className, debugState?.location?.line, debugState?.location?.sourceFile?.relativePath, debugState?.thread, project?.directory])
+
+      useEffect(() => {
+        if (effectiveViewMode !== 'app' || !project || project.framework === 'frontend' || activeTab !== 'debug' || modalMode) return
+        function onKeyDown(event) {
+          if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'f') {
+            if (openSource && !openSource.notFound) {
+              event.preventDefault()
+              setCodeSearchOpen(true)
+              setTimeout(() => {
+                codeFindInputRef.current?.focus()
+                codeFindInputRef.current?.select()
+              }, 20)
+            }
+            return
+          }
+          const tag = event.target?.tagName
+          if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+          if (!debugState?.paused || debugBusy) return
+          if (event.key === 'F8' && !event.shiftKey) { event.preventDefault(); void debugAct('next') }
+          else if (event.key === 'F8' && event.shiftKey) { event.preventDefault(); void debugAct('step-up') }
+          else if (event.key === 'F7') { event.preventDefault(); void debugAct('step') }
+          else if (event.key === 'F9') { event.preventDefault(); void debugAct('cont') }
+        }
+        window.addEventListener('keydown', onKeyDown)
+        return () => window.removeEventListener('keydown', onKeyDown)
+      }, [effectiveViewMode, activeTab, project?.directory, project?.framework, modalMode, openSource, debugState?.paused, debugBusy])
+
+      const visibleFolderEntries = useMemo(() => {
+        const needle = listSearch.trim().toLowerCase()
+        return assembledFolders
+          .map(folder => {
+            const apps = folder.apps.filter(item => {
+              const isAct = Boolean(item.runtime?.active)
+              if (listFilter === 'active' && !isAct) return false
+              if (!needle) return true
+              const hay = [
+                folder.name,
+                item.subPath || '',
+                frameworkLabels[item.framework] || item.framework,
+                item.displayName || '',
+                item.name,
+                item.directory,
+                item.port ? String(item.port) : '',
+                item.dbSummary?.label || '',
+                item.web?.packageManager || '',
+              ].join(' ').toLowerCase()
+              return hay.includes(needle)
+            }).slice().sort((a, b) => {
+              const aOrder = a.framework === 'frontend' ? 1 : 0
+              const bOrder = b.framework === 'frontend' ? 1 : 0
+              if (aOrder !== bOrder) return aOrder - bOrder
+              const aAct = a.runtime?.active ? 0 : 1
+              const bAct = b.runtime?.active ? 0 : 1
+              if (aAct !== bAct) return aAct - bAct
+              return `${a.subPath || ''} ${a.name}`.localeCompare(`${b.subPath || ''} ${b.name}`)
+            })
+            const totalActive = folder.apps.filter(a => a.runtime?.active).length
+            return { folder, apps, totalActive }
+          })
+          .filter(entry => entry.apps.length > 0)
+          .sort((a, b) => {
+            const aAct = a.totalActive > 0 ? 0 : 1
+            const bAct = b.totalActive > 0 ? 0 : 1
+            if (aAct !== bAct) return aAct - bAct
+            if (a.folder.source !== b.folder.source) return a.folder.source === 'custom' ? -1 : 1
+            const aWeight = Math.min(...a.apps.map(x => stateWeight(x.runtime?.status)))
+            const bWeight = Math.min(...b.apps.map(x => stateWeight(x.runtime?.status)))
+            if (aWeight !== bWeight) return aWeight - bWeight
+            return a.folder.name.localeCompare(b.folder.name)
+          })
+      }, [assembledFolders, listFilter, listSearch])
+
+      const activeAppCount = projects.filter(item => item.runtime?.active).length
+
+      function selectFolderView(folderObj) {
+        if (!folderObj) return
+        setSelectedFolder(folderObj.path)
+        setViewMode('folder')
+        if (!folderObj.apps.some(a => a.directory === selected)) {
+          setSelected(folderObj.apps[0]?.directory || '')
+        }
+        setActionError('')
+        setMobileListOpen(false)
+      }
+
+      function selectApp(appObj, targetTab = null) {
+        if (!appObj) return
+        setSelected(appObj.directory)
+        setSelectedFolder(appObj.groupPath || activeFolderObj?.path || '')
+        setViewMode('app')
+        if (targetTab) setActiveTab(targetTab)
+        setProfile('')
+        setActionError('')
+        setConfigNotice(null)
+        setRawNotice(null)
+        setMobileListOpen(false)
+      }
+
+      function triggerRefresh() {
+        forceRefreshRef.current = true
+        setRefreshNonce(n => n + 1)
+      }
+
+      async function act(action, opts = {}) {
+        const targetProject = opts.project || project
+        const isFeApp = targetProject?.framework === 'frontend'
+        const target = isFeApp ? 'frontend' : (opts.target || 'backend')
+        const isBackgroundAction = action === 'hot-compile'
+          || action === 'hot-deploy-jar'
+          || action === 'sync-modules'
+          || (target === 'frontend' && action === 'install')
+        if (!targetProject || (!isBackgroundAction && busy) || (!opts.project && pendingSelection)) return
+        if (opts.openLogs) {
+          if (targetProject.directory !== selected) {
+            selectApp(targetProject, 'logs')
+          } else {
+            setViewMode('app')
+            setActiveTab('logs')
+            setMobileListOpen(false)
+          }
+        }
+        if (!isBackgroundAction) setBusy(true)
+        setActionError('')
+        try {
+          const payload = {
+            action,
+            target,
+            session: sessionId,
+            workspace,
+            project: targetProject.directory,
+          }
+          if (target === 'backend' && (action === 'start' || action === 'debug')) {
+            payload.profile = opts.profile ?? (opts.project ? '' : profile)
+            const projPref = readPrefs().projectPrefs?.[targetProject.directory] || {}
+            const wantDebug = action === 'debug'
+              || (typeof opts.debug === 'boolean' ? opts.debug : (opts.project ? projPref.debugEnabled !== false : debugEnabledInput))
+            payload.debug = Boolean(wantDebug)
+            payload.debugSuspend = typeof opts.debugSuspend === 'boolean' ? opts.debugSuspend : (action === 'debug')
+            const dbgPortVal = opts.debugPort ?? (opts.project ? projPref.debugPort : Number(debugPortInput))
+            if (payload.debug && Number.isInteger(Number(dbgPortVal)) && Number(dbgPortVal) >= 1 && Number(dbgPortVal) <= 65535) {
+              payload.debugPort = Number(dbgPortVal)
+              saveProjectPref(targetProject.directory, { debugPort: Number(dbgPortVal), debugEnabled: payload.debug })
+            }
+          }
+          if (target === 'backend' && action === 'restart') {
+            if (typeof opts.debug === 'boolean') payload.debug = opts.debug
+            if (typeof opts.debugSuspend === 'boolean') payload.debugSuspend = opts.debugSuspend
+            if (typeof opts.debugPort === 'number' && Number.isInteger(opts.debugPort)) payload.debugPort = opts.debugPort
+          }
+          if (target === 'backend' && targetProject.framework === 'f9'
+            && (action === 'start' || action === 'debug' || action === 'restart' || action === 'hot-compile' || action === 'sync-modules')) {
+            const f9Opts = opts.project
+              ? readF9Prefs(targetProject.directory, targetProject)
+              : {
+                  syncModules: syncModulesInput,
+                  jrebel: jrebelInput,
+                  javaHome: javaHomeInput.trim(),
+                  mavenBin: mavenBinInput.trim(),
+                  mavenSettings: mavenSettingsInput.trim(),
+                  jrebelJar: jrebelJarInput.trim(),
+                }
+            payload.syncModules = f9Opts.syncModules
+            payload.jrebel = f9Opts.jrebel
+            if (f9Opts.javaHome) payload.javaHome = f9Opts.javaHome
+            if (f9Opts.mavenBin) payload.mavenBin = f9Opts.mavenBin
+            if (f9Opts.mavenSettings) payload.mavenSettings = f9Opts.mavenSettings
+            if (f9Opts.jrebelJar) payload.jrebelJar = f9Opts.jrebelJar
+          }
+          if (target === 'frontend' && (action === 'start' || action === 'restart')) {
+            const fePortVal = opts.project
+              ? (readPrefs().projectPrefs?.[targetProject.directory]?.frontendPort || targetProject.port)
+              : Number(frontendPortInput)
+            if (Number.isInteger(Number(fePortVal)) && Number(fePortVal) >= 1 && Number(fePortVal) <= 65535) {
+              payload.port = Number(fePortVal)
+              if (!opts.project) saveProjectPref(targetProject.directory, { frontendPort: Number(fePortVal) })
+            }
+          }
+          const result = await json('/action', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+            body: JSON.stringify(payload),
+          })
+          setData(previous => {
+            if (!previous) return previous
+            const updatedProjects = previous.projects.map(item => {
+              if (item.directory !== targetProject.directory) return item
+              const merged = result.project
+                ? { ...result.project, workspaceId: item.workspaceId, workspaceTitle: item.workspaceTitle, groupName: item.groupName, groupPath: item.groupPath, subPath: item.subPath, folderSource: item.folderSource }
+                : item
+              return { ...merged, runtime: result.runtime }
+            })
+            return previous.selected === targetProject.directory
+              ? { ...previous, projects: updatedProjects, runtime: result.runtime }
+              : { ...previous, projects: updatedProjects }
+          })
+          if (target === 'frontend' && action === 'install') triggerRefresh()
+        } catch (error) {
+          setActionError(error.message)
+        } finally {
+          if (!isBackgroundAction) setBusy(false)
+        }
+      }
+
+      async function stopFolderApps(folderObj) {
+        if (!folderObj || busy) return
+        setBusy(true)
+        setActionError('')
+        try {
+          await json('/action', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+            body: JSON.stringify({
+              action: 'stop-folder',
+              session: sessionId,
+              workspace,
+              folderPath: folderObj.path,
+            }),
+          })
+          triggerRefresh()
+        } catch (error) {
+          setActionError(error.message)
+        } finally {
+          setBusy(false)
+        }
+      }
+
+      async function addFolder() {
+        const pathVal = addPathInput.trim()
+        if (!pathVal || modalBusy) return
+        setModalBusy(true)
+        setModalError('')
+        try {
+          const res = await json('/folders', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+            body: JSON.stringify({ action: 'add', path: pathVal }),
+          })
+          setModalMode('')
+          setAddPathInput('')
+          if (workspace) setWorkspace('')
+          setSelectedFolder(res.folderPath)
+          setViewMode(res.appCount > 1 ? 'folder' : 'app')
+          triggerRefresh()
+          showToast({
+            type: 'ok',
+            title: res.restored ? `已恢复文件夹「${res.name}」` : `已添加文件夹「${res.name}」`,
+            message: `扫描到 ${res.appCount} 个应用`,
+          })
+        } catch (error) {
+          setModalError(error.message)
+        } finally {
+          setModalBusy(false)
+        }
+      }
+
+      async function removeFolders(paths, folderLabel = '') {
+        const list = Array.isArray(paths) ? paths : [paths]
+        if (!list.length) return
+        setModalBusy(true)
+        setModalError('')
+        try {
+          const res = await json('/folders', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+            body: JSON.stringify({ action: 'remove', session: sessionId, workspace, paths: list }),
+          })
+          setCleanChecked({})
+          triggerRefresh()
+          if (res.removed?.length === 1) {
+            const item = res.removed[0]
+            showToast({
+              type: 'info',
+              placement: 'sidebar',
+              title: `已从列表移出文件夹「${folderLabel || item.path}」`,
+              message: '未删除本地文件，可随时恢复。',
+              undo: async () => {
+                await json('/folders', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+                  body: JSON.stringify(
+                    item.source === 'custom'
+                      ? { action: 'add', path: item.path }
+                      : { action: 'restore', path: item.path },
+                  ),
+                })
+                setToast(null)
+                triggerRefresh()
+              },
+            })
+          }
+        } catch (error) {
+          if (modalMode) setModalError(error.message)
+          else showToast({ type: 'error', title: '无法移出文件夹', message: error.message })
+        } finally {
+          setModalBusy(false)
+        }
+      }
+
+      async function restoreFolders(target) {
+        setModalBusy(true)
+        setModalError('')
+        try {
+          await json('/folders', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+            body: JSON.stringify(target === 'all' ? { action: 'restore', all: true } : { action: 'restore', path: target }),
+          })
+          triggerRefresh()
+        } catch (error) {
+          setModalError(error.message)
+        } finally {
+          setModalBusy(false)
+        }
+      }
+
+      async function removeApps(paths, appLabel = '') {
+        const list = Array.isArray(paths) ? paths : [paths]
+        if (!list.length) return
+        setModalBusy(true)
+        setModalError('')
+        try {
+          const res = await json('/folders', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+            body: JSON.stringify({ action: 'remove-app', session: sessionId, workspace, paths: list }),
+          })
+          triggerRefresh()
+          if (res.removed?.length === 1) {
+            const item = res.removed[0]
+            showToast({
+              type: 'info',
+              placement: 'sidebar',
+              title: `已从列表移出应用「${appLabel || item.name || item.path}」`,
+              message: '未删除本地文件，可随时恢复。',
+              undo: async () => {
+                await json('/folders', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+                  body: JSON.stringify({ action: 'restore-app', path: item.path }),
+                })
+                setToast(null)
+                triggerRefresh()
+              },
+            })
+          }
+        } catch (error) {
+          if (modalMode) setModalError(error.message)
+          else showToast({ type: 'error', title: '无法移出应用', message: error.message })
+        } finally {
+          setModalBusy(false)
+        }
+      }
+
+      async function restoreApps(target) {
+        setModalBusy(true)
+        setModalError('')
+        try {
+          await json('/folders', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+            body: JSON.stringify({ action: 'restore-app', path: target }),
+          })
+          triggerRefresh()
+        } catch (error) {
+          setModalError(error.message)
+        } finally {
+          setModalBusy(false)
+        }
+      }
+
+      async function loadGlobalSettings(forceRefresh = false) {
+        setEnvLoading(true)
+        setEnvNotice(null)
+        try {
+          const res = await json('/settings' + (forceRefresh ? '?refresh=1' : ''))
+          setEnvData(res)
+          const base = JSON.parse(JSON.stringify(res.settings || {}))
+          // 若历史曾把 F9 全局默认路径存在浏览器 localStorage 且服务端尚未填，自动带入草稿方便迁移
+          const legacyDefaults = readPrefs().f9Defaults || {}
+          if (base.f9) {
+            for (const k of ['javaHome', 'mavenBin', 'mavenSettings', 'jrebelJar']) {
+              if (!base.f9[k] && typeof legacyDefaults[k] === 'string' && legacyDefaults[k].trim()) {
+                base.f9[k] = legacyDefaults[k].trim()
+              }
+            }
+          }
+          setEnvDraft(base)
+        } catch (error) {
+          setEnvNotice({ type: 'error', text: error.message })
+        } finally {
+          setEnvLoading(false)
+        }
+      }
+
+      function focusEnvField(fullKey) {
+        if (!fullKey) return
+        setEnvFocusKey(fullKey)
+        setTimeout(() => {
+          const box = envBodyRef.current?.querySelector(`[data-env-key="${fullKey}"]`)
+          if (box) {
+            box.scrollIntoView({ block: 'center', behavior: 'smooth' })
+            const inp = box.querySelector('input')
+            if (inp) inp.focus()
+          }
+        }, 40)
+      }
+
+      function openSettingsModal(focusKey = '') {
+        const autoFocusKey = focusKey || envSummary?.missingItems?.[0]?.key || ''
+        setEnvFocusKey(autoFocusKey)
+        setEnvNotice(null)
+        setModalError('')
+        setModalMode('settings')
+        void loadGlobalSettings(false).then(() => {
+          if (autoFocusKey) focusEnvField(autoFocusKey)
+        })
+      }
+
+      function updateEnvDraft(section, key, value) {
+        setEnvDraft(prev => {
+          const base = prev || { f10: {}, f9: {}, frontend: {}, defaults: {} }
+          return {
+            ...base,
+            [section]: { ...(base[section] || {}), [key]: value },
+          }
+        })
+        setEnvNotice(null)
+      }
+
+      async function saveGlobalSettings() {
+        if (!envDraft || envSaving) return
+        setEnvSaving(true)
+        setEnvNotice(null)
+        try {
+          const res = await json('/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+            body: JSON.stringify(envDraft),
+          })
+          setEnvData(res)
+          setEnvDraft(JSON.parse(JSON.stringify(res.settings || {})))
+          setEnvNotice({ type: 'ok', text: '全局环境配置已校验并保存生效。' })
+          triggerRefresh()
+        } catch (error) {
+          setEnvNotice({ type: 'error', text: error.message })
+        } finally {
+          setEnvSaving(false)
+        }
+      }
+
+      async function saveConfig() {
+        if (!project || !configDraft || configSaving) return
+        setConfigSaving(true)
+        setConfigNotice(null)
+        try {
+          const parsedDebug = Number(debugPortInput)
+          const parsedFe = Number(frontendPortInput)
+          const prefPatch = { customVisitPath: customVisitInput.trim() }
+          if (project.framework !== 'frontend') {
+            if (Number.isInteger(parsedDebug) && parsedDebug >= 1 && parsedDebug <= 65535) prefPatch.debugPort = parsedDebug
+          } else {
+            if (Number.isInteger(parsedFe) && parsedFe >= 1 && parsedFe <= 65535) prefPatch.frontendPort = parsedFe
+          }
+          saveProjectPref(project.directory, prefPatch)
+
+          if (project.framework === 'f9') {
+            saveF9Prefs(project.directory, {
+              syncModules: syncModulesInput,
+              jrebel: jrebelInput,
+              javaHome: javaHomeInput.trim(),
+              mavenBin: mavenBinInput.trim(),
+              mavenSettings: mavenSettingsInput.trim(),
+              jrebelJar: jrebelJarInput.trim(),
+            }, false)
+          }
+
+          const sibFe = project.framework !== 'frontend' ? findSiblingFrontendWithVar(project) : null
+          const res = await json('/config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+            body: JSON.stringify({
+              session: sessionId,
+              workspace,
+              project: project.directory,
+              ...configDraft,
+              syncFrontendProxy: project.framework !== 'frontend' ? syncFrontendProxy : false,
+              ...(sibFe ? { frontendDirectory: sibFe.directory } : {}),
+            }),
+          })
+          setConfigData(res.config)
+          setConfigDraft(JSON.parse(JSON.stringify(res.config)))
+          setConfigDirty(false)
+          setRawProject('')
+          setConfigNotice({
+            type: 'ok',
+            text: appActive
+              ? '配置已保存（端口/路径等工程配置修改需重启服务生效；自定义访问入口已立即生效）。'
+              : '配置已保存。',
+          })
+          triggerRefresh()
+        } catch (error) {
+          setConfigNotice({ type: 'error', text: error.message })
+        } finally {
+          setConfigSaving(false)
+        }
+      }
+
+      async function saveRawConfig() {
+        if (!project || rawSaving) return
+        setRawSaving(true)
+        setRawNotice(null)
+        try {
+          const res = await json('/config', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+            body: JSON.stringify({
+              mode: 'raw',
+              session: sessionId,
+              workspace,
+              project: project.directory,
+              file: rawFileId,
+              content: rawContent,
+            }),
+          })
+          setRawContent(res.content)
+          setRawSavedContent(res.content)
+          setConfigProject('')
+          setRawNotice({
+            type: 'ok',
+            text: appActive ? `${rawFileId} 已保存，重启后生效。` : `${rawFileId} 已保存。`,
+          })
+          triggerRefresh()
+        } catch (error) {
+          setRawNotice({ type: 'error', text: error.message })
+        } finally {
+          setRawSaving(false)
+        }
+      }
+
+      async function testDb() {
+        if (!project || dbCheckState?.checking) return
+        setDbCheckState({ checking: true })
+        try {
+          const res = await json('/check-db', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+            body: JSON.stringify({
+              session: sessionId,
+              workspace,
+              project: project.directory,
+              url: configDraft?.jdbc?.url || '',
+            }),
+          })
+          setDbCheckState({ checking: false, ...res })
+        } catch (error) {
+          setDbCheckState({ checking: false, ok: false, message: error.message })
+        }
+      }
+
+      function updateDraft(section, key, value) {
+        setConfigDraft(prev => {
+          if (!prev) return prev
+          return { ...prev, [section]: { ...prev[section], [key]: value } }
+        })
+        setConfigDirty(true)
+        setConfigNotice(null)
+        if (section === 'application' && key === 'port') {
+          setSyncFrontendProxy(Boolean(findSiblingFrontendWithVar(project) || project?.frontend))
+        }
+      }
+
+      const rawDirty = rawLoadedFile === rawFileId && rawProject === project?.directory && rawContent !== rawSavedContent
+      const showSidebar = !sessionId || assembledFolders.length > 1 || projects.length > 1
+
+      const workspaceSelect = sessionId ? null : h('select', {
+        'aria-label': '筛选工作区',
+        value: workspace,
+        disabled: busy,
+        onChange: event => {
+          setWorkspace(event.target.value)
+          setSelectedFolder('')
+          setSelected('')
+          setProfile('')
+          setActionError('')
+        },
+      },
+      h('option', { value: '' }, '全部工作区'),
+      (data?.workspaces || []).map(item => h('option', { key: item.id, value: item.id, title: item.path }, item.title)))
+
+      function renderAppRow(item, { folder = null } = {}) {
+        const itemRuntime = item.runtime || { status: 'idle', active: false }
+        const isSelected = effectiveViewMode === 'app' && project?.directory === item.directory
+        const itemActive = Boolean(itemRuntime.active)
+        const itemRunning = itemRuntime.status === 'running'
+        const itemIsFe = item.framework === 'frontend'
+        const customPath = readPrefs().projectPrefs?.[item.directory]?.customVisitPath || ''
+        const visitUrl = resolveEffectiveUrl(item, itemRuntime, customPath)
+        const displayTitle = item.name
+        const subHint = (item.subPath && item.subPath !== item.name) ? item.subPath : ''
+
+        let subStateText = ''
+        let subStateTone = ''
+        if (itemRuntime.installing) {
+          subStateText = '安装依赖中…'
+          subStateTone = 'accent'
+        } else if (itemRuntime.status === 'failed') {
+          subStateText = '失败'
+          subStateTone = 'bad'
+        } else if (itemRuntime.status === 'starting' || itemRuntime.status === 'waiting-debugger' || itemRuntime.status === 'stopping') {
+          subStateText = states[itemRuntime.status] || itemRuntime.status
+          subStateTone = 'warn'
+        } else if (itemRuntime.status === 'stopped') {
+          subStateText = '已停止'
+        } else if (itemIsFe && !item.web?.depsInstalled && itemRuntime.status === 'idle') {
+          subStateText = '未安装依赖'
+        }
+
+        return h('div', {
+          key: item.directory,
+          role: 'button',
+          tabIndex: 0,
+          className: 'f10-item',
+          'data-selected': isSelected ? 'true' : 'false',
+          onClick: () => selectApp(item),
+          onKeyDown: event => {
+            if (event.key === 'Enter' || event.key === ' ') {
+              event.preventDefault()
+              selectApp(item)
+            }
+          },
+        },
+        h('div', { className: 'f10-item-top' },
+          h('div', { className: 'f10-item-title' },
+            h('span', { className: 'f10-dot', 'data-state': itemRuntime.status }),
+            h('span', { className: 'f10-item-name', title: item.directory }, displayTitle),
+            h('span', { className: 'f10-badge ' + frameworkBadgeClass(item.framework) }, frameworkLabels[item.framework] || 'F10')),
+          h('div', { className: 'f10-item-right' },
+            h('span', { className: 'f10-item-port' }, item.port ? `:${item.port}` : ':?'),
+            itemRunning && visitUrl ? h('a', {
+              className: 'f10-mini-btn f10-mini-btn--visit',
+              href: visitUrl,
+              target: '_blank',
+              rel: 'noopener noreferrer',
+              title: '打开访问：' + visitUrl,
+              onClick: event => event.stopPropagation(),
+            }, '↗') : null,
+            h('button', {
+              type: 'button',
+              className: 'f10-mini-btn ' + (itemActive ? 'f10-mini-btn--stop' : 'f10-mini-btn--start'),
+              disabled: busy || itemRuntime.status === 'stopping' || Boolean(itemRuntime.installing),
+              onClick: event => {
+                event.stopPropagation()
+                void act(itemActive ? 'stop' : 'start', { project: item, profile: '', openLogs: !itemActive })
+              },
+            }, itemActive ? '停止' : '启动'),
+            !sessionId ? h('button', {
+              type: 'button',
+              className: 'f10-mini-btn f10-mini-btn--ghost f10-hover-x',
+              title: '仅从列表移出此应用（不删除本地文件）',
+              onClick: event => {
+                event.stopPropagation()
+                void removeApps(item.directory, item.name)
+              },
+            }, '×') : null)),
+        (subStateText || subHint) ? h('div', { className: 'f10-item-sub' },
+          subStateText ? h('span', {
+            className: 'f10-item-state' + (subStateTone ? ` f10-item-state--${subStateTone}` : ''),
+            title: itemRuntime.error || undefined,
+          }, subStateText) : null,
+          subHint ? h('span', { className: 'f10-item-subpath', title: subHint }, subHint) : null) : null)
+      }
+
+      const allFoldersExpanded = visibleFolderEntries.length > 0 && visibleFolderEntries.every(({ folder }) => {
+        const manual = expandedMap[normKey(folder.path)]
+        return manual !== undefined ? manual : true
+      })
+
+      function toggleAllFolders() {
+        const nextOpen = !allFoldersExpanded
+        const nextMap = { ...expandedMap }
+        for (const { folder } of visibleFolderEntries) {
+          nextMap[normKey(folder.path)] = nextOpen
+        }
+        setExpandedMap(nextMap)
+      }
+
+      const inDebugMode = Boolean(effectiveViewMode === 'app' && project && project.framework !== 'frontend' && activeTab === 'debug')
+      const hasSidebar = inDebugMode || showSidebar
+      const visibleSidebar = hasSidebar && !sidebarCollapsed
+
+      const dbgStateView = debugState || {
+        connected: false,
+        attaching: false,
+        paused: false,
+        debugPort: runtime?.debugPort || null,
+        thread: '',
+        location: null,
+        frames: [],
+        locals: [],
+        localsWarning: '',
+        breakpoints: [],
+        consoleLines: [],
+        lastThreadDump: null,
+        error: '',
+      }
+      const dbgBps = dbgStateView.breakpoints || []
+      const bpCountByModule = new Map()
+      const bpCountByFile = new Map()
+      for (const bp of dbgBps) {
+        if (bp.moduleName) bpCountByModule.set(bp.moduleName, (bpCountByModule.get(bp.moduleName) || 0) + 1)
+        if (bp.moduleName && bp.relativePath) {
+          const fKey = `${bp.moduleName}::${bp.relativePath}`
+          bpCountByFile.set(fKey, (bpCountByFile.get(fKey) || 0) + 1)
+        }
+      }
+
+      const renderDbgTreeLeaf = (file, showSub = false) => {
+        const isCur = openSource && !openSource.notFound && openSource.id === file.id
+        const fileBpCnt = bpCountByFile.get(file.id) || 0
+        return h('button', {
+          key: file.id,
+          type: 'button',
+          className: 'f10-dbg-tree-row',
+          'data-selected': isCur ? 'true' : 'false',
+          title: `${file.moduleName} / ${file.relativePath}`,
+          onClick: () => {
+            void openSourceFile(project, file.moduleName, file.relativePath)
+            setMobileListOpen(false)
+          },
+        },
+        h('span', { className: 'f10-dbg-tree-c', 'aria-hidden': true }, 'C'),
+        h('span', { className: 'f10-dbg-tree-label' }, `${file.className}.java`),
+        showSub ? h('span', { className: 'f10-dbg-tree-sub', title: `${file.moduleName} · ${file.packageName}` }, file.packageName || file.moduleName) : null,
+        fileBpCnt > 0 ? h('span', { className: 'f10-dbg-tree-bp', title: `${fileBpCnt} 个断点` }) : null,
+        fileBpCnt > 1 ? h('span', { className: 'f10-dbg-tree-cnt' }, String(fileBpCnt)) : null)
+      }
+
+      const debugSidebar = inDebugMode ? h('aside', {
+        className: 'f10-sidebar',
+        'data-open': mobileListOpen ? 'true' : 'false',
+        'aria-label': '工程源码二级菜单',
+      },
+      h('div', { className: 'f10-side-subhead' },
+        h('div', { className: 'f10-side-subback' },
+          h('button', {
+            type: 'button',
+            className: 'f10-btn f10-btn--sm',
+            title: '返回一级工程列表与运行日志',
+            onClick: () => {
+              setActiveTab('logs')
+              setMobileListOpen(false)
+            },
+          }, icon('back'), '返回工程列表'),
+          h('button', {
+            type: 'button',
+            className: 'f10-mini-btn f10-mini-btn--ghost',
+            disabled: sourceListLoading,
+            title: '重新扫描模块与源码',
+            onClick: () => {
+              if (sourceQuery.trim()) void loadSourceList(project, sourceQuery)
+              else void loadSourceTree(project)
+            },
+          }, icon('refresh'))),
+        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '6px' } },
+          h('span', {
+            style: { fontSize: '12.5px', fontWeight: 700, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' },
+            title: project.directory,
+          }, project.name || '工程源码'),
+          h('span', { className: 'f10-badge' }, `${sourceTree.rootCount || sourceFiles.rootCount || 0} 模块`)),
+        h('div', { className: 'f10-search' },
+          icon('search'),
+          h('input', {
+            type: 'search',
+            'aria-label': '搜类名、包名或模块',
+            placeholder: '搜类名 / 包名 / 模块…',
+            value: sourceQuery,
+            onChange: event => setSourceQuery(event.target.value),
+          }))),
+      h('div', { className: 'f10-dbg-tree' },
+        sourceListLoading
+          ? h('div', { style: { padding: '8px', fontSize: '12px', color: 'var(--f10-faint)' } }, '正在扫描源码…')
+          : (sourceQuery.trim()
+            ? (sourceFiles.files.length
+              ? sourceFiles.files.map(file => renderDbgTreeLeaf(file, true))
+              : h('div', { style: { padding: '8px', fontSize: '12px', color: 'var(--f10-faint)' } }, '未找到匹配的 Java 源码文件。'))
+            : (sourceTree.modules.length
+              ? sourceTree.modules.map(mod => {
+                const modOpen = Boolean(sourceTreeExp.modules[mod.moduleName])
+                const modData = sourceTree.packagesByModule[mod.moduleName]
+                const modBpCnt = bpCountByModule.get(mod.moduleName) || 0
+                return h('div', { key: mod.moduleName },
+                  h('button', {
+                    type: 'button',
+                    className: 'f10-dbg-tree-row',
+                    'data-empty': !mod.hasFiles ? 'true' : 'false',
+                    title: mod.hasFiles ? `模块：${mod.moduleName}` : `${mod.moduleName}（无 .java 源码）`,
+                    onClick: () => {
+                      if (!mod.hasFiles) return
+                      const nextOpen = !modOpen
+                      setSourceTreeExp(prev => ({
+                        ...prev,
+                        modules: { ...prev.modules, [mod.moduleName]: nextOpen },
+                      }))
+                      if (nextOpen && !modData) void loadModulePackages(project, mod.moduleName)
+                    },
+                  },
+                  h('span', { className: 'f10-dbg-tree-caret', 'data-open': modOpen ? 'true' : 'false' }, icon('chevron')),
+                  icon('folder'),
+                  h('span', { className: 'f10-dbg-tree-label', style: { fontWeight: 700 } }, mod.moduleName),
+                  !mod.hasFiles ? h('span', { className: 'f10-dbg-tree-cnt' }, '空') : null,
+                  modData ? h('span', { className: 'f10-dbg-tree-cnt' }, String(modData.fileCount)) : null,
+                  modBpCnt > 0 ? h('span', { className: 'f10-dbg-tree-bp', title: `含 ${modBpCnt} 个断点` }) : null),
+                  modOpen ? h('div', { className: 'f10-dbg-tree-group' },
+                    sourceTreeLoadingMod === mod.moduleName && !modData
+                      ? h('div', { style: { padding: '4px 6px', fontSize: '11.5px', color: 'var(--f10-faint)' } }, '加载包结构…')
+                      : (modData?.packages?.length
+                        ? modData.packages.map(pkg => {
+                          const pKey = `${mod.moduleName}::${pkg.packageName}`
+                          const pkgOpen = Boolean(sourceTreeExp.pkgs[pKey])
+                          return h('div', { key: pKey },
+                            h('button', {
+                              type: 'button',
+                              className: 'f10-dbg-tree-row',
+                              title: pkg.packageName,
+                              onClick: () => setSourceTreeExp(prev => ({
+                                ...prev,
+                                pkgs: { ...prev.pkgs, [pKey]: !pkgOpen },
+                              })),
+                            },
+                            h('span', { className: 'f10-dbg-tree-caret', 'data-open': pkgOpen ? 'true' : 'false' }, icon('chevron')),
+                            icon('pkg'),
+                            h('span', { className: 'f10-dbg-tree-label' }, pkg.packageName),
+                            h('span', { className: 'f10-dbg-tree-cnt' }, String(pkg.files.length))),
+                            pkgOpen ? h('div', { className: 'f10-dbg-tree-group' },
+                              pkg.files.map(file => renderDbgTreeLeaf(file, false))) : null)
+                        })
+                        : h('div', { style: { padding: '4px 6px', fontSize: '11.5px', color: 'var(--f10-faint)' } }, '该模块暂无 Java 文件'))) : null)
+              })
+              : h('div', { style: { padding: '8px', fontSize: '12px', color: 'var(--f10-faint)' } }, '未扫描到 Java 源码根目录。'))),
+        (sourceQuery.trim() && sourceFiles.truncated) || sourceTree.legacyFallback
+          ? h('div', { style: { padding: '6px 8px', fontSize: '11px', color: 'var(--f10-warn)' } },
+            sourceTree.legacyFallback
+              ? '当前按兼容模式聚合前 400 个类；重启 DSH 后支持按模块懒加载全工程源码。'
+              : '匹配结果较多仅显示前 400 项，请输入更精确的关键字。') : null)) : null
+
+      const appSidebar = showSidebar ? h('aside', { className: 'f10-sidebar', 'data-open': mobileListOpen ? 'true' : 'false', 'aria-label': 'Epoint 文件夹与项目列表' },
+        h('div', { className: 'f10-side-head' },
+          h('div', { className: 'f10-side-title-row' },
+            h('div', { className: 'f10-brand' },
+              h('span', { className: 'f10-mark', 'aria-hidden': true }, 'EP'),
+              h('span', { className: 'f10-side-title' }, 'Epoint 运行')),
+            h('span', { className: 'f10-badge ' + (activeAppCount ? 'f10-badge--ok' : '') },
+              activeAppCount ? `${activeAppCount} 运行中` : `${assembledFolders.length} 组`)),
+          h('div', { className: 'f10-side-tools' },
+            !sessionId ? h('button', {
+              type: 'button',
+              className: 'f10-btn f10-btn--sm',
+              title: '添加本地项目文件夹',
+              onClick: () => { setModalError(''); setModalMode('add') },
+            }, '+ 添加') : null,
+            !sessionId ? h('button', {
+              type: 'button',
+              className: 'f10-btn f10-btn--sm',
+              title: '清理与管理列表文件夹',
+              onClick: () => { setModalError(''); setCleanChecked({}); setModalMode('clean') },
+            }, '清理', hiddenTotal > 0 ? h('span', { className: 'f10-badge f10-badge--warn' }, String(hiddenTotal)) : null) : null,
+            h('div', { className: 'f10-side-tools-right' },
+              h('button', {
+                type: 'button',
+                className: 'f10-btn f10-btn--sm',
+                title: '配置本机 JDK / Gradle / Maven / 前端运行环境（默认自动探测，探测不到可手动维护）',
+                onClick: () => openSettingsModal(''),
+              }, icon('settings'), '环境',
+              (envSummary?.relevantMissingCount > 0)
+                ? h('span', { className: 'f10-badge f10-badge--warn' }, String(envSummary.relevantMissingCount))
+                : null),
+              visibleFolderEntries.length > 0 ? h('button', {
+                type: 'button',
+                className: 'f10-btn f10-btn--sm',
+                disabled: Boolean(listSearch.trim()),
+                title: listSearch.trim() ? '搜索状态下默认全部展开' : (allFoldersExpanded ? '全部收起文件夹' : '全部展开文件夹'),
+                onClick: toggleAllFolders,
+              }, icon(allFoldersExpanded ? 'fold' : 'unfold')) : null,
+              h('button', {
+                type: 'button',
+                className: 'f10-btn f10-btn--sm',
+                title: '重新扫描工作区',
+                onClick: triggerRefresh,
+              }, icon('refresh')))),
+          workspaceSelect,
+          h('div', { className: 'f10-pills' },
+            h('button', {
+              type: 'button',
+              className: 'f10-pill',
+              'aria-pressed': listFilter === 'all' ? 'true' : 'false',
+              onClick: () => setListFilter('all'),
+            }, `全部 (${projects.length})`),
+            h('button', {
+              type: 'button',
+              className: 'f10-pill',
+              'aria-pressed': listFilter === 'active' ? 'true' : 'false',
+              onClick: () => setListFilter('active'),
+            }, `运行中 (${activeAppCount})`)),
+          h('div', { className: 'f10-search' },
+            icon('search'),
+            h('input', {
+              type: 'search',
+              'aria-label': '搜索文件夹或应用',
+              placeholder: '搜文件夹、F9/F10/前端、端口或库…',
+              value: listSearch,
+              onChange: event => setListSearch(event.target.value),
+            }))),
+        h('div', { className: 'f10-list' },
+          visibleFolderEntries.length ? visibleFolderEntries.map(({ folder, apps, totalActive }) => {
+            const fKey = normKey(folder.path)
+            const isFolderSelected = effectiveViewMode === 'folder' && activeFolderObj && normKey(activeFolderObj.path) === fKey
+            const manual = expandedMap[fKey]
+            const isExpanded = listSearch.trim()
+              ? true
+              : (manual !== undefined ? manual : true)
+
+            return h('div', {
+              key: folder.path,
+              className: 'f10-folder-box',
+              'data-selected': isFolderSelected ? 'true' : 'false',
+            },
+            h('div', { className: 'f10-folder-head' },
+              h('button', {
+                type: 'button',
+                className: 'f10-folder-caret',
+                'data-open': isExpanded ? 'true' : 'false',
+                'aria-label': isExpanded ? '收起子应用' : '展开子应用',
+                onClick: event => {
+                  event.stopPropagation()
+                  setExpandedMap(prev => ({ ...prev, [fKey]: !isExpanded }))
+                },
+              }, icon('chevron')),
+              h('button', {
+                type: 'button',
+                className: 'f10-folder-main',
+                title: `查看「${folder.name}」全局总览 (${folder.path})`,
+                onClick: () => selectFolderView(folder),
+              },
+              icon('folder'),
+              h('span', { className: 'f10-folder-name' }, folder.name),
+              h('span', { className: 'f10-folder-count' }, `${apps.length} 应用`),
+              totalActive > 0 ? h('span', { className: 'f10-badge f10-badge--ok' }, `${totalActive} 运行`) : null),
+              h('div', { className: 'f10-folder-actions' },
+                totalActive > 0 ? h('button', {
+                  type: 'button',
+                  className: 'f10-mini-btn f10-mini-btn--stop',
+                  disabled: busy,
+                  title: '停止该文件夹下所有运行中服务',
+                  onClick: event => {
+                    event.stopPropagation()
+                    void stopFolderApps(folder)
+                  },
+                }, '全停') : null,
+                !sessionId ? h('button', {
+                  type: 'button',
+                  className: 'f10-mini-btn f10-mini-btn--ghost f10-hover-x',
+                  title: '移出整个文件夹（不删除本地文件）',
+                  onClick: event => {
+                    event.stopPropagation()
+                    void removeFolders(folder.path, folder.name)
+                  },
+                }, '×') : null)),
+            isExpanded ? h('div', { className: 'f10-folder-apps' },
+              apps.map(app => renderAppRow(app, { folder }))) : null)
+          }) : h('div', { className: 'f10-empty', style: { padding: '14px 8px', textAlign: 'center' } },
+            projects.length ? '没有匹配的文件夹或应用。' : (hiddenTotal ? '当前列表已清理，可点击上方「清理」恢复或「+ 添加」。' : '当前范围内未发现 F10、F9 或前端工程。'))),
+        toast?.placement === 'sidebar' ? h('div', { className: 'f10-side-undo', role: 'status' },
+          h('div', { className: 'f10-side-undo-text' },
+            h('div', { className: 'f10-side-undo-title', title: toast.title }, toast.title),
+            toast.message ? h('div', { className: 'f10-side-undo-sub' }, toast.message) : null),
+          toast.undo ? h('button', {
+            type: 'button',
+            className: 'f10-btn f10-btn--sm f10-btn--primary',
+            onClick: () => { void toast.undo() },
+          }, '撤销') : null,
+          h('button', {
+            type: 'button',
+            className: 'f10-mini-btn f10-mini-btn--ghost',
+            title: '关闭提示',
+            onClick: () => setToast(null),
+          }, '×')) : null) : null
+
+      const sidebar = inDebugMode ? debugSidebar : appSidebar
+
+      let mainContent
+      if (effectiveViewMode === 'empty') {
+        let hint = '正在扫描 F10 / F9 / 前端工程…'
+        if (connectionError) hint = '连接 DSH 服务失败'
+        else if (data) hint = sessionId
+          ? '当前会话目录及子目录未找到 F10 (Gradle)、F9 (Maven/Tomcat7) 或 Web 前端工程。'
+          : (hiddenTotal ? '当前列表项目已全部清理移出。' : '已登记的工作区中暂未找到 F10、F9 或 Web 前端工程。')
+        mainContent = h('div', { className: 'f10-main' },
+          h('div', { className: 'f10-empty-panel' },
+            h('div', { style: { fontSize: '15px', fontWeight: 700 } }, hint),
+            !sessionId ? h('div', { style: { color: 'var(--f10-faint)', fontSize: '12px' } },
+              hiddenTotal
+                ? `有 ${hiddenTotal} 项已清理隐藏的文件夹或应用可随时恢复，也可通过「+ 添加」直接加入本地文件夹。`
+                : '请在 DSH 侧栏登记工作区或点击左上角「+ 添加」选择本地项目文件夹后点击刷新。') : null,
+            connectionError ? h('div', { className: 'f10-notice f10-notice--error', role: 'alert' }, connectionError) : null,
+            h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+              !sessionId ? h('button', {
+                type: 'button', className: 'f10-btn f10-btn--primary',
+                onClick: () => { setModalError(''); setModalMode('add') },
+              }, '+ 添加文件夹') : null,
+              !sessionId && hiddenTotal > 0 ? h('button', {
+                type: 'button', className: 'f10-btn',
+                onClick: () => { setModalError(''); setCleanChecked({}); setModalMode('clean') },
+              }, `恢复已清理 (${hiddenTotal})`) : null,
+              h('button', { type: 'button', className: 'f10-btn', onClick: () => openSettingsModal('') }, icon('settings'), '环境配置'),
+              h('button', { type: 'button', className: 'f10-btn', onClick: triggerRefresh }, icon('refresh'), '重新扫描'))))
+      } else if (effectiveViewMode === 'folder' && activeFolderObj) {
+        const folder = activeFolderObj
+        const folderActiveApps = folder.apps.filter(a => a.runtime?.active)
+        const folderEvents = folder.events || []
+        const sortedFolderApps = folder.apps.slice().sort((a, b) => {
+          const aOrder = a.framework === 'frontend' ? 1 : 0
+          const bOrder = b.framework === 'frontend' ? 1 : 0
+          if (aOrder !== bOrder) return aOrder - bOrder
+          return `${a.subPath || ''} ${a.name}`.localeCompare(`${b.subPath || ''} ${b.name}`)
+        })
+
+        mainContent = h('div', { className: 'f10-main' },
+          showSidebar ? h('div', { className: 'f10-mobile-bar' },
+            h('button', {
+              type: 'button', className: 'f10-btn f10-btn--sm',
+              onClick: () => setMobileListOpen(open => !open),
+            }, mobileListOpen ? '收起列表' : `切换文件夹 (${assembledFolders.length} · ${activeAppCount} 运行中)`),
+            h('button', { type: 'button', className: 'f10-btn f10-btn--sm', onClick: triggerRefresh }, icon('refresh'), '刷新')) : null,
+
+          h('header', { className: 'f10-head' },
+            h('div', { className: 'f10-head-row' },
+              h('div', { className: 'f10-head-info' },
+                h('div', { className: 'f10-head-title' },
+                  h('span', { className: 'f10-badge f10-badge--accent' }, icon('folder'), '项目全局总览'),
+                  h('h2', null, folder.name),
+                  h('span', { className: 'f10-badge' }, `共 ${folder.apps.length} 个应用`),
+                  folderActiveApps.length > 0
+                    ? h('span', { className: 'f10-badge f10-badge--ok' }, `${folderActiveApps.length} 个运行中`)
+                    : h('span', { className: 'f10-badge' }, '全部未启动')),
+                h('div', { className: 'f10-path', title: folder.path }, folder.path)),
+              h('div', { className: 'f10-head-actions' },
+                folderActiveApps.length > 0 ? h('button', {
+                  type: 'button',
+                  className: 'f10-btn f10-btn--danger',
+                  disabled: busy,
+                  onClick: () => void stopFolderApps(folder),
+                }, icon('stop'), '全部停止') : null,
+                !sessionId ? h('button', {
+                  type: 'button',
+                  className: 'f10-btn',
+                  disabled: busy,
+                  title: '从列表移出该文件夹（不删除本地文件）',
+                  onClick: () => void removeFolders(folder.path, folder.name),
+                }, '移出列表') : null)),
+            h('div', { className: 'f10-notice f10-notice--info' },
+              '按系统依赖顺序逐个启动下方应用；启动就绪后可直接点击「打开访问 ↗」，或点击应用名称查看详细日志与配置。'),
+            (actionError || connectionError) ? h('div', { role: 'alert', className: 'f10-notice f10-notice--error' }, actionError || connectionError) : null),
+
+          h('div', { className: 'f10-body f10-body--scroll' },
+            h('div', { style: { display: 'flex', flexDirection: 'column', gap: '8px' } },
+              sortedFolderApps.map((app, index) => {
+                const rt = app.runtime || { status: 'idle', active: false }
+                const isAct = Boolean(rt.active)
+                const isRun = rt.status === 'running'
+                const isFe = app.framework === 'frontend'
+                const needDeps = isFe && (!app.web?.depsInstalled || rt.missingDeps)
+                const installing = Boolean(rt.installing)
+                const customPath = readPrefs().projectPrefs?.[app.directory]?.customVisitPath || ''
+                const visitUrl = resolveEffectiveUrl(app, rt, customPath)
+                const matchedSibPort = isFe ? app.web?.matchedBackendPort : null
+                const proxyBad = isFe && app.web?.proxyMismatch && matchedSibPort
+
+                return h('div', { key: app.directory, className: 'f10-ov-card' },
+                  h('div', { className: 'f10-ov-info' },
+                    h('div', { className: 'f10-ov-title' },
+                      h('span', { style: { font: '12px Consolas,monospace', color: 'var(--f10-faint)' } }, `${index + 1}.`),
+                      h('span', { className: 'f10-dot', 'data-state': rt.status }),
+                      h('button', {
+                        type: 'button',
+                        className: 'f10-ov-name',
+                        onClick: () => selectApp(app, 'logs'),
+                      }, app.name),
+                      h('span', { className: 'f10-badge ' + frameworkBadgeClass(app.framework) }, frameworkLabels[app.framework] || 'F10'),
+                      app.subPath ? h('span', { className: 'f10-badge' }, app.subPath) : null,
+                      h('span', { className: 'f10-status' }, states[rt.status] || rt.status)),
+                    h('div', { className: 'f10-chips' },
+                      h('span', { className: 'f10-chip' }, `:${app.port ?? '?'}`),
+                      visitUrl ? h('span', { className: 'f10-chip' }, visitUrl + (customPath ? '（自定义）' : '')) : null,
+                      !isFe && app.dbSummary?.label ? h('span', { className: 'f10-chip' }, icon('db'), app.dbSummary.label) : null,
+                      app.framework === 'f9' && app.maven?.relatedModules?.length > 0
+                        ? h('span', { className: 'f10-chip' }, `关联 ${app.maven.relatedModules.length} 模块`) : null,
+                      isFe ? h('span', { className: 'f10-chip' }, `${app.web?.packageManager || 'pnpm'} · ${app.web?.bundler || 'vite'}`) : null,
+                      needDeps && !isAct ? h('span', { className: 'f10-badge f10-badge--warn' }, '未安装依赖') : null,
+                      proxyBad ? h('span', { className: 'f10-badge f10-badge--warn' }, `代理指向 ${app.web.backendServerUrl}（同组 :${matchedSibPort}）`) : null)),
+                  h('div', { className: 'f10-ov-actions' },
+                    isRun && visitUrl ? h('a', {
+                      className: 'f10-btn f10-btn--sm f10-btn--success',
+                      href: visitUrl,
+                      target: '_blank',
+                      rel: 'noopener noreferrer',
+                    }, icon('external'), '打开访问 ↗') : null,
+                    !isAct && needDeps ? h('button', {
+                      type: 'button',
+                      className: 'f10-btn f10-btn--sm f10-btn--primary',
+                      disabled: busy || installing,
+                      onClick: () => { void act('install', { project: app, openLogs: true }) },
+                    }, icon('download'), installing ? '安装中…' : `安装依赖 (${app.web?.packageManager || 'pnpm'})`) : null,
+                    !isAct ? h('button', {
+                      type: 'button',
+                      className: 'f10-btn f10-btn--sm' + (needDeps ? '' : ' f10-btn--primary'),
+                      disabled: busy || installing,
+                      onClick: () => { void act('start', { project: app, profile: '' }) },
+                    }, icon('play'), '启动') : null,
+                    isAct ? h('button', {
+                      type: 'button',
+                      className: 'f10-btn f10-btn--sm',
+                      disabled: busy || rt.status === 'stopping',
+                      onClick: () => { void act('restart', { project: app }) },
+                    }, icon('restart'), '重启') : null,
+                    isAct ? h('button', {
+                      type: 'button',
+                      className: 'f10-btn f10-btn--sm f10-btn--danger',
+                      disabled: busy || rt.status === 'stopping',
+                      onClick: () => { void act('stop', { project: app }) },
+                    }, icon('stop'), '停止') : null,
+                    h('button', {
+                      type: 'button',
+                      className: 'f10-btn f10-btn--sm',
+                      onClick: () => selectApp(app, 'logs'),
+                    }, '日志/配置')))
+              })),
+
+            h('section', { className: 'f10-events-card' },
+              h('div', { className: 'f10-events-head' },
+                h('span', { className: 'f10-cfg-title' }, `本文件夹实时动态 (${folderEvents.length})`),
+                h('span', { className: 'f10-cfg-sub' }, '最近运行与启停状态汇总')),
+              h('div', { className: 'f10-events-list' },
+                folderEvents.length ? folderEvents.map(ev => h('div', { key: ev.id, className: 'f10-event-row' },
+                  h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap', minWidth: 0 } },
+                    h('span', { style: { color: 'var(--f10-faint)' } }, formatIsoTime(ev.time)),
+                    h('span', { className: 'f10-badge ' + frameworkBadgeClass(ev.framework) }, frameworkLabels[ev.framework] || 'F10'),
+                    h('strong', null, ev.appName),
+                    h('span', {
+                      style: {
+                        color: ev.level === 'error' ? 'var(--f10-bad)' : ev.level === 'ok' ? 'var(--f10-ok)' : ev.level === 'warn' ? 'var(--f10-warn)' : 'var(--f10-ink)',
+                      },
+                    }, ev.text)),
+                  h('button', {
+                    type: 'button',
+                    className: 'f10-mini-btn f10-mini-btn--ghost',
+                    onClick: () => {
+                      const targetApp = folder.apps.find(a => a.directory === ev.appDir)
+                      if (targetApp) selectApp(targetApp, 'logs')
+                    },
+                  }, '看日志'))) : h('span', { className: 'f10-empty' }, '在上方点击任意应用的「启动」后，此处会汇总实时状态动态。')))))
+      } else {
+        const isF9 = project.framework === 'f9'
+        const isFe = project.framework === 'frontend'
+        const f9Modules = project.maven?.relatedModules || []
+        const detectedTc = project.maven?.toolchain || {}
+        const effectiveJavaHome = javaHomeInput.trim() || detectedTc.javaHome || ''
+        const effectiveMavenBin = mavenBinInput.trim() || detectedTc.mavenBin || ''
+        const missingF9Toolchain = isF9 && (!effectiveJavaHome || !effectiveMavenBin)
+        const f10Tc = project.f10?.toolchain || {}
+        const missingF10Gradle = !isFe && !isF9 && !(f10Tc.gradleLauncher || envSummary?.f10?.gradleOk)
+        const missingF10Java = !isFe && !isF9 && !(f10Tc.javaHome || envSummary?.f10?.javaOk)
+        const fePm = isFe ? (project.web?.packageManager || 'pnpm') : (project.frontend?.packageManager || '')
+        const missingFeLauncher = Boolean(fePm && envSummary?.frontend && !envSummary.frontend[fePm + 'Ok'])
+        const needFrontendInstall = isFe && (!project.web?.depsInstalled || runtime?.missingDeps)
+        const frontendInstalling = Boolean(runtime?.installing)
+
+        const displayedProfile = appActive ? (runtime?.profile || '') : profile
+        const btn = (label, action, disabled, className, glyph, title = '') => h('button', {
+          type: 'button',
+          title: title || undefined,
+          className: 'f10-btn' + (className ? ' ' + className : ''),
+          disabled: busy || pendingSelection || disabled,
+          onClick: event => {
+            event.stopPropagation()
+            void act(action, { openLogs: action !== 'clear-logs' && action !== 'stop' })
+          },
+        }, icon(glyph), h('span', null, label))
+
+        const fallbackConfigFiles = isFe
+          ? [{ id: project.web?.viteConfigFile || 'package.json', label: '前端配置', sensitive: false }]
+          : [{ id: 'jdbc.properties', label: '数据库配置', sensitive: true }]
+        const configFiles = (configData?.framework === project.framework && configData?.files)
+          ? configData.files
+          : (data?.configFilesMap?.[project.framework] || fallbackConfigFiles)
+        const currentRawMeta = configFiles.find(f => f.id === rawFileId)
+        const activeCustomPath = readPrefs().projectPrefs?.[project.directory]?.customVisitPath || ''
+        const effectiveUrl = resolveEffectiveUrl(project, runtime, getCustomVisitPath(project.directory))
+        const headVisitUrl = resolveEffectiveUrl(project, runtime, activeCustomPath)
+        const siblingBackend = isFe ? findSiblingBackendForFrontend(project) : null
+        const matchedSibPort = isFe ? (project.web?.matchedBackendPort || siblingBackend?.port) : null
+        const proxyBad = isFe && project.web?.proxyMismatch && matchedSibPort
+        const serverDebugSummary = project.directory === data?.selected ? data?.debugSummary : null
+        const effectiveDebugSummary = debugState
+          ? {
+              connected: debugState.connected,
+              attaching: debugState.attaching,
+              paused: debugState.paused,
+              breakpointCount: (debugState.breakpoints || []).length,
+              location: debugState.location,
+            }
+          : serverDebugSummary
+
+        if (inDebugMode) {
+          const dbg = dbgStateView
+          const bps = dbgBps
+          const bpByClassLine = new Set(bps.map(bp => `${bp.className}:${bp.line}`))
+          const pausedLoc = dbg.paused ? dbg.location : null
+          const pausedMatchesOpen = Boolean(
+            pausedLoc && openSource && !openSource.notFound
+            && (openSource.fqcn === pausedLoc.className
+              || String(pausedLoc.className || '').startsWith(openSource.fqcn + '$')
+              || (pausedLoc.sourceFile?.relativePath && pausedLoc.sourceFile.relativePath === openSource.relativePath)),
+          )
+          const findNeedle = codeSearchOpen ? codeSearchQuery.trim().toLowerCase() : ''
+          const matchingLineNos = []
+          if (findNeedle && openSource?.lines?.length) {
+            for (let i = 0; i < openSource.lines.length; i++) {
+              if (openSource.lines[i].toLowerCase().includes(findNeedle)) matchingLineNos.push(i + 1)
+            }
+          }
+          const safeMatchIdx = matchingLineNos.length ? ((codeMatchIdx % matchingLineNos.length) + matchingLineNos.length) % matchingLineNos.length : 0
+          const activeFindLine = matchingLineNos.length ? matchingLineNos[safeMatchIdx] : 0
+
+          function jumpToFindOffset(delta) {
+            if (!matchingLineNos.length) return
+            const nextIdx = ((safeMatchIdx + delta) % matchingLineNos.length + matchingLineNos.length) % matchingLineNos.length
+            setCodeMatchIdx(nextIdx)
+            const targetLine = matchingLineNos[nextIdx]
+            setTimeout(() => {
+              const el = codeViewRef.current?.querySelector(`[data-line="${targetLine}"]`)
+              if (el) el.scrollIntoView({ block: 'center', behavior: 'smooth' })
+            }, 10)
+          }
+
+          mainContent = h('div', { className: 'f10-main' },
+            hasSidebar ? h('div', { className: 'f10-mobile-bar' },
+              h('button', {
+                type: 'button',
+                className: 'f10-btn f10-btn--sm',
+                onClick: () => setMobileListOpen(open => !open),
+              }, mobileListOpen ? '收起源码树' : `源码树 (${sourceTree.rootCount || sourceFiles.rootCount || 0} 模块)`),
+              h('button', {
+                type: 'button',
+                className: 'f10-btn f10-btn--sm',
+                onClick: () => setActiveTab('logs'),
+              }, icon('back'), '退出调试')) : null,
+
+            h('header', { className: 'f10-dbg-topbar' },
+              h('div', { className: 'f10-dbg-topbar-left' },
+                h('button', {
+                  type: 'button',
+                  className: 'f10-btn f10-btn--sm',
+                  title: '退出调试模式，返回运行日志与常规面板',
+                  onClick: () => { setActiveTab('logs'); setMobileListOpen(false) },
+                }, icon('back'), '退出调试'),
+                h('button', {
+                  type: 'button',
+                  className: 'f10-btn f10-btn--sm',
+                  title: sidebarCollapsed ? '展开左侧工程源码树' : '收起左侧源码树，代码全屏显示',
+                  onClick: () => setSidebarCollapsed(c => !c),
+                }, icon('panelLeft'), sidebarCollapsed ? '展开源码树' : '收起树'),
+                h('span', { className: 'f10-badge ' + frameworkBadgeClass(project.framework) }, frameworkLabels[project.framework] || 'F10'),
+                h('span', { className: 'f10-dbg-topbar-title', title: project.directory }, project.name || project.displayName),
+                h('span', { className: 'f10-status', role: 'status' },
+                  h('span', { className: 'f10-dot', 'data-state': appStatus }),
+                  dbg.paused ? `暂停 (${dbg.thread || 'thread'})`
+                    : dbg.connected ? `已挂载 :${dbg.debugPort || runtime?.debugPort}`
+                      : (states[appStatus] || appStatus))),
+
+              h('div', { className: 'f10-dbg-actions' },
+                !appActive ? h('button', {
+                  type: 'button',
+                  className: 'f10-btn f10-btn--sm f10-btn--primary',
+                  disabled: busy || pendingSelection || Boolean(runtime?.installing),
+                  title: '以开启 JDWP 调试端口的方式启动后端服务',
+                  onClick: () => {
+                    const portVal = Number(debugPortInput) || globalDefaultDebugPort
+                    setDebugEnabledInput(true)
+                    saveProjectPref(project.directory, { debugEnabled: true, debugPort: portVal })
+                    void act('start', { openLogs: false, debug: true, debugSuspend: false, debugPort: portVal })
+                  },
+                }, icon('play'), '启动调试') : null,
+                appActive && !runtime?.debug ? h('button', {
+                  type: 'button',
+                  className: 'f10-btn f10-btn--sm f10-btn--primary',
+                  disabled: busy || appStatus === 'stopping',
+                  onClick: () => {
+                    const portVal = Number(debugPortInput) || globalDefaultDebugPort
+                    setDebugEnabledInput(true)
+                    saveProjectPref(project.directory, { debugEnabled: true, debugPort: portVal })
+                    void act('restart', { debug: true, debugSuspend: false, debugPort: portVal })
+                  },
+                }, icon('restart'), `以调试重启 (:${debugPortInput || globalDefaultDebugPort})`) : null,
+                appActive && runtime?.debug && !dbg.connected ? h('button', {
+                  type: 'button',
+                  className: 'f10-btn f10-btn--sm f10-btn--primary',
+                  disabled: debugBusy || dbg.attaching,
+                  onClick: () => { void debugAct('attach', { port: runtime.debugPort || Number(debugPortInput) || globalDefaultDebugPort }) },
+                }, icon('debug'), dbg.attaching ? '连接中…' : `连接调试器 (:${runtime.debugPort || globalDefaultDebugPort})`) : null,
+                dbg.connected ? h('div', { className: 'f10-dbg-actions' },
+                  h('button', {
+                    type: 'button', className: 'f10-btn f10-btn--sm f10-btn--primary',
+                    disabled: debugBusy || !dbg.paused, onClick: () => { void debugAct('cont') },
+                    title: '继续运行到下一个断点 (F9)',
+                  }, icon('play'), '继续'),
+                  h('button', {
+                    type: 'button', className: 'f10-btn f10-btn--sm',
+                    disabled: debugBusy || !dbg.paused, onClick: () => { void debugAct('next') },
+                    title: '单步跳过当前行 (F8)',
+                  }, icon('stepOver'), '跳过'),
+                  h('button', {
+                    type: 'button', className: 'f10-btn f10-btn--sm',
+                    disabled: debugBusy || !dbg.paused, onClick: () => { void debugAct('step') },
+                    title: '步入方法内部 (F7)',
+                  }, icon('stepInto'), '步入'),
+                  h('button', {
+                    type: 'button', className: 'f10-btn f10-btn--sm',
+                    disabled: debugBusy || !dbg.paused, onClick: () => { void debugAct('step-up') },
+                    title: '跳出当前方法 (Shift+F8)',
+                  }, icon('stepOut'), '跳出'),
+                  h('button', {
+                    type: 'button', className: 'f10-btn f10-btn--sm f10-btn--danger',
+                    disabled: debugBusy, onClick: () => { void debugAct('detach') },
+                    title: '放行已暂停线程并安全断开 jdb',
+                  }, icon('close'), '断开')) : null,
+                appActive && appStatus !== 'stopping' && (!isF9 || runtime?.jrebel)
+                  ? btn(runtime?.compiling ? '编译中…' : '热编译', 'hot-compile', Boolean(runtime?.compiling), 'f10-btn--sm', 'bolt', '增量编译 class') : null,
+                appActive ? btn('停止', 'stop', appStatus === 'stopping', 'f10-btn--sm f10-btn--danger', 'stop') : null)),
+
+            h('div', { className: 'f10-dbg-wrap' },
+              (actionError || connectionError || runtime?.error || debugError || dbg.error)
+                ? h('div', { role: 'alert', className: 'f10-notice f10-notice--error' },
+                  h('span', null, debugError || dbg.error || actionError || connectionError || runtime?.error)) : null,
+
+              h('div', { className: 'f10-dbg-editor' },
+                h('div', { className: 'f10-dbg-pane-head' },
+                  h('div', { className: 'f10-dbg-head-left' },
+                    openSource
+                      ? (openSource.notFound
+                        ? h('span', { style: { color: 'var(--f10-warn)' } }, `未定位本地源码：${openSource.fqcn}`)
+                        : h('div', { className: 'f10-dbg-crumb', title: `${openSource.moduleName} / ${openSource.relativePath}` },
+                          h('span', null, openSource.moduleName),
+                          h('span', null, '›'),
+                          openSource.packageName ? h('span', null, openSource.packageName) : null,
+                          openSource.packageName ? h('span', null, '›') : null,
+                          h('strong', null, `${openSource.className}.java`)))
+                      : h('span', { style: { color: 'var(--f10-faint)', fontWeight: 500 } }, '从左侧源码树选择 Java 类，点击代码行号设断点')),
+                  h('div', { className: 'f10-dbg-find' },
+                    openSource && !openSource.notFound && codeSearchOpen ? h('div', { className: 'f10-dbg-find' },
+                      h('input', {
+                        ref: codeFindInputRef,
+                        type: 'search',
+                        placeholder: '页内找方法/文本…',
+                        value: codeSearchQuery,
+                        onChange: event => { setCodeSearchQuery(event.target.value); setCodeMatchIdx(0) },
+                        onKeyDown: event => {
+                          if (event.key === 'Enter') {
+                            event.preventDefault()
+                            jumpToFindOffset(event.shiftKey ? -1 : 1)
+                          } else if (event.key === 'Escape') {
+                            setCodeSearchOpen(false)
+                          }
+                        },
+                      }),
+                      findNeedle ? h('span', { style: { fontSize: '11px', color: 'var(--f10-faint)', whiteSpace: 'nowrap' } },
+                        matchingLineNos.length ? `${safeMatchIdx + 1}/${matchingLineNos.length}` : '0') : null,
+                      h('button', {
+                        type: 'button', className: 'f10-mini-btn f10-mini-btn--ghost',
+                        disabled: !matchingLineNos.length, title: '上一处 (Shift+Enter)',
+                        onClick: () => jumpToFindOffset(-1),
+                      }, '↑'),
+                      h('button', {
+                        type: 'button', className: 'f10-mini-btn f10-mini-btn--ghost',
+                        disabled: !matchingLineNos.length, title: '下一处 (Enter)',
+                        onClick: () => jumpToFindOffset(1),
+                      }, '↓'),
+                      h('button', {
+                        type: 'button', className: 'f10-mini-btn f10-mini-btn--ghost',
+                        title: '关闭查找',
+                        onClick: () => setCodeSearchOpen(false),
+                      }, '×')) : null,
+                    openSource && !openSource.notFound && !codeSearchOpen ? h('button', {
+                      type: 'button', className: 'f10-mini-btn f10-mini-btn--ghost',
+                      title: '页内查找方法或文本 (Ctrl+F)',
+                      onClick: () => {
+                        setCodeSearchOpen(true)
+                        setTimeout(() => codeFindInputRef.current?.focus(), 20)
+                      },
+                    }, icon('search'), '查找') : null,
+                    pausedLoc && !pausedMatchesOpen ? h('button', {
+                      type: 'button',
+                      className: 'f10-mini-btn f10-mini-btn--start',
+                      onClick: () => {
+                        if (pausedLoc.sourceFile?.relativePath) {
+                          void openSourceFile(project, pausedLoc.sourceFile.moduleName || '', pausedLoc.sourceFile.relativePath, pausedLoc.line || 0)
+                        } else {
+                          void openSourceLocation(project, pausedLoc.className, dbg.frames?.[0]?.file || '', pausedLoc.line || 0)
+                        }
+                      },
+                    }, `跳回暂停行 (:${pausedLoc.line})`) : null)),
+                sourceLoading ? h('div', { style: { padding: '16px', color: 'var(--f10-faint)' } }, '正在读取源码…')
+                  : (!openSource ? h('div', { style: { padding: '24px 28px', color: 'var(--f10-faint)', fontSize: '12.5px', lineHeight: 1.9 } },
+                    h('div', { style: { fontWeight: 700, color: 'var(--f10-ink)', marginBottom: '6px' } }, '二级沉浸式源码断点工作区：'),
+                    h('div', null, '1. 左侧已切换为本工程源码树，可按「模块 → 包 → 类」展开，或直接输入类名全工程搜索；'),
+                    h('div', null, '2. 点击左侧代码行号打红点设断点（支持启动前预设；按 Ctrl+F 可快速页内定位方法）；'),
+                    h('div', null, '3. 点顶部「启动调试」并访问接口触发断点后，下方调试抽屉自动展开；'),
+                    h('div', null, '4. 暂停时可左右对照调用栈与变量、直接表达式求值，支持快捷键 F7(步入) / F8(跳过) / F9(继续)。'))
+                    : (openSource.notFound ? h('div', { style: { padding: '18px', color: 'var(--f10-warn)', fontSize: '12.5px' } },
+                      `当前暂停在 ${openSource.fqcn} (${openSource.file || ''})，未在本工程及其关联源码模块中找到对应 .java 文件（可能位于第三方 JAR 包中），请点击顶部「跳出 / 跳过」或展开下方调用栈选择本工程栈帧。`)
+                      : h('div', { className: 'f10-dbg-code', ref: codeViewRef },
+                        (openSource.lines || []).map((lineText, idx) => {
+                          const lineNo = idx + 1
+                          const hasBp = bpByClassLine.has(`${openSource.fqcn}:${lineNo}`)
+                          const isPausedLine = pausedMatchesOpen && pausedLoc?.line === lineNo
+                          const isFindLine = Boolean(activeFindLine && activeFindLine === lineNo)
+                          const cls = 'f10-dbg-line'
+                            + (hasBp ? ' f10-dbg-line--bp' : '')
+                            + (isPausedLine ? ' f10-dbg-line--paused' : '')
+                            + (isFindLine ? ' f10-dbg-line--find' : '')
+                          return h('div', {
+                            key: lineNo,
+                            'data-line': lineNo,
+                            className: cls,
+                            title: hasBp ? `点击取消第 ${lineNo} 行断点` : `点击在第 ${lineNo} 行设置断点`,
+                            onClick: () => toggleLineBreakpoint(lineNo),
+                          },
+                          h('span', { className: 'f10-dbg-gutter' },
+                            h('span', { className: 'f10-dbg-bp-dot' }),
+                            isPausedLine ? '▶' : '',
+                            String(lineNo)),
+                          h('span', { className: 'f10-dbg-src' }, renderJavaLine(lineText, findNeedle)))
+                        }))))),
+
+              h('div', { className: 'f10-dbg-bottom' + (dbgBottomOpen ? '' : ' f10-dbg-bottom--collapsed') },
+                h('div', { className: 'f10-dbg-toolhead' },
+                  h('div', { className: 'f10-dbg-subtabs', role: 'tablist' },
+                    h('button', {
+                      type: 'button', role: 'tab', className: 'f10-dbg-subtab',
+                      'aria-selected': (dbgBottomOpen && dbgBottomTab === 'debug') ? 'true' : 'false',
+                      onClick: () => {
+                        if (dbgBottomOpen && dbgBottomTab === 'debug') setDbgBottomOpen(false)
+                        else { setDbgBottomTab('debug'); setDbgBottomOpen(true) }
+                      },
+                    }, '调试器', (dbg.frames || []).length ? h('span', { className: 'f10-badge' }, String(dbg.frames.length)) : null),
+                    h('button', {
+                      type: 'button', role: 'tab', className: 'f10-dbg-subtab',
+                      'aria-selected': (dbgBottomOpen && dbgBottomTab === 'breakpoints') ? 'true' : 'false',
+                      onClick: () => {
+                        if (dbgBottomOpen && dbgBottomTab === 'breakpoints') setDbgBottomOpen(false)
+                        else { setDbgBottomTab('breakpoints'); setDbgBottomOpen(true) }
+                      },
+                    }, `断点 (${bps.length})`),
+                    h('button', {
+                      type: 'button', role: 'tab', className: 'f10-dbg-subtab',
+                      'aria-selected': (dbgBottomOpen && dbgBottomTab === 'console') ? 'true' : 'false',
+                      onClick: () => {
+                        if (dbgBottomOpen && dbgBottomTab === 'console') setDbgBottomOpen(false)
+                        else { setDbgBottomTab('console'); setDbgBottomOpen(true) }
+                      },
+                    }, '控制台与快照')),
+                  h('div', { className: 'f10-dbg-actions' },
+                    appActive && runtime?.debug ? h('button', {
+                      type: 'button', className: 'f10-btn f10-btn--sm',
+                      disabled: debugBusy,
+                      onClick: () => {
+                        setDbgBottomOpen(true)
+                        setDbgBottomTab('console')
+                        setInspectorLogTab('dump')
+                        void debugAct('thread-dump', { port: runtime.debugPort || 5005 })
+                      },
+                      title: '使用 JDK jstack 抓取当前应用所有线程栈快照',
+                    }, icon('bolt'), '线程快照') : null,
+                    bps.length > 0 ? h('button', {
+                      type: 'button', className: 'f10-btn f10-btn--sm',
+                      disabled: debugBusy,
+                      onClick: () => { void debugAct('clear-breakpoints') },
+                    }, icon('trash'), `清空断点 (${bps.length})`) : null,
+                    h('button', {
+                      type: 'button', className: 'f10-btn f10-btn--sm',
+                      onClick: () => { void copyDebugForAi() },
+                      title: '复制断点、调用栈、局部变量和线程快照给 AI',
+                    }, icon('copy'), '复制现场给 AI'),
+                    h('button', {
+                      type: 'button', className: 'f10-btn f10-btn--sm',
+                      title: dbgBottomOpen ? '收起调试面板，放大代码区域' : '展开调试面板',
+                      onClick: () => setDbgBottomOpen(o => !o),
+                    }, dbgBottomOpen ? '▼ 收起' : '▲ 展开'))),
+
+                dbgBottomOpen ? h('div', { className: 'f10-dbg-bottom-body' },
+                  dbgBottomTab === 'debug' ? h('div', { className: 'f10-dbg-split' },
+                    h('div', { className: 'f10-dbg-col' },
+                      h('div', { className: 'f10-dbg-col-head' },
+                        h('span', null, `调用栈 Frames (${(dbg.frames || []).length})`),
+                        dbg.thread ? h('span', null, dbg.thread) : null),
+                      h('div', { className: 'f10-dbg-scroll' },
+                        (dbg.frames || []).length ? dbg.frames.map((fr, idx) => h('button', {
+                          key: idx,
+                          type: 'button',
+                          className: 'f10-dbg-row-btn',
+                          onClick: () => { void openSourceLocation(project, fr.className, fr.file || '', fr.line || 0) },
+                          title: `${fr.className}.${fr.method} (${fr.file}:${fr.line})`,
+                        },
+                        h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                          `[${fr.index}] ${fr.className.split('.').slice(-2).join('.')}.${fr.method}`),
+                        h('span', { style: { color: 'var(--f10-faint)', flex: 'none' } }, `:${fr.line}`)))
+                          : h('span', { style: { color: 'var(--f10-faint)' } }, dbg.connected ? '未暂停（命中断点后显示调用栈）。' : '尚未挂载调试器。'))),
+
+                    h('div', { className: 'f10-dbg-col' },
+                      h('div', { className: 'f10-dbg-col-head' },
+                        h('span', null, `局部变量与参数 (${(dbg.locals || []).length})`),
+                        h('div', { className: 'f10-input-group', style: { flex: '0 1 280px' } },
+                          h('input', {
+                            type: 'text',
+                            style: { minHeight: '23px', height: '23px', fontSize: '11.5px' },
+                            placeholder: dbg.paused ? '表达式求值 (print)，如 user.getId()' : '断点暂停后可求值…',
+                            disabled: !dbg.paused || debugBusy,
+                            value: evalExprInput,
+                            onChange: event => setEvalExprInput(event.target.value),
+                            onKeyDown: event => {
+                              if (event.key === 'Enter' && evalExprInput.trim()) {
+                                void debugAct('eval', { expr: evalExprInput.trim() })
+                              }
+                            },
+                          }),
+                          h('button', {
+                            type: 'button',
+                            className: 'f10-btn f10-btn--sm f10-btn--primary',
+                            style: { minHeight: '23px', padding: '1px 10px', whiteSpace: 'nowrap', flex: 'none' },
+                            disabled: !dbg.paused || debugBusy || !evalExprInput.trim(),
+                            onClick: () => { void debugAct('eval', { expr: evalExprInput.trim() }) },
+                          }, '求值'))),
+                      h('div', { className: 'f10-dbg-scroll' },
+                        evalResult ? h('div', {
+                          style: {
+                            padding: '4px 6px', borderRadius: '4px', background: 'rgba(55,182,187,.1)',
+                            border: '1px solid rgba(55,182,187,.35)', color: '#7fd2d6', wordBreak: 'break-all',
+                          },
+                        }, `${evalResult.expr} = ${evalResult.result}`) : null,
+                        dbg.localsWarning ? h('span', { style: { color: 'var(--f10-warn)' } }, dbg.localsWarning) : null,
+                        (dbg.locals || []).length ? dbg.locals.map((item, idx) => h('div', { key: idx, className: 'f10-dbg-kv' },
+                          h('span', { className: 'f10-dbg-k' }, item.name),
+                          h('span', { className: 'f10-dbg-v' }, item.value)))
+                          : (!dbg.localsWarning ? h('span', { style: { color: 'var(--f10-faint)' } }, dbg.paused ? '当前栈帧无局部变量。' : '暂停在断点时在此对照显示参数与局部变量。') : null))))
+                    : (dbgBottomTab === 'breakpoints' ? h('div', { className: 'f10-dbg-scroll' },
+                      bps.length ? bps.map(bp => h('div', {
+                        key: bp.id,
+                        style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' },
+                      },
+                      h('button', {
+                        type: 'button',
+                        className: 'f10-dbg-row-btn',
+                        onClick: () => {
+                          if (bp.relativePath) void openSourceFile(project, bp.moduleName || '', bp.relativePath, bp.line)
+                          else void openSourceLocation(project, bp.className, '', bp.line)
+                        },
+                        title: `${bp.className}:${bp.line}`,
+                      },
+                      h('span', { style: { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
+                        `${bp.className}:${bp.line}`),
+                      h('span', {
+                        className: 'f10-badge ' + (bp.error ? 'f10-badge--warn' : bp.verified ? 'f10-badge--ok' : ''),
+                        title: bp.error || '',
+                      }, bp.error ? '失败' : bp.verified ? '已生效' : bp.deferred ? '待类加载' : '待连接')),
+                      h('button', {
+                        type: 'button',
+                        className: 'f10-mini-btn f10-mini-btn--ghost',
+                        title: '删除此断点',
+                        onClick: () => { void debugAct('remove-breakpoint', { id: bp.id, className: bp.className, line: bp.line }) },
+                      }, '×')))
+                        : h('span', { style: { color: 'var(--f10-faint)' } }, '暂无断点，点击代码行号添加断点。'))
+                      : h('div', { style: { display: 'flex', flexDirection: 'column', flex: '1 1 auto', minHeight: 0 } },
+                        h('div', { className: 'f10-dbg-col-head' },
+                          h('div', { style: { display: 'flex', gap: '6px' } },
+                            h('button', {
+                              type: 'button',
+                              className: 'f10-mini-btn ' + (inspectorLogTab === 'console' ? 'f10-mini-btn--start' : 'f10-mini-btn--ghost'),
+                              onClick: () => setInspectorLogTab('console'),
+                            }, 'JDB 输出'),
+                            h('button', {
+                              type: 'button',
+                              className: 'f10-mini-btn ' + (inspectorLogTab === 'dump' ? 'f10-mini-btn--start' : 'f10-mini-btn--ghost'),
+                              onClick: () => setInspectorLogTab('dump'),
+                            }, '线程快照')),
+                          inspectorLogTab === 'console' && (dbg.consoleLines || []).length > 0 ? h('button', {
+                            type: 'button', className: 'f10-mini-btn f10-mini-btn--ghost',
+                            onClick: () => { void debugAct('clear-console') },
+                          }, '清空') : null),
+                        h('div', { className: 'f10-dbg-scroll', style: { background: '#111c24', color: '#d3e2ea', whiteSpace: 'pre-wrap' } },
+                          inspectorLogTab === 'dump'
+                            ? (dbg.lastThreadDump ? `${dbg.lastThreadDump.capturedAt || ''} (PID ${dbg.lastThreadDump.pid || '?'})\n${dbg.lastThreadDump.output || ''}` : '点击上方「线程快照」抓包。')
+                            : ((dbg.consoleLines || []).length ? dbg.consoleLines.join('\n') : '等待调试器输出…'))))) : null)))
+        } else {
+          mainContent = h('div', { className: 'f10-main' },
+            showSidebar ? h('div', { className: 'f10-mobile-bar' },
+            h('button', {
+              type: 'button',
+              className: 'f10-btn f10-btn--sm',
+              onClick: () => setMobileListOpen(open => !open),
+            }, mobileListOpen ? '收起项目列表' : `切换项目 (${assembledFolders.length} · ${activeAppCount} 运行中)`),
+            h('button', {
+              type: 'button',
+              className: 'f10-btn f10-btn--sm',
+              onClick: triggerRefresh,
+            }, icon('refresh'), '刷新')) : null,
+
+          h('header', { className: 'f10-head' },
+            h('div', { className: 'f10-head-row' },
+              h('div', { className: 'f10-head-info' },
+                h('div', { className: 'f10-head-title' },
+                  activeFolderObj ? h('button', {
+                    type: 'button',
+                    className: 'f10-btn f10-btn--sm',
+                    title: '返回所属文件夹全局总览',
+                    onClick: () => setViewMode('folder'),
+                  }, icon('back'), activeFolderObj.name) : null,
+                  h('span', { className: 'f10-badge ' + frameworkBadgeClass(project.framework) }, frameworkLabels[project.framework] || 'F10'),
+                  h('h2', null, project.name || project.displayName),
+                  project.subPath ? h('span', { className: 'f10-badge' }, project.subPath) : null,
+                  h('span', { className: 'f10-status', role: 'status' },
+                    h('span', { className: 'f10-dot', 'data-state': appStatus }),
+                    states[appStatus] || appStatus),
+                  headVisitUrl && appStatus !== 'running'
+                    ? h('span', { style: { font: '11.5px Consolas,monospace', color: 'var(--f10-faint)' } }, headVisitUrl)
+                    : null),
+                h('div', { className: 'f10-path', title: project.directory }, project.directory)),
+              h('div', { className: 'f10-head-actions' },
+                appStatus === 'running' && headVisitUrl ? h('a', {
+                  className: 'f10-btn f10-btn--success',
+                  href: headVisitUrl,
+                  target: '_blank',
+                  rel: 'noopener noreferrer',
+                  title: '在新标签页打开系统访问入口',
+                }, icon('external'), '打开访问 ↗') : null,
+                isFe && !appActive && (needFrontendInstall || frontendInstalling)
+                  ? btn(frontendInstalling ? '安装中…' : `安装依赖 (${project.web?.packageManager || 'pnpm'})`, 'install', frontendInstalling, needFrontendInstall ? 'f10-btn--primary' : '', 'download', '安装前端依赖')
+                  : null,
+                !appActive ? btn('启动', 'start', frontendInstalling, needFrontendInstall ? '' : 'f10-btn--primary', 'play', isFe ? '启动前端开发服务' : (debugEnabledInput ? '启动后端（已勾选开启断点调试端口，不阻塞启动）' : '启动后端服务')) : null,
+                !isFe && !isF9 && appActive && appStatus !== 'stopping'
+                  ? btn(runtime?.compiling ? '编译中…' : '热编译', 'hot-compile', Boolean(runtime?.compiling), 'f10-btn--primary', 'bolt', '增量编译后端工程及已引入源码工程的 class，免重启生效')
+                  : null,
+                !isFe && !isF9 && appActive && appStatus !== 'stopping'
+                  && project.hotload?.jarWatchEnabled && project.hotload?.jarWatchPath
+                  && (project.hotload?.includedBuilds?.length > 0)
+                  ? btn('热部署 JAR', 'hot-deploy-jar', Boolean(runtime?.compiling), '', 'bolt')
+                  : null,
+                isF9 && appActive && appStatus !== 'stopping' && runtime?.jrebel
+                  ? btn(runtime?.compiling ? '编译中…' : '热编译', 'hot-compile', Boolean(runtime?.compiling), 'f10-btn--primary', 'bolt', '增量编译 class 触发 JRebel 热加载')
+                  : null,
+                isF9 && appStatus !== 'stopping' && f9Modules.length > 0
+                  ? btn(runtime?.compiling ? '同步中…' : '同步模块', 'sync-modules', Boolean(runtime?.compiling), '', 'refresh', '按依赖顺序将关联源码模块 install 到本地 Maven 仓库')
+                  : null,
+                appActive ? btn('重启', 'restart', appStatus === 'stopping', '', 'restart') : null,
+                appActive ? btn('停止', 'stop', appStatus === 'stopping', 'f10-btn--danger', 'stop') : null,
+                !showSidebar ? h('button', {
+                  type: 'button',
+                  className: 'f10-btn',
+                  title: '全局运行环境配置（默认先自动探测，探测不到可手动维护）',
+                  onClick: () => openSettingsModal(''),
+                }, icon('settings'), '环境',
+                (envSummary?.relevantMissingCount > 0)
+                  ? h('span', { className: 'f10-badge f10-badge--warn' }, String(envSummary.relevantMissingCount))
+                  : null) : null,
+                !sessionId ? h('button', {
+                  type: 'button',
+                  className: 'f10-btn',
+                  disabled: busy,
+                  title: '从列表移出此应用（不删除本地文件）',
+                  onClick: () => void removeApps(project.directory, project.name),
+                }, '移出此应用') : null)),
+
+            h('div', { className: 'f10-subbar' },
+              !isFe && (!isF9 || (project.profiles || []).length > 0) ? h('div', { className: 'f10-inline-field' },
+                h('label', { htmlFor: 'f10-profile-select' }, isF9 ? 'Maven Profile' : '依赖配置'),
+                h('select', {
+                  id: 'f10-profile-select',
+                  'aria-label': isF9 ? 'Maven Profile' : '打包依赖配置',
+                  disabled: appActive || busy || pendingSelection,
+                  value: displayedProfile,
+                  onChange: event => setProfile(event.target.value),
+                },
+                h('option', { value: '' }, project.defaultProfile ? '默认 · ' + project.defaultProfile : '工程默认配置'),
+                (project.profiles || []).map(value => h('option', { key: value, value }, value)))) : null,
+              isF9 && f9Modules.length > 0 ? h('label', { className: 'f10-toggle', title: '启动前按依赖拓扑顺序执行关联源码模块的 mvn install -DskipTests' },
+                h('input', {
+                  type: 'checkbox',
+                  checked: syncModulesInput,
+                  disabled: appActive || busy || pendingSelection,
+                  onChange: event => {
+                    const checked = event.target.checked
+                    setSyncModulesInput(checked)
+                    saveF9Prefs(project.directory, { syncModules: checked })
+                  },
+                }), '启动前同步模块') : null,
+              !isFe ? h('label', {
+                className: 'f10-toggle',
+                title: appActive
+                  ? '已启动，如需切换调试端口开关请点击停止或重启'
+                  : '启动时默认开放本地断点调试端口（非阻塞，不卡住启动），可在「断点调试」页免装 IDEA/Eclipse 直接打断点',
+              },
+                h('input', {
+                  type: 'checkbox',
+                  checked: debugEnabledInput,
+                  disabled: appActive || busy || pendingSelection,
+                  onChange: event => {
+                    const checked = event.target.checked
+                    setDebugEnabledInput(checked)
+                    saveProjectPref(project.directory, { debugEnabled: checked })
+                  },
+                }), `开启断点调试 (:${debugPortInput || globalDefaultDebugPort})`) : null,
+              h('div', { className: 'f10-chips' },
+                h('span', { className: 'f10-chip' }, `端口 :${project.port ?? '?'}`),
+                headVisitUrl ? h('span', { className: 'f10-chip' },
+                  '入口 ', headVisitUrl,
+                  activeCustomPath ? h('span', { className: 'f10-badge f10-badge--accent' }, '自定义') : null) : null,
+                !isFe && project.dbSummary?.label ? h('span', { className: 'f10-chip' }, icon('db'), project.dbSummary.label) : null,
+                !isFe && !isF9 && project.hotload?.classfileEnabled
+                  ? h('span', { className: 'f10-badge ' + (runtime?.hotloadReady ? 'f10-badge--ok' : 'f10-badge--accent') },
+                    runtime?.hotloadReady
+                      ? ('热加载就绪' + (runtime?.hotloadCount ? ` (${runtime.hotloadCount})` : ''))
+                      : '已启用热加载')
+                  : null,
+                !isFe && !isF9 && (project.hotload?.includedBuilds?.length > 0)
+                  ? h('span', {
+                    className: 'f10-chip',
+                    title: project.hotload.includedBuilds.map(item => item.directory).join('\n'),
+                  }, `含 ${project.hotload.includedBuilds.length} 个源码工程 (${project.hotload.includedBuilds.map(item => item.name).join(', ')})`)
+                  : null,
+                isF9 && f9Modules.length > 0
+                  ? h('span', {
+                    className: 'f10-chip',
+                    title: f9Modules.map((item, idx) => `${idx + 1}. ${item.artifactId} (${item.directory})`).join('\n'),
+                  }, `含 ${f9Modules.length} 个源码模块 (${f9Modules.map(item => item.name).join(', ')})`)
+                  : null,
+                isF9 && (runtime?.jrebel || jrebelInput)
+                  ? h('span', { className: 'f10-badge ' + (runtime?.hotloadReady ? 'f10-badge--ok' : 'f10-badge--accent') },
+                    runtime?.hotloadReady
+                      ? ('JRebel 就绪' + (runtime?.hotloadCount ? ` (${runtime.hotloadCount})` : ''))
+                      : '已启用 JRebel')
+                  : null,
+                isFe ? h('span', { className: 'f10-chip' }, icon('web'), `${project.web?.packageManager || 'pnpm'} · ${project.web?.bundler || 'vite'}`) : null,
+                isFe && project.web?.backendServerUrl
+                  ? h('span', { className: 'f10-chip' }, `代理 ${project.web.backendServerUrl}`) : null,
+                needFrontendInstall && !appActive ? h('span', { className: 'f10-badge f10-badge--warn' }, '未安装依赖') : null,
+                proxyBad ? h('span', { className: 'f10-badge f10-badge--warn' }, `同组后端端口为 :${matchedSibPort}`) : null,
+                missingF10Gradle ? h('span', { className: 'f10-badge f10-badge--warn' }, '待配置 Gradle') : null,
+                missingF9Toolchain ? h('span', { className: 'f10-badge f10-badge--warn' }, '待配置 JDK8 / Maven') : null,
+                missingFeLauncher ? h('span', { className: 'f10-badge f10-badge--warn' }, `待配置 ${fePm}`) : null,
+                runtime?.debugAddress ? h('button', {
+                  type: 'button',
+                  className: 'f10-badge ' + (effectiveDebugSummary?.paused ? 'f10-badge--warn' : effectiveDebugSummary?.connected ? 'f10-badge--ok' : 'f10-badge--accent'),
+                  style: { cursor: 'pointer' },
+                  title: '点击切换到「断点调试」页签',
+                  onClick: () => setActiveTab('debug'),
+                }, icon('debug'), effectiveDebugSummary?.paused ? `已暂停 :${runtime.debugPort}` : effectiveDebugSummary?.connected ? `已挂载 :${runtime.debugPort}` : `调试端口 :${runtime.debugPort}`) : null)),
+
+            runtime?.compileState ? h('div', {
+              className: 'f10-notice ' + (
+                runtime.compileState.status === 'failed' ? 'f10-notice--error'
+                  : runtime.compileState.status === 'ok' ? 'f10-notice--ok' : ''
+              ),
+            },
+            h('span', null, runtime.compileState.message),
+            !isFe && !isF9 && appActive && !project.hotload?.classfileEnabled && runtime.compileState.status === 'ok'
+              ? h('span', { style: { color: 'var(--f10-warn)', fontSize: '11.5px' } },
+                '提示：项目未开启 hotload.dev.classfile.enabled=1，热加载不会自动生效，可在项目配置中开启后重启。') : null) : null,
+            runtime?.installState ? h('div', {
+              className: 'f10-notice ' + (
+                runtime.installState.status === 'failed' ? 'f10-notice--error'
+                  : runtime.installState.status === 'ok' ? 'f10-notice--ok' : ''
+              ),
+            },
+            h('span', null, runtime.installState.message),
+            runtime.installState.status === 'ok' && !appActive
+              ? btn('启动', 'start', false, 'f10-btn--sm f10-btn--primary', 'play') : null) : null,
+            runtime?.debugAddress && appStatus === 'waiting-debugger' ? h('div', { className: 'f10-notice' },
+              h('span', null, '调试端口正等待调试器连接 ' + runtime.debugAddress),
+              h('button', {
+                type: 'button',
+                className: 'f10-btn f10-btn--sm f10-btn--primary',
+                onClick: () => { setActiveTab('debug'); void debugAct('attach') },
+              }, icon('debug'), '立即连接内置调试器')) : null,
+            effectiveDebugSummary?.paused ? h('div', { className: 'f10-notice f10-notice--ok' },
+              h('span', null, `断点已暂停：${effectiveDebugSummary.location?.className || ''}${effectiveDebugSummary.location?.method ? '.' + effectiveDebugSummary.location.method : ''}（第 ${effectiveDebugSummary.location?.line ?? '?'} 行）`),
+              activeTab !== 'debug' ? h('button', {
+                type: 'button',
+                className: 'f10-btn f10-btn--sm f10-btn--primary',
+                onClick: () => setActiveTab('debug'),
+              }, icon('debug'), '查看变量与单步') : null) : null,
+            !isFe && !isF9 && !project.hasBootRunJvmArgs && !appActive ? h('div', { className: 'f10-notice' },
+              '工程脚本未识别到 bootRun 的 JVM 参数，请核对 F10 模板配置。') : null,
+            missingF10Gradle && !appActive ? h('div', { className: 'f10-notice' },
+              h('span', null, '未自动探测到 F10 Gradle 启动脚本（如 gradle21.cmd 或 gradle.bat），请手动维护后启动。'),
+              h('button', {
+                type: 'button',
+                className: 'f10-btn f10-btn--sm f10-btn--primary',
+                onClick: () => openSettingsModal('f10.gradleLauncher'),
+              }, icon('settings'), '去配置运行环境 →')) : null,
+            !missingF10Gradle && missingF10Java && !appActive ? h('div', { className: 'f10-notice' },
+              h('span', null, '未探测到 F10 配套 JDK 21 目录（仅影响内置 jdb 断点调试与线程快照；启动不注入 JAVA_HOME）。'),
+              h('button', {
+                type: 'button',
+                className: 'f10-btn f10-btn--sm',
+                onClick: () => openSettingsModal('f10.javaHome'),
+              }, icon('settings'), '补充 JDK 21')) : null,
+            missingF9Toolchain && !appActive ? h('div', { className: 'f10-notice' },
+              h('span', null, '未自动检测到完整的 JDK 8 或 Maven 路径，请在全局环境配置或「项目配置」填写后再启动。'),
+              h('button', {
+                type: 'button',
+                className: 'f10-btn f10-btn--sm f10-btn--primary',
+                onClick: () => openSettingsModal('f9.javaHome'),
+              }, icon('settings'), '去配置运行环境 →')) : null,
+            missingFeLauncher && !appActive ? h('div', { className: 'f10-notice' },
+              h('span', null, `未在系统 PATH 中探测到前端命令 ${fePm}.cmd，请维护可执行路径。`),
+              h('button', {
+                type: 'button',
+                className: 'f10-btn f10-btn--sm f10-btn--primary',
+                onClick: () => openSettingsModal('frontend.' + fePm + 'Bin'),
+              }, icon('settings'), '去配置运行环境 →')) : null,
+            proxyBad ? h('div', { className: 'f10-notice' },
+              h('span', null, `代理提示：当前前端代理指向 ${project.web.backendServerUrl}，同组后端端口为 :${matchedSibPort}，可在「项目配置」一键对齐。`)) : null,
+            (actionError || connectionError)
+              ? h('div', { role: 'alert', className: 'f10-notice f10-notice--error' },
+                h('span', null, actionError || connectionError)) : null,
+            runtime?.error
+              ? h('div', { role: 'alert', className: 'f10-notice f10-notice--error' },
+                h('span', null, '运行错误：' + runtime.error + (needFrontendInstall ? '（检测到缺少前端依赖）' : '')),
+                h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+                  needFrontendInstall && !appActive
+                    ? btn(frontendInstalling ? '安装中…' : '安装依赖', 'install', frontendInstalling, 'f10-btn--sm f10-btn--primary', 'download') : null,
+                  activeTab !== 'logs' ? h('button', {
+                    type: 'button', className: 'f10-btn f10-btn--sm',
+                    onClick: () => setActiveTab('logs'),
+                  }, '查看日志') : null)) : null),
+
+          h('div', { className: 'f10-tabs' },
+            h('div', { className: 'f10-tab-list', role: 'tablist', 'aria-label': '工作台视图' },
+              h('button', {
+                type: 'button', role: 'tab', className: 'f10-tab',
+                'aria-selected': activeTab === 'logs' ? 'true' : 'false',
+                onClick: () => setActiveTab('logs'),
+              }, h('span', { className: 'f10-dot', 'data-state': appStatus }), '运行日志'),
+              !isFe ? h('button', {
+                type: 'button', role: 'tab', className: 'f10-tab',
+                'aria-selected': activeTab === 'debug' ? 'true' : 'false',
+                onClick: () => setActiveTab('debug'),
+              },
+              icon('debug'),
+              '断点调试',
+              effectiveDebugSummary?.paused
+                ? h('span', { className: 'f10-badge f10-badge--warn' }, '已暂停')
+                : effectiveDebugSummary?.connected
+                  ? h('span', { className: 'f10-badge f10-badge--ok' }, '已挂载')
+                  : (effectiveDebugSummary?.breakpointCount > 0
+                    ? h('span', { className: 'f10-badge' }, String(effectiveDebugSummary.breakpointCount))
+                    : null)) : null,
+              h('button', {
+                type: 'button', role: 'tab', className: 'f10-tab',
+                'aria-selected': activeTab === 'config' ? 'true' : 'false',
+                onClick: () => setActiveTab('config'),
+              }, '项目配置', configDirty ? h('span', { className: 'f10-dirty-dot', title: '有未保存的修改' }) : null),
+              h('button', {
+                type: 'button', role: 'tab', className: 'f10-tab',
+                'aria-selected': activeTab === 'raw' ? 'true' : 'false',
+                onClick: () => setActiveTab('raw'),
+              }, '配置文件', rawDirty ? h('span', { className: 'f10-dirty-dot', title: '有未保存的修改' }) : null)),
+            showSidebar ? h('button', {
+              type: 'button',
+              className: 'f10-btn f10-btn--sm',
+              title: sidebarCollapsed ? '展开左侧工程列表栏' : '收起左侧工程列表栏，给代码/日志更多空间',
+              onClick: () => setSidebarCollapsed(c => !c),
+            }, icon('panelLeft'), sidebarCollapsed ? '展开工程栏' : '收起工程栏') : null),
+
+          activeTab === 'logs' ? h('div', { className: 'f10-body' },
+            h('div', { className: 'f10-log-tools' },
+              h('div', { className: 'f10-search f10-log-search' },
+                icon('search'),
+                h('input', {
+                  type: 'search', 'aria-label': '搜索日志', placeholder: '搜索运行日志…',
+                  value: search, onChange: event => setSearch(event.target.value),
+                })),
+              h('label', { className: 'f10-toggle' },
+                h('input', { type: 'checkbox', checked: errorsOnly, onChange: event => setErrorsOnly(event.target.checked) }), '只看错误'),
+              h('label', { className: 'f10-toggle' },
+                h('input', { type: 'checkbox', checked: follow, onChange: event => setFollow(event.target.checked) }), '跟随滚动'),
+              h('button', {
+                type: 'button', className: 'f10-btn f10-btn--sm', disabled: !logs.length || busy,
+                onClick: () => { void act('clear-logs', { target: isFe ? 'frontend' : 'backend' }) },
+              }, icon('trash'), '清空'),
+              h('button', {
+                type: 'button', className: 'f10-btn f10-btn--sm', disabled: !visibleLogs.length,
+                onClick: async () => {
+                  try { await navigator.clipboard.writeText(visibleLogs.join('\n')) }
+                  catch { setActionError('无法写入剪贴板，可以选中日志手动复制。') }
+                },
+              }, icon('copy'), '复制'),
+              h('span', { className: 'f10-count' }, `${visibleLogs.length} / ${logs.length} 行`)),
+            h('div', { className: 'f10-console', ref: consoleRef, role: 'region', 'aria-label': '运行日志', tabIndex: 0 },
+              visibleLogs.length ? visibleLogs.map((line, index) => h('div', {
+                key: index,
+                className: 'f10-log-line ' + (isError(line) ? 'f10-log-error' : /\bWARN(?:ING)?\b/.test(line) ? 'f10-log-warn'
+                  : /^\[(?:F10|F9|前端)(?:\s[^\]]+)?\]/.test(line) ? 'f10-log-accent' : ''),
+              }, line)) : h('span', { className: 'f10-empty' }, logs.length ? '没有匹配的日志。' : '启动后，实时控制台输出会显示在这里。'))) : null,
+
+          activeTab === 'config' ? h('div', { className: 'f10-body f10-body--scroll' },
+            h('div', { className: 'f10-cfg-bar' },
+              h('span', { style: { fontSize: '12px', color: 'var(--f10-faint)' } },
+                configLoading ? '正在读取配置文件…' : (configDirty ? '有未保存的配置修改' : '工程配置按行原地写回源文件（保留原有注释）；访问入口偏好存在本地浏览器')),
+              h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+                h('button', {
+                  type: 'button', className: 'f10-btn f10-btn--sm', disabled: configLoading || configSaving,
+                  onClick: () => { void loadStructuredConfig(project, true) },
+                }, icon('refresh'), '重新加载'),
+                h('button', {
+                  type: 'button', className: 'f10-btn f10-btn--sm f10-btn--primary',
+                  disabled: configLoading || configSaving || !configDraft,
+                  onClick: () => { void saveConfig() },
+                }, icon('save'), configSaving ? '保存中…' : '保存配置'))),
+
+            configNotice ? h('div', {
+              className: 'f10-notice ' + (configNotice.type === 'error' ? 'f10-notice--error' : 'f10-notice--ok'),
+              role: configNotice.type === 'error' ? 'alert' : 'status',
+            },
+            h('span', null, configNotice.text),
+            configNotice.type === 'ok' && appActive
+              ? btn('重启生效', 'restart', appStatus === 'stopping', 'f10-btn--sm', 'restart') : null) : null,
+
+            configDraft && configProject === project.directory ? (() => {
+              const cfgIsFe = configDraft.framework === 'frontend'
+              const cfgIsF9 = configDraft.framework === 'f9'
+              const cards = [
+                h('section', { key: 'visit', className: 'f10-cfg-card' },
+                  h('div', { className: 'f10-cfg-card-head' },
+                    h('span', { className: 'f10-cfg-title' }, icon('external'), '访问入口设置（打开访问 ↗）'),
+                    h('span', { className: 'f10-cfg-sub' }, `自动识别：${project.url || '未知'}`)),
+                  h('div', { className: 'f10-form-grid' },
+                    field('自定义访问路径（留空走自动默认）', h('input', {
+                      type: 'text',
+                      value: customVisitInput,
+                      placeholder: '如 /epoint-web/frame/login 或 http://localhost:8080/...',
+                      onChange: event => { setCustomVisitInput(event.target.value); setConfigDirty(true) },
+                    })),
+                    field('最终跳转地址预览', h('div', { className: 'f10-chip', style: { minHeight: '29px' } }, effectiveUrl || '请先完善端口与上下文路径')))),
+              ]
+
+              if (cfgIsFe) {
+                const feCfg = configDraft.frontend || {}
+                cards.push(h('section', { key: 'fe', className: 'f10-cfg-card' },
+                  h('div', { className: 'f10-cfg-card-head' },
+                    h('span', { className: 'f10-cfg-title' }, icon('web'), `前端开发服务（${feCfg.packageManager || 'pnpm'} · ${feCfg.bundler || 'vite'}）`),
+                    h('button', {
+                      type: 'button',
+                      className: 'f10-btn f10-btn--sm',
+                      disabled: frontendInstalling || appActive,
+                      onClick: () => { void act('install', { openLogs: true }) },
+                    }, icon('download'), frontendInstalling ? '安装中…' : '重新安装依赖')),
+                  h('div', { className: 'f10-form-grid' },
+                    field('前端开发端口（本面板偏好）', h('input', {
+                      type: 'number', min: 1, max: 65535, value: frontendPortInput,
+                      onChange: event => { setFrontendPortInput(event.target.value); setConfigDirty(true) },
+                    })),
+                    field('启动脚本 / 构建器', h('div', { className: 'f10-chip', style: { minHeight: '29px' } },
+                      `${feCfg.packageManager || 'pnpm'} run ${feCfg.devScript || 'dev'} (${feCfg.bundler || 'vite'})`)),
+                    field('后端代理地址 (BACKEND_SERVER_URL)', h('div', { className: 'f10-input-group' },
+                      h('input', {
+                        type: 'text',
+                        value: feCfg.backendServerUrl || '',
+                        disabled: !feCfg.hasBackendUrlVar,
+                        placeholder: feCfg.hasBackendUrlVar ? 'http://localhost:8380' : '未在 vite.config 中定义 BACKEND_SERVER_URL',
+                        onChange: event => updateDraft('frontend', 'backendServerUrl', event.target.value),
+                      }),
+                      feCfg.hasBackendUrlVar && siblingBackend?.port ? h('button', {
+                        type: 'button',
+                        className: 'f10-btn f10-btn--sm',
+                        onClick: () => updateDraft('frontend', 'backendServerUrl', 'http://localhost:' + siblingBackend.port),
+                      }, `对齐 :${siblingBackend.port}`) : null), true),
+                    field('依赖安装根目录', h('div', { className: 'f10-chip', style: { minHeight: '29px' } },
+                      feCfg.installDirectory || project.directory), true))))
+                return cards
+              }
+
+              const sibFeForBackend = findSiblingFrontendWithVar(project)
+              const proxyPreviewUrl = project.frontend?.backendServerUrl || sibFeForBackend?.web?.backendServerUrl || '未设置'
+              cards.push(
+                h('section', { key: 'jdbc', className: 'f10-cfg-card' },
+                  h('div', { className: 'f10-cfg-card-head' },
+                    h('span', { className: 'f10-cfg-title' }, icon('db'), '数据库配置（JDBC）'),
+                    h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+                      h('span', { className: 'f10-cfg-sub' }, 'src/main/resources/jdbc.properties'),
+                      h('button', {
+                        type: 'button', className: 'f10-btn f10-btn--sm', disabled: Boolean(dbCheckState?.checking),
+                        onClick: () => { void testDb() },
+                      }, dbCheckState?.checking ? '探测中…' : '测试连通性'))),
+                  dbCheckState && !dbCheckState.checking ? h('div', {
+                    className: 'f10-notice ' + (dbCheckState.ok ? 'f10-notice--ok' : 'f10-notice--error'),
+                  }, dbCheckState.message + (dbCheckState.latencyMs != null ? `（耗时 ${dbCheckState.latencyMs}ms）` : '')) : null,
+                  h('div', { className: 'f10-form-grid' },
+                    field('JDBC URL (url)', h('input', {
+                      type: 'text', value: configDraft.jdbc.url,
+                      placeholder: 'jdbc:mysql://127.0.0.1:3306/f10?...',
+                      onChange: event => updateDraft('jdbc', 'url', event.target.value),
+                    }), true),
+                    field('用户名 (username)', h('input', {
+                      type: 'text', value: configDraft.jdbc.username,
+                      onChange: event => updateDraft('jdbc', 'username', event.target.value),
+                    })),
+                    field('密码 (password)', h('div', { className: 'f10-input-group' },
+                      h('input', {
+                        type: showPassword ? 'text' : 'password',
+                        value: configDraft.jdbc.password,
+                        onChange: event => updateDraft('jdbc', 'password', event.target.value),
+                      }),
+                      h('button', {
+                        type: 'button', className: 'f10-btn f10-btn--sm',
+                        onClick: () => setShowPassword(value => !value),
+                      }, icon('eye'), showPassword ? '隐藏' : '显示'))),
+                    field('初始连接 (initialSize)', h('input', {
+                      type: 'number', min: 0, value: configDraft.jdbc.initialSize,
+                      onChange: event => updateDraft('jdbc', 'initialSize', event.target.value),
+                    })),
+                    field('最小空闲 (minIdle)', h('input', {
+                      type: 'number', min: 0, value: configDraft.jdbc.minIdle,
+                      onChange: event => updateDraft('jdbc', 'minIdle', event.target.value),
+                    })),
+                    field('最大连接 (maxActive)', h('input', {
+                      type: 'number', min: 0, value: configDraft.jdbc.maxActive,
+                      onChange: event => updateDraft('jdbc', 'maxActive', event.target.value),
+                    })))),
+
+                cfgIsF9 ? h('section', { key: 'app', className: 'f10-cfg-card' },
+                  h('div', { className: 'f10-cfg-card-head' },
+                    h('span', { className: 'f10-cfg-title' }, 'Tomcat 容器与应用配置'),
+                    h('span', { className: 'f10-cfg-sub' },
+                      configDraft.maven?.hasApplicationProps ? 'pom.xml / application.properties' : 'pom.xml (tomcat7-maven-plugin)')),
+                  h('div', { className: 'f10-form-grid' },
+                    field('Tomcat 端口 (' + (configDraft.maven?.tomcatPortSource === 'plugin' ? 'plugin <port>' : 'maven.tomcat.port') + ')', h('input', {
+                      type: 'number', min: 1, max: 65535, value: configDraft.application.port,
+                      onChange: event => updateDraft('application', 'port', event.target.value),
+                    })),
+                    field('访问路径 (' + (configDraft.maven?.tomcatPathSource === 'plugin' ? 'plugin <path>' : 'maven.tomcat.path') + ')', h('input', {
+                      type: 'text', value: configDraft.application.contextPath, placeholder: '/epoint-web',
+                      onChange: event => updateDraft('application', 'contextPath', event.target.value),
+                    })),
+                    configDraft.maven?.hasApplicationProps ? field('应用名称 (application.name)', h('input', {
+                      type: 'text', value: configDraft.application.name ?? '',
+                      onChange: event => updateDraft('application', 'name', event.target.value),
+                    })) : null,
+                    configDraft.maven?.hasApplicationProps ? field('扩展扫描包 (spring.component-scan.base-packages)', h('input', {
+                      type: 'text', value: configDraft.application.scanPackages ?? '', placeholder: 'com.test,com.test2',
+                      onChange: event => updateDraft('application', 'scanPackages', event.target.value),
+                    })) : null),
+                  (configDraft.frontend || sibFeForBackend) ? h('label', { className: 'f10-toggle', style: { marginTop: '2px', color: 'var(--f10-ink)' } },
+                    h('input', {
+                      type: 'checkbox', checked: syncFrontendProxy,
+                      onChange: event => setSyncFrontendProxy(event.target.checked),
+                    }),
+                    `保存时同步更新同组前端 vite.config 的 BACKEND_SERVER_URL（当前：${proxyPreviewUrl}）`) : null)
+                  : h('section', { key: 'app', className: 'f10-cfg-card' },
+                    h('div', { className: 'f10-cfg-card-head' },
+                      h('span', { className: 'f10-cfg-title' }, '应用与服务代理'),
+                      h('span', { className: 'f10-cfg-sub' }, 'src/main/resources/application.properties')),
+                    h('div', { className: 'f10-form-grid' },
+                      field('服务端口 (server.port)', h('input', {
+                        type: 'number', min: 1, max: 65535, value: configDraft.application.port,
+                        onChange: event => updateDraft('application', 'port', event.target.value),
+                      })),
+                      field('访问路径 (context-path)', h('input', {
+                        type: 'text', value: configDraft.application.contextPath, placeholder: '/epoint-web',
+                        onChange: event => updateDraft('application', 'contextPath', event.target.value),
+                      })),
+                      field('应用名称 (spring.application.name)', h('input', {
+                        type: 'text', value: configDraft.application.name,
+                        onChange: event => updateDraft('application', 'name', event.target.value),
+                      })),
+                      field('Nacos 注册开关', h('select', {
+                        value: configDraft.application.nacosEnabled,
+                        onChange: event => updateDraft('application', 'nacosEnabled', event.target.value),
+                      },
+                      h('option', { value: 'false' }, 'false（普通模式）'),
+                      h('option', { value: 'true' }, 'true（微服务模式）'),
+                      h('option', { value: '' }, '留空'))),
+                      field('Nacos 地址 (nacos.config.server)', h('input', {
+                        type: 'text', value: configDraft.application.nacosServer, placeholder: '127.0.0.1:8848',
+                        onChange: event => updateDraft('application', 'nacosServer', event.target.value),
+                      })),
+                      field('Nacos 命名空间', h('input', {
+                        type: 'text', value: configDraft.application.nacosNamespace,
+                        onChange: event => updateDraft('application', 'nacosNamespace', event.target.value),
+                      }))),
+                    (configDraft.frontend || sibFeForBackend) ? h('label', { className: 'f10-toggle', style: { marginTop: '2px', color: 'var(--f10-ink)' } },
+                      h('input', {
+                        type: 'checkbox', checked: syncFrontendProxy,
+                        onChange: event => setSyncFrontendProxy(event.target.checked),
+                      }),
+                      `保存时同步更新同组前端 vite.config 的 BACKEND_SERVER_URL（当前：${proxyPreviewUrl}）`) : null),
+
+                h('section', { key: 'frame', className: 'f10-cfg-card' },
+                  h('div', { className: 'f10-cfg-card-head' },
+                    h('span', { className: 'f10-cfg-title' }, '框架常用参数'),
+                    h('span', { className: 'f10-cfg-sub' }, 'src/main/resources/epointframe.properties')),
+                  h('div', { className: 'f10-form-grid' },
+                    field('Redis 地址 (redisSetting)', h('input', {
+                      type: 'text', value: configDraft.frame.redisSetting, placeholder: 'redis://127.0.0.1:6379',
+                      onChange: event => updateDraft('frame', 'redisSetting', event.target.value),
+                    })),
+                    field('启动初始化屏蔽 (epointStartInit)', h('input', {
+                      type: 'text', value: configDraft.frame.epointStartInit, placeholder: 'nocache;notask',
+                      onChange: event => updateDraft('frame', 'epointStartInit', event.target.value),
+                    })),
+                    field('工作流缓存 (Workflow_Cache_Enable)', h('select', {
+                      value: configDraft.frame.workflowCacheEnable,
+                      onChange: event => updateDraft('frame', 'workflowCacheEnable', event.target.value),
+                    },
+                    h('option', { value: '0' }, '0（不缓存，开发推荐）'),
+                    h('option', { value: '1' }, '1（开启缓存）'),
+                    h('option', { value: '' }, '未设置'))),
+                    !cfgIsF9 ? field('ClassFile 热加载', h('select', {
+                      value: configDraft.frame.hotloadDevClassfile,
+                      onChange: event => updateDraft('frame', 'hotloadDevClassfile', event.target.value),
+                    },
+                    h('option', { value: '1' }, '1（启用）'),
+                    h('option', { value: '0' }, '0（禁用）'),
+                    h('option', { value: '' }, '未设置'))) : null,
+                    !cfgIsF9 ? field('JAR 自动监听 (jarhotload.watch.enabled)', h('select', {
+                      value: configDraft.frame.jarHotloadEnabled ?? '',
+                      onChange: event => updateDraft('frame', 'jarHotloadEnabled', event.target.value),
+                    },
+                    h('option', { value: '1' }, '1（启用）'),
+                    h('option', { value: '0' }, '0（禁用）'),
+                    h('option', { value: '' }, '未设置'))) : null,
+                    !cfgIsF9 ? field('JAR 监听目录 (jarhotload.watch.path)', h('input', {
+                      type: 'text', value: configDraft.frame.jarHotloadWatchPath ?? '', placeholder: 'D:\\hotload\\jars',
+                      onChange: event => updateDraft('frame', 'jarHotloadWatchPath', event.target.value),
+                    })) : null,
+                    field('SOA 服务端开关 (enableSoaFlag)', h('select', {
+                      value: configDraft.frame.enableSoaFlag,
+                      onChange: event => updateDraft('frame', 'enableSoaFlag', event.target.value),
+                    },
+                    h('option', { value: '1' }, '1（启用）'),
+                    h('option', { value: '0' }, '0（关闭）'),
+                    h('option', { value: '' }, '未设置'))),
+                    field('SOA 地址 (SOAAddress)', h('input', {
+                      type: 'text', value: configDraft.frame.soaAddress,
+                      onChange: event => updateDraft('frame', 'soaAddress', event.target.value),
+                    })))),
+
+                cfgIsF9 ? h('section', { key: 'maven', className: 'f10-cfg-card' },
+                  h('div', { className: 'f10-cfg-card-head' },
+                    h('span', { className: 'f10-cfg-title' }, 'Maven / JDK 8 工具链与运行配置（单项目覆写）'),
+                    h('div', { style: { display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' } },
+                      h('span', { className: 'f10-cfg-sub' }, '留空走全局环境配置或 .devflow/local.json'),
+                      h('button', {
+                        type: 'button', className: 'f10-btn f10-btn--sm',
+                        onClick: () => openSettingsModal('f9.javaHome'),
+                      }, icon('settings'), '全局环境配置'))),
+                  h('div', { className: 'f10-form-grid' },
+                    field('JDK 8 目录 (JAVA_HOME)', h('input', {
+                      type: 'text',
+                      value: javaHomeInput,
+                      placeholder: configDraft.maven?.toolchain?.javaHome || '留空使用全局配置或自动探测',
+                      onChange: event => { setJavaHomeInput(event.target.value); setConfigDirty(true) },
+                    }), true),
+                    field('Maven 可执行文件 (mvn.bat)', h('input', {
+                      type: 'text',
+                      value: mavenBinInput,
+                      placeholder: configDraft.maven?.toolchain?.mavenBin || '留空使用全局配置或自动探测',
+                      onChange: event => { setMavenBinInput(event.target.value); setConfigDirty(true) },
+                    }), true),
+                    field('Maven settings.xml（可选）', h('input', {
+                      type: 'text',
+                      value: mavenSettingsInput,
+                      placeholder: configDraft.maven?.toolchain?.detectedSettings || '自动使用 Maven 默认 conf/settings.xml',
+                      onChange: event => { setMavenSettingsInput(event.target.value); setConfigDirty(true) },
+                    }), true),
+                    field('后端调试端口（本面板偏好）', h('input', {
+                      type: 'number', min: 1, max: 65535, value: debugPortInput,
+                      onChange: event => { setDebugPortInput(event.target.value); setConfigDirty(true) },
+                    })),
+                    field('JRebel Agent (jrebel.jar)', h('input', {
+                      type: 'text',
+                      value: jrebelJarInput,
+                      placeholder: configDraft.maven?.toolchain?.jrebelJar || '未检测到 jrebel.jar（可选填写）',
+                      onChange: event => { setJrebelJarInput(event.target.value); setConfigDirty(true) },
+                    }))),
+                  h('label', { className: 'f10-toggle', style: { marginTop: '2px', color: 'var(--f10-ink)' } },
+                    h('input', {
+                      type: 'checkbox',
+                      checked: jrebelInput,
+                      onChange: event => { setJrebelInput(event.target.checked); setConfigDirty(true) },
+                    }),
+                    `启动时挂载 JRebel 热加载（rebel.xml：${configDraft.maven?.hasRebelXml ? '已生成' : '未检测到'}）`))
+                  : h('section', { key: 'gradle', className: 'f10-cfg-card' },
+                    h('div', { className: 'f10-cfg-card-head' },
+                      h('span', { className: 'f10-cfg-title' }, '构建与运行端口'),
+                      h('span', { className: 'f10-cfg-sub' }, 'gradle.properties / 运行参数')),
+                    h('div', { className: 'f10-form-grid' },
+                      field('工程默认 packageProfile', h('select', {
+                        value: configDraft.gradle.defaultProfile,
+                        disabled: !(project.profiles || []).length,
+                        onChange: event => updateDraft('gradle', 'defaultProfile', event.target.value),
+                      },
+                      h('option', { value: '' }, '未指定'),
+                      (project.profiles || []).map(value => h('option', { key: value, value }, value)))),
+                      field('复合构建白名单 (includeBuilds)', h('input', {
+                        type: 'text', value: configDraft.gradle.includeBuilds, placeholder: '逗号分隔同级源码工程名，留空引入全部',
+                        onChange: event => updateDraft('gradle', 'includeBuilds', event.target.value),
+                      })),
+                      field('后端调试端口（本面板偏好）', h('input', {
+                        type: 'number', min: 1, max: 65535, value: debugPortInput,
+                        onChange: event => { setDebugPortInput(event.target.value); setConfigDirty(true) },
+                      })))),
+              )
+              return cards
+            })() : null) : null,
+
+          activeTab === 'raw' ? h('div', { className: 'f10-body', style: { gap: '8px' } },
+            h('div', { className: 'f10-cfg-bar' },
+              h('div', { className: 'f10-inline-field', style: { flex: '1 1 220px' } },
+                h('label', { htmlFor: 'f10-raw-file' }, '配置文件'),
+                h('select', {
+                  id: 'f10-raw-file',
+                  value: rawFileId,
+                  disabled: rawLoading || rawSaving,
+                  onChange: event => setRawFileId(event.target.value),
+                }, configFiles.map(file => h('option', { key: file.id, value: file.id }, `${file.id} · ${file.label}`))),
+                currentRawMeta?.sensitive ? h('span', { className: 'f10-badge f10-badge--warn' }, '含凭证') : null),
+              h('div', { style: { display: 'flex', gap: '8px' } },
+                h('button', {
+                  type: 'button', className: 'f10-btn f10-btn--sm', disabled: rawLoading || rawSaving,
+                  onClick: () => { void loadRawFile(project, rawFileId, true) },
+                }, icon('refresh'), '重新加载'),
+                h('button', {
+                  type: 'button', className: 'f10-btn f10-btn--sm f10-btn--primary',
+                  disabled: rawLoading || rawSaving,
+                  onClick: () => { void saveRawConfig() },
+                }, icon('save'), rawSaving ? '保存中…' : '保存文件'))),
+            rawNotice ? h('div', {
+              className: 'f10-notice ' + (rawNotice.type === 'error' ? 'f10-notice--error' : 'f10-notice--ok'),
+            }, rawNotice.text) : null,
+            h('textarea', {
+              className: 'f10-editor',
+              'aria-label': '配置文件内容',
+              spellCheck: false,
+              disabled: rawLoading,
+              value: rawLoading ? '正在读取…' : rawContent,
+              onChange: event => { setRawContent(event.target.value); setRawNotice(null) },
+            })) : null)
+        }
+      }
+
+      // 模态框渲染（添加文件夹 / 清理与恢复文件夹）
+      let modalNode = null
+      if (modalMode === 'add') {
+        modalNode = h('div', {
+          className: 'f10-modal-backdrop',
+          onClick: event => { if (event.target === event.currentTarget) setModalMode('') },
+        },
+        h('div', { className: 'f10-modal', role: 'dialog', 'aria-label': '添加项目文件夹' },
+          h('div', { className: 'f10-modal-head' },
+            h('h3', null, '添加项目文件夹'),
+            h('button', { type: 'button', className: 'f10-btn f10-btn--sm', onClick: () => setModalMode('') }, icon('close'), '关闭')),
+          h('div', { className: 'f10-modal-body' },
+            field('本地项目文件夹绝对路径', h('input', {
+              type: 'text',
+              value: addPathInput,
+              placeholder: '例如 D:\\eclipse-workspace\\demo-suite 或 D:\\work\\my-project',
+              onChange: event => { setAddPathInput(event.target.value); setModalError('') },
+              onKeyDown: event => { if (event.key === 'Enter') void addFolder() },
+            }), true),
+            h('div', { style: { fontSize: '12px', color: 'var(--f10-faint)' } },
+              '将自动扫描该目录下包含的 F10（Gradle）、F9（Maven/Tomcat7）及配套或独立的 Web 前端工程；若该路径曾被清理隐藏，将直接恢复展示。'),
+            modalError ? h('div', { className: 'f10-notice f10-notice--error' }, modalError) : null),
+          h('div', { className: 'f10-modal-foot' },
+            h('button', { type: 'button', className: 'f10-btn', onClick: () => setModalMode('') }, '取消'),
+            h('button', {
+              type: 'button',
+              className: 'f10-btn f10-btn--primary',
+              disabled: modalBusy || !addPathInput.trim(),
+              onClick: () => { void addFolder() },
+            }, modalBusy ? '扫描中…' : '扫描并加入列表'))))
+      } else if (modalMode === 'clean') {
+        const selectedCleanPaths = assembledFolders
+          .filter(f => f.activeCount === 0 && cleanChecked[normKey(f.path)])
+          .map(f => f.path)
+        modalNode = h('div', {
+          className: 'f10-modal-backdrop',
+          onClick: event => { if (event.target === event.currentTarget) setModalMode('') },
+        },
+        h('div', { className: 'f10-modal', role: 'dialog', 'aria-label': '清理与管理文件夹' },
+          h('div', { className: 'f10-modal-head' },
+            h('h3', null, '清理与管理文件夹'),
+            h('button', { type: 'button', className: 'f10-btn f10-btn--sm', onClick: () => setModalMode('') }, icon('close'), '关闭')),
+          h('div', { className: 'f10-modal-body' },
+            h('div', { className: 'f10-notice f10-notice--info' },
+              '安全提示：清理仅将文件夹移出插件展示列表，不会删除本地磁盘上的任何文件；手动添加的目录移出后直接移除记录。'),
+            modalError ? h('div', { className: 'f10-notice f10-notice--error' }, modalError) : null,
+
+            h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' } },
+              h('strong', { style: { fontSize: '12.5px' } }, `当前列表中的文件夹 (${assembledFolders.length})`),
+              h('button', {
+                type: 'button',
+                className: 'f10-btn f10-btn--sm f10-btn--danger',
+                disabled: modalBusy || !selectedCleanPaths.length,
+                onClick: () => { void removeFolders(selectedCleanPaths) },
+              }, `批量移出选中 (${selectedCleanPaths.length})`)),
+            h('div', { className: 'f10-clean-list' },
+              assembledFolders.length ? assembledFolders.map(f => {
+                const key = normKey(f.path)
+                const isAct = f.activeCount > 0
+                return h('div', { key: f.path, className: 'f10-clean-row' },
+                  h('label', {
+                    style: {
+                      display: 'flex', alignItems: 'center', gap: '8px', minWidth: 0, flex: 1,
+                      cursor: isAct ? 'not-allowed' : 'pointer', opacity: isAct ? 0.7 : 1,
+                    },
+                  },
+                  h('input', {
+                    type: 'checkbox',
+                    disabled: isAct,
+                    checked: Boolean(!isAct && cleanChecked[key]),
+                    onChange: event => setCleanChecked(prev => ({ ...prev, [key]: event.target.checked })),
+                  }),
+                  h('div', { style: { minWidth: 0, flex: 1 } },
+                    h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                      h('strong', { style: { fontSize: '12.5px' } }, f.name),
+                      h('span', { className: 'f10-badge' }, `${f.apps.length} 应用`),
+                      f.source === 'custom' ? h('span', { className: 'f10-badge f10-badge--accent' }, '手动添加') : null,
+                      isAct ? h('span', { className: 'f10-badge f10-badge--ok' }, '运行中 · 需先停止才可移出') : null),
+                    h('div', { className: 'f10-path', title: f.path }, f.path))),
+                  h('button', {
+                    type: 'button',
+                    className: 'f10-btn f10-btn--sm f10-btn--danger',
+                    disabled: modalBusy || isAct,
+                    onClick: () => { void removeFolders(f.path, f.name) },
+                  }, '移出'))
+              }) : h('div', { className: 'f10-clean-row', style: { color: 'var(--f10-faint)' } }, '当前列表为空。')),
+
+            h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginTop: '4px' } },
+              h('strong', { style: { fontSize: '12.5px' } }, `已清理 / 已隐藏的扫描文件夹 (${hiddenFolders.length})`),
+              hiddenTotal > 0 ? h('button', {
+                type: 'button',
+                className: 'f10-btn f10-btn--sm',
+                disabled: modalBusy,
+                onClick: () => { void restoreFolders('all') },
+              }, '全部恢复') : null),
+            h('div', { className: 'f10-clean-list' },
+              hiddenFolders.length ? hiddenFolders.map(hf => h('div', { key: hf.path, className: 'f10-clean-row' },
+                h('div', { style: { minWidth: 0, flex: 1 } },
+                  h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px' } },
+                    h('strong', { style: { fontSize: '12.5px' } }, hf.name),
+                    h('span', { className: 'f10-badge' }, `${hf.appCount} 应用`)),
+                  h('div', { className: 'f10-path', title: hf.path }, hf.path)),
+                h('button', {
+                  type: 'button',
+                  className: 'f10-btn f10-btn--sm f10-btn--primary',
+                  disabled: modalBusy,
+                  onClick: () => { void restoreFolders(hf.path) },
+                }, '恢复'))) : h('div', { className: 'f10-clean-row', style: { color: 'var(--f10-faint)' } }, '暂无已清理的扫描目录。')),
+
+            h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px', marginTop: '4px' } },
+              h('strong', { style: { fontSize: '12.5px' } }, `已清理 / 已隐藏的单个应用 (${hiddenApps.length})`)),
+            h('div', { className: 'f10-clean-list' },
+              hiddenApps.length ? hiddenApps.map(ha => h('div', { key: ha.path, className: 'f10-clean-row' },
+                h('div', { style: { minWidth: 0, flex: 1 } },
+                  h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
+                    h('strong', { style: { fontSize: '12.5px' } }, ha.name),
+                    h('span', { className: 'f10-badge ' + frameworkBadgeClass(ha.framework) }, frameworkLabels[ha.framework] || 'F10'),
+                    ha.groupName ? h('span', { className: 'f10-badge' }, ha.groupName) : null,
+                    ha.port ? h('span', { style: { font: '11px Consolas,monospace', color: 'var(--f10-faint)' } }, `:${ha.port}`) : null),
+                  h('div', { className: 'f10-path', title: ha.path }, ha.path)),
+                h('button', {
+                  type: 'button',
+                  className: 'f10-btn f10-btn--sm f10-btn--primary',
+                  disabled: modalBusy,
+                  onClick: () => { void restoreApps(ha.path) },
+                }, '恢复'))) : h('div', { className: 'f10-clean-row', style: { color: 'var(--f10-faint)' } }, '暂无已隐藏的单个应用。')))))
+      } else if (modalMode === 'settings') {
+        const resMap = envData?.resolved || {}
+        const missingItems = envSummary?.missingItems || []
+        const missingByKey = new Map(missingItems.map(item => [item.key, item]))
+
+        const renderEnvField = (section, key, label, placeholderHint, { fullWidth = true, required = true } = {}) => {
+          const fullKey = `${section}.${key}`
+          const info = resMap[section]?.[key] || {}
+          const missingEntry = missingByKey.get(fullKey) || null
+          const isRelevantMissing = Boolean(missingEntry) && info.status !== 'manual' && info.status !== 'auto'
+          const draftVal = envDraft?.[section]?.[key] ?? ''
+          const status = info.status || (required || isRelevantMissing ? 'missing' : 'optional-empty')
+
+          let badgeText = '未配置（可选）'
+          let badgeCls = ''
+          if (status === 'manual') {
+            badgeText = '已手动指定' + (info.version ? ` · ${info.version}` : '')
+            badgeCls = 'f10-badge--accent'
+          } else if (status === 'auto') {
+            badgeText = '已自动探测' + (info.version ? ` · ${info.version}` : '')
+            badgeCls = 'f10-badge--ok'
+          } else if (status === 'invalid') {
+            badgeText = '路径无效'
+            badgeCls = 'f10-badge--warn'
+          } else if (isRelevantMissing) {
+            badgeText = '当前工程需要 · 未探测到'
+            badgeCls = 'f10-badge--warn'
+          } else if (status === 'missing') {
+            badgeText = required ? '未探测到，请维护' : '未探测到（可选）'
+            badgeCls = required ? 'f10-badge--warn' : ''
+          }
+
+          const isFocus = envFocusKey === fullKey
+          const placeholder = info.detected ? `自动探测：${info.detected}` : placeholderHint
+          const appsText = missingEntry?.apps?.length ? missingEntry.apps.slice(0, 3).join('、') + (missingEntry.apps.length > 3 ? ` 等 ${missingEntry.apps.length} 个工程` : '') : ''
+
+          return h('div', {
+            key: fullKey,
+            'data-env-key': fullKey,
+            className: 'f10-field'
+              + (fullWidth ? ' f10-field--full' : '')
+              + (isRelevantMissing || status === 'invalid' ? ' f10-env-field--warn' : '')
+              + (isFocus ? ' f10-env-field--focus' : ''),
+          },
+          h('div', { className: 'f10-field-label' },
+            h('span', null, label),
+            h('span', { className: 'f10-badge ' + badgeCls }, badgeText)),
+          h('div', { className: 'f10-input-group' },
+            h('input', {
+              type: 'text',
+              value: draftVal,
+              disabled: envLoading || envSaving,
+              placeholder,
+              onChange: event => updateEnvDraft(section, key, event.target.value),
+            }),
+            draftVal ? h('button', {
+              type: 'button',
+              className: 'f10-btn f10-btn--sm',
+              disabled: envLoading || envSaving,
+              title: '清空手动配置并恢复自动探测',
+              onClick: () => updateEnvDraft(section, key, ''),
+            }, '恢复探测') : null),
+          info.status === 'invalid' && info.message
+            ? h('div', { className: 'f10-env-hint f10-env-hint--err' }, info.message)
+            : (isRelevantMissing
+              ? h('div', { className: 'f10-env-hint f10-env-hint--warn' },
+                appsText ? `影响工程：${appsText}（请填写可执行文件路径）` : (info.message || '当前工程需要此项，请手动维护'))
+              : (draftVal && info.detected
+                ? h('div', { className: 'f10-env-hint' }, `自动探测备用路径：${info.detected}`)
+                : null)))
+        }
+
+        const sectionHasIssue = section => {
+          if (missingItems.some(m => m.key.startsWith(section + '.'))) return true
+          const map = resMap[section] || {}
+          return Object.values(map).some(item => item?.status === 'invalid')
+        }
+
+        const envCards = [
+          {
+            id: 'f10',
+            hasIssue: sectionHasIssue('f10'),
+            node: h('section', {
+              key: 'f10',
+              className: 'f10-cfg-card',
+              style: sectionHasIssue('f10') ? { borderColor: 'rgba(226,172,87,.55)' } : undefined,
+            },
+            h('div', { className: 'f10-cfg-card-head' },
+              h('span', { className: 'f10-cfg-title' }, 'F10 运行与调试环境（Gradle / JDK 21）'),
+              h('span', { className: 'f10-cfg-sub' }, '不注入 JAVA_HOME')),
+            h('div', { className: 'f10-form-grid' },
+              renderEnvField('f10', 'gradleLauncher', 'Gradle 启动脚本 / 命令', '例如 D:\\Develop\\gradle21.cmd 或 gradle.bat', { required: true }),
+              renderEnvField('f10', 'javaHome', 'JDK 21 目录（仅用于内置 jdb / jstack 调试，不会误抓 JDK 8）', '例如 D:\\Develop\\Java\\jdk-21.0.11_10', { required: false }))),
+          },
+          {
+            id: 'f9',
+            hasIssue: sectionHasIssue('f9'),
+            node: h('section', {
+              key: 'f9',
+              className: 'f10-cfg-card',
+              style: sectionHasIssue('f9') ? { borderColor: 'rgba(226,172,87,.55)' } : undefined,
+            },
+            h('div', { className: 'f10-cfg-card-head' },
+              h('span', { className: 'f10-cfg-title' }, 'F9 运行环境（JDK 8 / Maven / JRebel）'),
+              h('span', { className: 'f10-cfg-sub' }, '单项目可在「项目配置」单独覆写')),
+            h('div', { className: 'f10-form-grid' },
+              renderEnvField('f9', 'javaHome', 'JDK 8 目录 (JAVA_HOME)', '例如 D:\\eclipse4.9\\jdk1.8.0_60', { required: true }),
+              renderEnvField('f9', 'mavenBin', 'Maven 可执行文件 (mvn.bat / mvn.cmd)', '例如 D:\\eclipse4.9\\apache-maven-3.2.5\\bin\\mvn.bat', { required: true }),
+              renderEnvField('f9', 'mavenSettings', '全局 Maven settings.xml（可选）', '留空自动使用 Maven conf/settings.xml', { required: false }),
+              renderEnvField('f9', 'jrebelJar', 'JRebel Agent (jrebel.jar，可选)', '留空仅在探测到时启用', { required: false }))),
+          },
+          {
+            id: 'frontend',
+            hasIssue: sectionHasIssue('frontend'),
+            node: h('section', {
+              key: 'frontend',
+              className: 'f10-cfg-card',
+              style: sectionHasIssue('frontend') ? { borderColor: 'rgba(226,172,87,.55)' } : undefined,
+            },
+            h('div', { className: 'f10-cfg-card-head' },
+              h('span', { className: 'f10-cfg-title' }, 'Web 前端环境（Node 包管理器）'),
+              h('span', { className: 'f10-cfg-sub' }, '留空优先自动查找系统 PATH')),
+            h('div', { className: 'f10-form-grid' },
+              renderEnvField('frontend', 'pnpmBin', 'pnpm 命令 (pnpm.cmd)', '留空从 PATH 探测 pnpm.cmd', { required: false }),
+              renderEnvField('frontend', 'npmBin', 'npm 命令 (npm.cmd)', '留空从 PATH 探测 npm.cmd', { required: false }),
+              renderEnvField('frontend', 'yarnBin', 'yarn 命令 (yarn.cmd)', '留空从 PATH 探测 yarn.cmd', { required: false }))),
+          },
+          {
+            id: 'defaults',
+            hasIssue: false,
+            node: h('section', { key: 'defaults', className: 'f10-cfg-card' },
+              h('div', { className: 'f10-cfg-card-head' },
+                h('span', { className: 'f10-cfg-title' }, '通用默认偏好')),
+              h('div', { className: 'f10-form-grid' },
+                field('默认断点调试端口', h('input', {
+                  type: 'number',
+                  min: 1,
+                  max: 65535,
+                  disabled: envLoading || envSaving,
+                  value: envDraft?.defaults?.debugPort ?? 5005,
+                  onChange: event => updateEnvDraft('defaults', 'debugPort', event.target.value),
+                })))),
+          },
+        ]
+        // 把当前存在缺失或错误的环境分组卡片置顶，点进弹窗第一眼即可见
+        const orderedCards = [
+          ...envCards.filter(c => c.hasIssue),
+          ...envCards.filter(c => !c.hasIssue),
+        ].map(c => c.node)
+
+        modalNode = h('div', {
+          className: 'f10-modal-backdrop',
+          onClick: event => { if (event.target === event.currentTarget) setModalMode('') },
+        },
+        h('div', { className: 'f10-modal f10-modal--wide', role: 'dialog', 'aria-label': '全局环境配置' },
+          h('div', { className: 'f10-modal-head' },
+            h('h3', null, '全局环境配置（默认先探测，探测不到再维护）'),
+            h('button', { type: 'button', className: 'f10-btn f10-btn--sm', onClick: () => setModalMode('') }, icon('close'), '关闭')),
+          h('div', { className: 'f10-modal-body', ref: envBodyRef },
+            missingItems.length > 0 ? h('div', { className: 'f10-env-alert', role: 'status' },
+              h('div', { className: 'f10-env-alert-title' },
+                h('span', null, `当前工作区有 ${missingItems.length} 项所需运行环境未探测到（已置顶标黄）：`)),
+              missingItems.map(item => h('div', { key: item.key, className: 'f10-env-alert-row' },
+                h('div', { style: { minWidth: 0, flex: 1 } },
+                  h('strong', null, item.label),
+                  item.apps?.length ? h('span', { style: { color: 'var(--f10-faint)', marginLeft: '6px' } },
+                    `影响工程：${item.apps.slice(0, 3).join('、')}${item.apps.length > 3 ? ` 等 ${item.apps.length} 个` : ''}`) : null),
+                h('button', {
+                  type: 'button',
+                  className: 'f10-btn f10-btn--sm f10-btn--primary',
+                  onClick: () => focusEnvField(item.key),
+                }, '定位填写'))))
+              : (!envLoading && envData ? h('div', { className: 'f10-notice f10-notice--ok' },
+                '当前工作区所需本机环境已全部自动探测就绪，留空即可自动使用；如需指定其它版本可在此覆写。') : null),
+            h('div', { className: 'f10-notice f10-notice--info' },
+              h('span', null, '规则：留空即走本机自动探测；F10 启动直接执行指定脚本，绝不修改或注入系统默认的 JDK 8 JAVA_HOME。' + (envData?.storePath ? ` 配置文件：${envData.storePath}` : ''))),
+            envNotice ? h('div', {
+              className: 'f10-notice ' + (envNotice.type === 'error' ? 'f10-notice--error' : 'f10-notice--ok'),
+              role: envNotice.type === 'error' ? 'alert' : 'status',
+            }, envNotice.text) : null,
+            envLoading && !envDraft ? h('div', { style: { padding: '16px', color: 'var(--f10-faint)' } }, '正在探测本机环境…')
+              : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '10px' } }, orderedCards)),
+          h('div', { className: 'f10-modal-foot' },
+            h('button', {
+              type: 'button',
+              className: 'f10-btn',
+              disabled: envLoading || envSaving,
+              onClick: () => { void loadGlobalSettings(true) },
+            }, icon('refresh'), envLoading ? '探测中…' : '重新探测'),
+            h('button', {
+              type: 'button',
+              className: 'f10-btn',
+              onClick: () => setModalMode(''),
+            }, '关闭'),
+            h('button', {
+              type: 'button',
+              className: 'f10-btn f10-btn--primary',
+              disabled: envLoading || envSaving || !envDraft,
+              onClick: () => { void saveGlobalSettings() },
+            }, icon('save'), envSaving ? '校验保存中…' : '保存并生效'))))
+      }
+
+      const toastNode = toast && (toast.placement !== 'sidebar' || !visibleSidebar || inDebugMode) ? h('div', { className: 'f10-toast', role: 'status' },
+        h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', fontWeight: 700 } },
+          h('span', { style: { color: toast.type === 'error' ? 'var(--f10-bad)' : toast.type === 'ok' ? 'var(--f10-ok)' : 'var(--f10-ink)' } }, toast.title),
+          h('button', { type: 'button', className: 'f10-mini-btn f10-mini-btn--ghost', onClick: () => setToast(null) }, '×')),
+        toast.message ? h('div', { style: { color: 'var(--f10-faint)' } }, toast.message) : null,
+        toast.undo ? h('div', { style: { display: 'flex', justifyContent: 'flex-end' } },
+          h('button', {
+            type: 'button',
+            className: 'f10-btn f10-btn--sm f10-btn--primary',
+            onClick: () => { void toast.undo() },
+          }, '撤销移出')) : null) : null
+
+      return h('section', { className: 'f10-panel', 'aria-label': 'Epoint 运行面板' },
+        toastNode,
+        modalNode,
+        h('div', { className: 'f10-shell' + (visibleSidebar ? '' : ' f10-shell--single') },
+          visibleSidebar ? sidebar : null,
+          mainContent))
+    }
+
+    return {
+      inject: ['slots'],
+      apply(ctx) {
+        const style = document.createElement('style')
+        style.textContent = css
+        document.head.appendChild(style)
+        ctx.effect(() => () => style.remove())
+
+        ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
+          name: 'sidebar.panellist', id: 'f10-runner', order: 45, label: () => 'Epoint 运行',
+        }, () => h('span', { 'aria-hidden': true, style: { font: '600 10px Consolas, monospace' } }, 'EP')))
+        ctx.slots.inject('main', () => ctx.slots.register({
+          name: 'main', key: 'f10-runner',
+        }, () => h(Panel)))
+
+        ctx.slots.inject('conversation.view', () => ctx.slots.register({
+          name: 'conversation.view', id: 'f10-runner', order: 45, label: () => 'Epoint 运行',
+        }, props => {
+          const sessionId = props?.sessionId || props?.scope?.sessionId || ''
+          return h(Panel, { key: sessionId, sessionId })
+        }))
+      },
+    }
+  },
+})

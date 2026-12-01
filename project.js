@@ -1,0 +1,1243 @@
+import { access, readdir, readFile, realpath } from 'node:fs/promises'
+import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path'
+import { parseProperties, readViteBackendUrl, summarizeJdbcUrl } from './config.js'
+import {
+  inspectEffectiveEnvironment,
+  inspectJavaHome,
+  pathExists as fileOrDirExists,
+} from './settings.js'
+
+export const PROFILE_NAME = /^[a-z0-9]+(?:-[a-z0-9]+)*$/
+
+const MAX_SCAN_DEPTH = 4
+const MAX_VISITED_DIRS = 2048
+const SCAN_CONCURRENCY = 16
+const SKIP_SCAN_DIRS = new Set([
+  'build', 'target', 'node_modules', 'logs', 'dist',
+  'src', 'WEB-INF', 'META-INF', 'images', 'images_v2', 'docs', 'doc', 'artwork', 'data',
+  '.turbo', '.next', '.nuxt', '.cache', 'coverage', 'vendor', 'bin', 'classes', '__pycache__',
+  'test-results', 'playwright-report', 'tmp', 'temp', 'tests', 'test', 'e2e', '__tests__',
+  'public', 'assets', 'static', 'scripts', 'gradle', 'webapp', 'resources',
+])
+
+function textFile(path) {
+  return readFile(path, 'utf8').catch(error => {
+    if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return ''
+    throw error
+  })
+}
+
+async function pathExists(targetPath) {
+  try {
+    await access(targetPath)
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function stripXmlComments(text) {
+  return String(text || '').replace(/<!--[\s\S]*?-->/g, '')
+}
+
+function xmlTagValue(block, tagName) {
+  const match = String(block || '').match(new RegExp(`<${tagName}>([\\s\\S]*?)</${tagName}>`))
+  return match ? match[1].trim() : ''
+}
+
+export function resolvePomPlaceholders(value, { artifactId = '', properties = {} } = {}) {
+  let result = typeof value === 'string' ? value.trim() : ''
+  if (!result) return ''
+  for (let round = 0; round < 3; round++) {
+    const next = result.replace(/\$\{([^}]+)\}/g, (raw, key) => {
+      if (key === 'project.artifactId' || key === 'artifactId') return artifactId || raw
+      if (Object.prototype.hasOwnProperty.call(properties, key)) return properties[key]
+      return raw
+    })
+    if (next === result) break
+    result = next
+  }
+  return result
+}
+
+export function parsePomMetadata(pomText) {
+  const clean = stripXmlComments(pomText)
+  if (!clean.trim()) return null
+
+  const parentMatch = clean.match(/<parent>([\s\S]*?)<\/parent>/)
+  const parentBlock = parentMatch ? parentMatch[1] : ''
+  const parentGroupId = xmlTagValue(parentBlock, 'groupId')
+  const parentArtifactId = xmlTagValue(parentBlock, 'artifactId')
+  const parentVersion = xmlTagValue(parentBlock, 'version')
+
+  const topLevelOnly = clean
+    .replace(/<parent>[\s\S]*?<\/parent>/g, '')
+    .replace(/<dependencyManagement>[\s\S]*?<\/dependencyManagement>/g, '')
+    .replace(/<dependencies>[\s\S]*?<\/dependencies>/g, '')
+    .replace(/<build>[\s\S]*?<\/build>/g, '')
+    .replace(/<profiles>[\s\S]*?<\/profiles>/g, '')
+    .replace(/<reporting>[\s\S]*?<\/reporting>/g, '')
+    .replace(/<properties>[\s\S]*?<\/properties>/g, '')
+    .replace(/<modules>[\s\S]*?<\/modules>/g, '')
+
+  const groupId = xmlTagValue(topLevelOnly, 'groupId') || parentGroupId
+  const artifactId = xmlTagValue(topLevelOnly, 'artifactId')
+  const version = xmlTagValue(topLevelOnly, 'version') || parentVersion
+  const packaging = (xmlTagValue(topLevelOnly, 'packaging') || 'jar').toLowerCase()
+
+  const topPropsScope = clean
+    .replace(/<profiles>[\s\S]*?<\/profiles>/g, '')
+    .replace(/<build>[\s\S]*?<\/build>/g, '')
+    .replace(/<reporting>[\s\S]*?<\/reporting>/g, '')
+  const properties = {}
+  const propsMatch = topPropsScope.match(/<properties>([\s\S]*?)<\/properties>/)
+  if (propsMatch) {
+    const propTagPattern = /<([a-zA-Z0-9_.-]+)>([^<]*)<\/\1>/g
+    let propMatch
+    while ((propMatch = propTagPattern.exec(propsMatch[1])) !== null) {
+      properties[propMatch[1]] = propMatch[2].trim()
+    }
+  }
+
+  const modules = []
+  const modulesMatch = topPropsScope.match(/<modules>([\s\S]*?)<\/modules>/)
+  if (modulesMatch) {
+    const modPattern = /<module>([\s\S]*?)<\/module>/g
+    let modMatch
+    while ((modMatch = modPattern.exec(modulesMatch[1])) !== null) {
+      const mod = modMatch[1].trim()
+      if (mod) modules.push(mod)
+    }
+  }
+
+  const topDepsScope = clean
+    .replace(/<dependencyManagement>[\s\S]*?<\/dependencyManagement>/g, '')
+    .replace(/<build>[\s\S]*?<\/build>/g, '')
+    .replace(/<profiles>[\s\S]*?<\/profiles>/g, '')
+    .replace(/<reporting>[\s\S]*?<\/reporting>/g, '')
+  const dependencies = []
+  const depsMatch = topDepsScope.match(/<dependencies>([\s\S]*?)<\/dependencies>/)
+  if (depsMatch) {
+    const depPattern = /<dependency>([\s\S]*?)<\/dependency>/g
+    let depMatch
+    while ((depMatch = depPattern.exec(depsMatch[1])) !== null) {
+      const depBlock = depMatch[1].replace(/<exclusions>[\s\S]*?<\/exclusions>/g, '')
+      const depGroupId = xmlTagValue(depBlock, 'groupId')
+      const depArtifactId = xmlTagValue(depBlock, 'artifactId')
+      const depScope = (xmlTagValue(depBlock, 'scope') || 'compile').toLowerCase()
+      if (depGroupId && depArtifactId) {
+        dependencies.push({ groupId: depGroupId, artifactId: depArtifactId, scope: depScope })
+      }
+    }
+  }
+
+  const profiles = []
+  const profilesMatch = clean.match(/<profiles>([\s\S]*?)<\/profiles>/)
+  if (profilesMatch) {
+    const profilePattern = /<profile>([\s\S]*?)<\/profile>/g
+    let pMatch
+    while ((pMatch = profilePattern.exec(profilesMatch[1])) !== null) {
+      const block = pMatch[1]
+      const blockWithoutNested = block
+        .replace(/<dependencies>[\s\S]*?<\/dependencies>/g, '')
+        .replace(/<activation>[\s\S]*?<\/activation>/g, '')
+        .replace(/<properties>[\s\S]*?<\/properties>/g, '')
+      const id = xmlTagValue(blockWithoutNested, 'id')
+      if (!id || !PROFILE_NAME.test(id)) continue
+      const activeByDefault = /<activeByDefault>\s*true\s*<\/activeByDefault>/i.test(block)
+      const bootClass = xmlTagValue(block, 'bootClass')
+      profiles.push({ id, activeByDefault, bootClass })
+    }
+  }
+
+  let hasTomcat7Plugin = false
+  let tomcatPluginPort = ''
+  let tomcatPluginPath = ''
+  const buildMatch = clean.match(/<build>([\s\S]*?)<\/build>/)
+  if (buildMatch) {
+    const pluginPattern = /<plugin>([\s\S]*?)<\/plugin>/g
+    let plMatch
+    while ((plMatch = pluginPattern.exec(buildMatch[1])) !== null) {
+      const plBlock = plMatch[1]
+      if (!/<artifactId>\s*tomcat7-maven-plugin\s*<\/artifactId>/.test(plBlock)) continue
+      hasTomcat7Plugin = true
+      const cfgMatch = plBlock.match(/<configuration>([\s\S]*?)<\/configuration>/)
+      if (cfgMatch) {
+        const cfgDirect = cfgMatch[1]
+          .replace(/<systemProperties>[\s\S]*?<\/systemProperties>/g, '')
+          .replace(/<dependencies>[\s\S]*?<\/dependencies>/g, '')
+        tomcatPluginPort = xmlTagValue(cfgDirect, 'port')
+        tomcatPluginPath = xmlTagValue(cfgDirect, 'path')
+      }
+      break
+    }
+  }
+
+  return {
+    groupId,
+    artifactId,
+    version,
+    packaging,
+    parentGroupId,
+    parentArtifactId,
+    parentVersion,
+    properties,
+    modules,
+    dependencies,
+    profiles,
+    hasTomcat7Plugin,
+    tomcatPluginPort,
+    tomcatPluginPath,
+  }
+}
+
+async function readDevflowLocalJson(projectDir, workspaceRoot) {
+  const candidates = []
+  if (workspaceRoot) candidates.push(join(workspaceRoot, '.devflow', 'local.json'))
+  const parentDir = dirname(projectDir)
+  if (parentDir && parentDir !== projectDir) candidates.push(join(parentDir, '.devflow', 'local.json'))
+  const grandParentDir = dirname(parentDir)
+  if (grandParentDir && grandParentDir !== parentDir) candidates.push(join(grandParentDir, '.devflow', 'local.json'))
+  candidates.push(join(projectDir, '.devflow', 'local.json'))
+
+  for (const filePath of [...new Set(candidates)]) {
+    const raw = await textFile(filePath)
+    if (!raw) continue
+    try {
+      const parsed = JSON.parse(raw)
+      if (parsed && typeof parsed === 'object') return parsed
+    } catch {
+      // ignore malformed local.json
+    }
+  }
+  return null
+}
+
+export async function detectF10Toolchain(envContext = null) {
+  const resolvedEnv = envContext?.effective ? envContext : await inspectEffectiveEnvironment(envContext || {})
+  const f10Res = resolvedEnv.resolved?.f10 || {}
+  return {
+    gradleLauncher: resolvedEnv.effective?.f10?.gradleLauncher || '',
+    gradleStatus: f10Res.gradleLauncher?.status || 'missing',
+    gradleSource: f10Res.gradleLauncher?.source || 'none',
+    javaHome: resolvedEnv.effective?.f10?.javaHome || '',
+    javaVersion: f10Res.javaHome?.version || '',
+    javaStatus: f10Res.javaHome?.status || 'missing',
+    javaSource: f10Res.javaHome?.source || 'none',
+  }
+}
+
+export async function detectF9Toolchain(projectDir, workspaceRoot = '', envContext = null) {
+  const [localJson, resolvedEnv] = await Promise.all([
+    readDevflowLocalJson(projectDir, workspaceRoot),
+    envContext?.effective ? Promise.resolve(envContext) : inspectEffectiveEnvironment(envContext || {}),
+  ])
+  const f9Cfg = resolvedEnv.settings?.f9 || {}
+  const f9Eff = resolvedEnv.effective?.f9 || {}
+
+  let javaHome = ''
+  for (const candidate of [localJson?.javaHome, process.env.F9_JAVA_HOME].filter(Boolean)) {
+    const info = await inspectJavaHome(candidate, { runVersionProbe: false })
+    if (info.valid && (info.major === null || info.major === 8)) {
+      javaHome = candidate
+      break
+    }
+  }
+  if (!javaHome) javaHome = f9Eff.javaHome || ''
+
+  let mavenBin = ''
+  for (const candidate of [localJson?.mavenBin, process.env.F9_MAVEN_BIN].filter(Boolean)) {
+    if (await fileOrDirExists(candidate)) {
+      mavenBin = candidate
+      break
+    }
+  }
+  if (!mavenBin) mavenBin = f9Eff.mavenBin || ''
+
+  let mavenSettings = ''
+  for (const candidate of [localJson?.mavenSettings, process.env.F9_MAVEN_SETTINGS, f9Cfg.mavenSettings].filter(Boolean)) {
+    if (await fileOrDirExists(candidate)) {
+      mavenSettings = candidate
+      break
+    }
+  }
+  let detectedSettings = mavenSettings
+  if (!detectedSettings && mavenBin) {
+    const maybeConf = win32.join(win32.dirname(win32.dirname(mavenBin)), 'conf', 'settings.xml')
+    if (await fileOrDirExists(maybeConf)) detectedSettings = maybeConf
+  }
+  if (!detectedSettings) detectedSettings = f9Eff.mavenSettings || ''
+
+  let jrebelJar = null
+  if (f9Cfg.jrebelJar) {
+    jrebelJar = f9Eff.jrebelJar || null
+  } else if (process.env.JREBEL_JAR && await fileOrDirExists(process.env.JREBEL_JAR)) {
+    jrebelJar = process.env.JREBEL_JAR
+  } else {
+    jrebelJar = f9Eff.jrebelJar || null
+  }
+
+  return {
+    javaHome,
+    mavenBin,
+    mavenSettings,
+    detectedSettings,
+    jrebelJar,
+  }
+}
+
+function stripKotlinComments(text) {
+  const withoutBlock = String(text || '').replace(/\/\*[\s\S]*?\*\//g, '')
+  return withoutBlock.split(/\r?\n/).map(line => {
+    let inString = false
+    let escaped = false
+    for (let i = 0; i < line.length; i++) {
+      const ch = line[i]
+      if (escaped) { escaped = false; continue }
+      if (ch === '\\' && inString) { escaped = true; continue }
+      if (ch === '"') { inString = !inString; continue }
+      if (!inString && ch === '/' && line[i + 1] === '/') return line.slice(0, i)
+    }
+    return line
+  }).join('\n')
+}
+
+function parseIncludedBuildPaths(settingsText) {
+  const cleaned = stripKotlinComments(settingsText)
+  const paths = []
+  const pattern = /\bincludeBuildIfExists\s*\(\s*"([^"]+)"/g
+  let match
+  while ((match = pattern.exec(cleaned)) !== null) {
+    if (match[1].trim()) paths.push(match[1].trim())
+  }
+  return paths
+}
+
+async function collectModuleClassDirs(buildDir) {
+  const dirs = []
+  const hasRootBuild = (await pathExists(join(buildDir, 'build.gradle.kts')))
+    || (await pathExists(join(buildDir, 'build.gradle')))
+    || (await pathExists(join(buildDir, 'src', 'main', 'java')))
+  if (hasRootBuild) dirs.push(join(buildDir, 'build', 'classes', 'java', 'main'))
+
+  const skip = new Set(['build', 'target', 'node_modules', 'gradle', 'dist', 'logs'])
+  const entries = await readdir(buildDir, { withFileTypes: true }).catch(() => [])
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith('.') || skip.has(entry.name)) continue
+    const subDir = join(buildDir, entry.name)
+    if ((await pathExists(join(subDir, 'build.gradle.kts'))) || (await pathExists(join(subDir, 'build.gradle')))) {
+      dirs.push(join(subDir, 'build', 'classes', 'java', 'main'))
+    }
+  }
+  if (!dirs.length) dirs.push(join(buildDir, 'build', 'classes', 'java', 'main'))
+  return [...new Set(dirs)]
+}
+
+async function inspectHotload(directory, settingsText, gradlePropsText, framePropsText) {
+  const frameProps = parseProperties(framePropsText)
+  const gradleProps = parseProperties(gradlePropsText)
+  const classfileEnabled = frameProps['hotload.dev.classfile.enabled'] === '1'
+  const jarWatchEnabled = frameProps['jarhotload.watch.enabled'] === '1'
+  const jarWatchPath = (frameProps['jarhotload.watch.path'] || frameProps['hotload.watch.path'] || '').trim()
+
+  const allowList = (gradleProps.includeBuilds || '')
+    .split(',')
+    .map(item => item.trim())
+    .filter(Boolean)
+  const allowSet = allowList.length ? new Set(allowList) : null
+
+  const includedBuilds = []
+  const seenBuildDirs = new Set()
+  for (const relPath of parseIncludedBuildPaths(settingsText)) {
+    const candidate = resolve(directory, relPath)
+    const dirName = basename(candidate)
+    if (allowSet && !allowSet.has(dirName)) continue
+    const hasSettings = (await pathExists(join(candidate, 'settings.gradle.kts')))
+      || (await pathExists(join(candidate, 'settings.gradle')))
+    if (!hasSettings) continue
+    let realBuildDir
+    try {
+      realBuildDir = await realpath(candidate)
+    } catch {
+      continue
+    }
+    if (seenBuildDirs.has(realBuildDir)) continue
+    seenBuildDirs.add(realBuildDir)
+    const classDirs = await collectModuleClassDirs(realBuildDir)
+    includedBuilds.push({ name: basename(realBuildDir), directory: realBuildDir, classDirs })
+  }
+
+  const classDirs = [
+    join(directory, 'build', 'classes', 'java', 'main'),
+    ...includedBuilds.flatMap(item => item.classDirs),
+  ]
+
+  return {
+    classfileEnabled,
+    jarWatchEnabled,
+    jarWatchPath,
+    includedBuilds,
+    classDirs: [...new Set(classDirs)],
+  }
+}
+
+function property(text, key) {
+  const line = text.split(/\r?\n/).find(value => value.trimStart().startsWith(key)
+    && /^\s*[:=]/.test(value.trimStart().slice(key.length)))
+  return line?.trimStart().slice(key.length).replace(/^\s*[:=]\s*/, '').trim()
+}
+
+function normalizeSafePath(rawPath) {
+  if (typeof rawPath !== 'string') return null
+  const trimmed = rawPath.trim()
+  if (!trimmed) return null
+  if (!/^\/(?:[a-zA-Z0-9_.-]+\/?)*$/.test(trimmed)) return null
+  if (trimmed.split('/').some(part => part === '..' || part === '.')) return null
+  return trimmed.replace(/\/+$/, '') + '/'
+}
+
+function resolvePackageManagerLauncher(packageManager, envContext = null) {
+  const fe = envContext?.effective?.frontend || {}
+  if (packageManager === 'pnpm') return fe.pnpmBin || 'pnpm.cmd'
+  if (packageManager === 'yarn') return fe.yarnBin || 'yarn.cmd'
+  return fe.npmBin || 'npm.cmd'
+}
+
+async function inspectFrontend(backendDirectory, backendPort, envContext = null) {
+  const candidate = join(dirname(backendDirectory), 'vue-web')
+  let vueWebDir
+  try {
+    vueWebDir = await realpath(candidate)
+  } catch {
+    return null
+  }
+
+  const workspaceRoot = dirname(vueWebDir)
+  const [pkgText, viteJsText, viteTsText, configText, hasLocalCmd, hasLocalBin, hasRootCmd, hasRootBin, pm] = await Promise.all([
+    textFile(join(vueWebDir, 'package.json')),
+    textFile(join(vueWebDir, 'vite.config.js')),
+    textFile(join(vueWebDir, 'vite.config.ts')),
+    textFile(join(vueWebDir, 'src', 'config.js')),
+    pathExists(join(vueWebDir, 'node_modules', '.bin', 'vite.cmd')),
+    pathExists(join(vueWebDir, 'node_modules', '.bin', 'vite')),
+    pathExists(join(workspaceRoot, 'node_modules', '.bin', 'vite.cmd')),
+    pathExists(join(workspaceRoot, 'node_modules', '.bin', 'vite')),
+    detectFrontendPackageManager(vueWebDir, workspaceRoot, envContext),
+  ])
+  const viteText = viteJsText || viteTsText
+  if (!pkgText || !viteText) return null
+
+  let pkg
+  try {
+    pkg = JSON.parse(pkgText)
+  } catch {
+    return null
+  }
+  if (typeof pkg?.scripts?.dev !== 'string' || !pkg.scripts.dev.trim()) return null
+
+  const backendServerUrl = await readViteBackendUrl(vueWebDir)
+  const portMatch = viteText.match(/\bserver\s*:\s*\{[\s\S]*?\bport\s*:\s*(\d+)/)
+  const rawPort = portMatch ? Number(portMatch[1]) : 5173
+  const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 5173
+
+  const baseMatch = configText.match(/\bconst\s+BASEPATH\s*=.*?\|\|\s*['"]([^'"]+)['"]/)
+  const basePath = normalizeSafePath(baseMatch?.[1]) ?? '/epoint-web/home/'
+  const proxyMismatch = Boolean(
+    backendServerUrl && backendPort && backendServerUrl.replace(/\/+$/, '') !== 'http://localhost:' + backendPort,
+  )
+
+  return {
+    directory: vueWebDir,
+    name: 'vue-web',
+    port,
+    basePath,
+    url: 'http://localhost:' + port + basePath,
+    backendServerUrl,
+    proxyMismatch,
+    depsInstalled: Boolean(hasLocalCmd || hasLocalBin || hasRootCmd || hasRootBin),
+    installDirectory: pm.installDirectory || vueWebDir,
+    packageManager: pm.packageManager,
+    launcher: pm.launcher,
+    devScript: 'dev',
+    bundler: 'vite',
+  }
+}
+
+function parsePackageJsonSafe(text) {
+  if (!text) return null
+  try {
+    const parsed = JSON.parse(text)
+    return parsed && typeof parsed === 'object' ? parsed : null
+  } catch {
+    return null
+  }
+}
+
+async function detectFrontendPackageManager(directory, workspaceRoot = '', envContext = null) {
+  // 向上最多检查 2 层（且不越出 workspaceRoot）寻找 pnpm-workspace.yaml
+  let probe = directory
+  for (let step = 0; step < 3; step++) {
+    if (workspaceRoot && probe !== workspaceRoot) {
+      const rel = relative(workspaceRoot, probe)
+      if (!rel || rel.startsWith('..' + sep) || isAbsolute(rel) || rel === '..') break
+    }
+    if (await pathExists(join(probe, 'pnpm-workspace.yaml'))) {
+      return {
+        packageManager: 'pnpm',
+        launcher: resolvePackageManagerLauncher('pnpm', envContext),
+        installDirectory: probe,
+      }
+    }
+    if (workspaceRoot && probe === workspaceRoot) break
+    const parent = dirname(probe)
+    if (!parent || parent === probe) break
+    probe = parent
+  }
+
+  const [hasPnpmLock, hasYarnLock] = await Promise.all([
+    pathExists(join(directory, 'pnpm-lock.yaml')),
+    pathExists(join(directory, 'yarn.lock')),
+  ])
+  if (hasPnpmLock) {
+    return { packageManager: 'pnpm', launcher: resolvePackageManagerLauncher('pnpm', envContext), installDirectory: directory }
+  }
+  if (hasYarnLock) {
+    return { packageManager: 'yarn', launcher: resolvePackageManagerLauncher('yarn', envContext), installDirectory: directory }
+  }
+  return { packageManager: 'npm', launcher: resolvePackageManagerLauncher('npm', envContext), installDirectory: directory }
+}
+
+async function hasInstalledFrontendDeps(directory, installDirectory) {
+  const dirs = installDirectory && installDirectory !== directory ? [directory, installDirectory] : [directory]
+  const binNames = ['vite.cmd', 'vite', 'vue-cli-service.cmd', 'vue-cli-service']
+  for (const dir of dirs) {
+    for (const bin of binNames) {
+      if (await pathExists(join(dir, 'node_modules', '.bin', bin))) return true
+    }
+  }
+  const entries = await readdir(join(directory, 'node_modules')).catch(() => [])
+  return entries.some(name => name && !name.startsWith('.'))
+}
+
+function parseScriptPortFlag(devCommand) {
+  const match = String(devCommand || '').match(/(?:^|\s)(?:--port|-p)(?:\s+|=)(\d{1,5})(?:\s|$)/)
+  if (!match) return null
+  const num = Number(match[1])
+  return Number.isInteger(num) && num >= 1 && num <= 65535 ? num : null
+}
+
+function parseViteProxyTarget(configText) {
+  if (!configText) return null
+  const constMatch = configText.match(/\b(?:const|let|var)\s+BACKEND_SERVER_URL\s*=\s*(['"])(https?:\/\/[^'"]+)\1/)
+  if (constMatch) return { url: constMatch[2].trim(), hasBackendUrlVar: true }
+  const proxyMatch = configText.match(/\bproxy\s*:\s*\{[\s\S]*?\btarget\s*:\s*(['"])(https?:\/\/[^'"]+)\1/)
+  if (proxyMatch) return { url: proxyMatch[2].trim(), hasBackendUrlVar: false }
+  return { url: null, hasBackendUrlVar: false }
+}
+
+const FRONTEND_CONFIG_CANDIDATES = [
+  'vite.config.js',
+  'vite.config.ts',
+  'vite.config.mjs',
+  'vue.config.js',
+  'nuxt.config.js',
+  'nuxt.config.ts',
+  'next.config.js',
+  'next.config.mjs',
+  'rsbuild.config.ts',
+  'rsbuild.config.mjs',
+]
+
+async function hasMavenAncestorOrSelf(directory, workspaceRoot = '') {
+  let probe = directory
+  for (let step = 0; step < 3; step++) {
+    if (workspaceRoot && probe !== workspaceRoot) {
+      const rel = relative(workspaceRoot, probe)
+      if (!rel || rel.startsWith('..' + sep) || isAbsolute(rel) || rel === '..') break
+    }
+    if (await pathExists(join(probe, 'pom.xml'))) return true
+    if (workspaceRoot && probe === workspaceRoot) break
+    const parent = dirname(probe)
+    if (!parent || parent === probe) break
+    probe = parent
+  }
+  return false
+}
+
+export async function inspectFrontendProject(directory, { workspaceRoot = '', envContext = null, settings = null } = {}) {
+  if (await hasMavenAncestorOrSelf(directory, workspaceRoot)) return null
+
+  const pkgText = await textFile(join(directory, 'package.json'))
+  const pkg = parsePackageJsonSafe(pkgText)
+  if (!pkg || !pkg.scripts || typeof pkg.scripts !== 'object') return null
+
+  const devScript = typeof pkg.scripts.dev === 'string' && pkg.scripts.dev.trim()
+    ? 'dev'
+    : (typeof pkg.scripts.serve === 'string' && pkg.scripts.serve.trim() ? 'serve' : '')
+  if (!devScript) return null
+  const devCommand = pkg.scripts[devScript].trim()
+
+  const existsList = await Promise.all(
+    FRONTEND_CONFIG_CANDIDATES.map(name => pathExists(join(directory, name))),
+  )
+  const matchedCfgIdx = existsList.findIndex(Boolean)
+  const configFile = matchedCfgIdx >= 0 ? FRONTEND_CONFIG_CANDIDATES[matchedCfgIdx] : null
+  const isWebScript = /\b(?:vite|vue-cli-service|webpack-dev-server|nuxt|next\s+dev|rsbuild|umi)\b/i.test(devCommand)
+  if (!configFile && !isWebScript) return null
+
+  const hasWorkspaceField = Boolean(pkg.workspaces) || await pathExists(join(directory, 'pnpm-workspace.yaml'))
+  if (hasWorkspaceField && !configFile) return null
+
+  const resolvedEnv = envContext?.effective
+    ? envContext
+    : (settings ? await inspectEffectiveEnvironment(settings) : await inspectEffectiveEnvironment({}))
+
+  const [configText, srcConfigText, pm] = await Promise.all([
+    configFile ? textFile(join(directory, configFile)) : Promise.resolve(''),
+    textFile(join(directory, 'src', 'config.js')),
+    detectFrontendPackageManager(directory, workspaceRoot, resolvedEnv),
+  ])
+
+  let bundler = 'other'
+  if ((configFile && configFile.startsWith('vite.config.')) || /\bvite\b/i.test(devCommand)) {
+    bundler = 'vite'
+  } else if (configFile === 'vue.config.js' || /\bvue-cli-service\b/i.test(devCommand)) {
+    bundler = 'vue-cli'
+  }
+
+  let port = parseScriptPortFlag(devCommand)
+  if (!port && configText) {
+    const portMatch = configText.match(/\b(?:server|devServer)\s*:\s*\{[\s\S]*?\bport\s*:\s*(\d{1,5})/)
+    if (portMatch) {
+      const n = Number(portMatch[1])
+      if (Number.isInteger(n) && n >= 1 && n <= 65535) port = n
+    }
+  }
+  if (!port) port = bundler === 'vue-cli' ? 8080 : 5173
+
+  const baseSrcMatch = srcConfigText.match(/\bconst\s+BASEPATH\s*=.*?\|\|\s*['"]([^'"]+)['"]/)
+  const baseViteMatch = configText.match(/\b(?:base|publicPath)\s*:\s*['"]([^'"]+)['"]/)
+  const basePath = normalizeSafePath(baseSrcMatch?.[1]) ?? normalizeSafePath(baseViteMatch?.[1]) ?? '/'
+  const proxyInfo = parseViteProxyTarget(configText) || { url: null, hasBackendUrlVar: false }
+  const depsInstalled = await hasInstalledFrontendDeps(directory, pm.installDirectory)
+  const dirName = basename(directory)
+
+  return {
+    framework: 'frontend',
+    directory,
+    name: dirName,
+    packageName: typeof pkg.name === 'string' ? pkg.name : '',
+    displayName: buildDisplayName(directory, dirName, workspaceRoot),
+    mainClass: null,
+    defaultProfile: null,
+    profiles: [],
+    port,
+    basePath,
+    contextPath: basePath,
+    url: 'http://localhost:' + port + basePath,
+    dbSummary: null,
+    frontend: null,
+    hotload: null,
+    hasBootRunJvmArgs: true,
+    web: {
+      packageManager: pm.packageManager,
+      launcher: pm.launcher,
+      devScript,
+      devCommand,
+      bundler,
+      viteConfigFile: configFile,
+      backendServerUrl: proxyInfo.url,
+      hasBackendUrlVar: Boolean(proxyInfo.hasBackendUrlVar),
+      depsInstalled,
+      installDirectory: pm.installDirectory,
+      proxyMismatch: false,
+      matchedBackendPort: null,
+    },
+  }
+}
+
+function relPartsFromScope(scopeRoot, targetDir) {
+  if (!scopeRoot || !targetDir) return []
+  const rel = relative(scopeRoot, targetDir)
+  if (!rel || rel.startsWith('..' + sep) || isAbsolute(rel) || rel === '..') return []
+  return rel.split(sep).filter(Boolean)
+}
+
+export function isContainerWorkspace(projects, scopeRoot) {
+  const list = Array.isArray(projects) ? projects : []
+  if (!scopeRoot || !list.length) {
+    return { isContainerRoot: false, nestedBackendTopDirs: new Set(), hasRootSharedModule: false }
+  }
+
+  const backends = list.filter(p => p.framework !== 'frontend')
+  const nestedBackendTopDirs = new Set()
+  let hasRootSharedModule = false
+
+  for (const item of backends) {
+    const parts = relPartsFromScope(scopeRoot, item.directory)
+    if (parts.length >= 2) nestedBackendTopDirs.add(parts[0])
+    const ownTop = parts[0] || ''
+
+    const sharedDirs = [
+      ...(item.maven?.relatedModules || []).map(m => m.directory),
+      ...(item.hotload?.includedBuilds || []).map(b => b.directory),
+    ]
+    for (const modDir of sharedDirs) {
+      const modParts = relPartsFromScope(scopeRoot, modDir)
+      if (modParts.length === 1 && modParts[0] !== ownTop) {
+        hasRootSharedModule = true
+      }
+    }
+  }
+
+  const isContainerRoot = nestedBackendTopDirs.size >= 2 && !hasRootSharedModule
+  return { isContainerRoot, nestedBackendTopDirs, hasRootSharedModule }
+}
+
+export function computeFolderGroups(projects, scopeRoot, fallbackTitle = '') {
+  const list = Array.isArray(projects) ? projects : []
+  if (!list.length) return { isContainerRoot: false, byDir: new Map() }
+  const normScope = scopeRoot || ''
+  const { isContainerRoot } = isContainerWorkspace(list, normScope)
+
+  const byDir = new Map()
+  const rootName = fallbackTitle || (normScope ? basename(normScope) : '')
+  for (const item of list) {
+    const parts = relPartsFromScope(normScope, item.directory)
+    if (isContainerRoot && parts.length >= 1) {
+      const groupName = parts[0]
+      const groupPath = join(normScope, groupName)
+      const subPath = parts.length >= 2 ? parts.slice(1, -1).join(' / ') : ''
+      byDir.set(item.directory, { groupName, groupPath, subPath })
+    } else {
+      const groupName = rootName || basename(dirname(item.directory)) || item.name
+      const groupPath = normScope || dirname(item.directory)
+      const subPath = parts.length >= 2 ? parts.slice(0, -1).join(' / ') : ''
+      byDir.set(item.directory, { groupName, groupPath, subPath })
+    }
+  }
+  return { isContainerRoot, byDir }
+}
+
+function buildDisplayName(directory, name, workspaceRoot) {
+  if (workspaceRoot) {
+    const rel = relative(workspaceRoot, directory)
+    if (rel && !rel.startsWith('..' + sep) && !isAbsolute(rel)) {
+      const parts = rel.split(sep).filter(Boolean)
+      const wsName = basename(workspaceRoot)
+      if (parts.length >= 2) {
+        const parentPart = parts.at(-2)
+        const leafPart = parts.at(-1)
+        return parentPart === wsName ? `${wsName} / ${leafPart}` : `${parentPart} / ${leafPart}`
+      }
+      if (parts.length === 1) {
+        return `${wsName} / ${parts[0]}`
+      }
+    }
+  }
+  const parentName = basename(dirname(directory))
+  return (name === 'epoint-web' || !workspaceRoot) && parentName && dirname(directory) !== directory
+    ? `${parentName} / ${name}` : name
+}
+
+async function inspectF10Project(directory, { workspaceRoot = '', envContext = null } = {}) {
+  const build = await textFile(join(directory, 'build.gradle.kts'))
+  if (!/^\s*epointWebPackaging\s*\{/m.test(build)) return null
+
+  const [settings, entries, application, jdbcText, gradlePropsText, framePropsText, f10Toolchain] = await Promise.all([
+    textFile(join(directory, 'settings.gradle.kts')),
+    readdir(join(directory, 'gradle', 'package-profiles'), { withFileTypes: true })
+      .catch(error => {
+        if (error.code === 'ENOENT') return []
+        throw error
+      }),
+    textFile(join(directory, 'src', 'main', 'resources', 'application.properties')),
+    textFile(join(directory, 'src', 'main', 'resources', 'jdbc.properties')),
+    textFile(join(directory, 'gradle.properties')),
+    textFile(join(directory, 'src', 'main', 'resources', 'epointframe.properties')),
+    detectF10Toolchain(envContext),
+  ])
+
+  const name = settings.match(/^\s*rootProject\.name\s*=\s*"([^"]+)"/m)?.[1] ?? basename(directory)
+  const parentName = basename(dirname(directory))
+  const displayName = name === 'epoint-web' && parentName && dirname(directory) !== directory
+    ? `${parentName} / ${name}` : name
+
+  const defaultProfile = build.match(/^\s*packageProfile\.set\("([a-z0-9-]+)"\)/m)?.[1] ?? null
+  const mainClass = build.match(/^\s*mainClass\.set\("([\w.$]+)"\)/m)?.[1] ?? 'com.epoint.FrameEsfApplication'
+  const profiles = entries.filter(entry => entry.isFile() && entry.name.endsWith('.gradle.kts'))
+    .map(entry => entry.name.slice(0, -'.gradle.kts'.length))
+    .filter(item => PROFILE_NAME.test(item))
+    .sort()
+
+  const rawPort = property(application, 'server.port') ?? '8080'
+  const port = /^\d+$/.test(rawPort) && Number(rawPort) > 0 && Number(rawPort) <= 65535 ? Number(rawPort) : null
+  const rawPath = property(application, 'server.servlet.context-path') ?? '/'
+  const contextPath = normalizeSafePath(rawPath)
+  const url = port && contextPath ? 'http://localhost:' + port + contextPath : null
+
+  const jdbcProps = parseProperties(jdbcText)
+  const dbSummary = summarizeJdbcUrl(jdbcProps.url ?? '')
+  const frontend = await inspectFrontend(directory, port, envContext)
+  const hotload = await inspectHotload(directory, settings, gradlePropsText, framePropsText)
+
+  return {
+    framework: 'f10',
+    directory,
+    name,
+    displayName,
+    mainClass,
+    defaultProfile,
+    profiles,
+    port,
+    contextPath,
+    url,
+    dbSummary,
+    frontend,
+    hotload,
+    f10: {
+      toolchain: f10Toolchain,
+    },
+    hasBootRunJvmArgs: /\bBootRun\b[\s\S]*?\bjvmArgs\s*\(/.test(build)
+      || /"bootRun"\)[\s\S]*?\bjvmArgs\s*\(/.test(build),
+  }
+}
+
+async function inspectF9Project(directory, { workspaceRoot = '', pomText = null, pom = null, envContext = null } = {}) {
+  const rawPom = pomText ?? await textFile(join(directory, 'pom.xml'))
+  if (!rawPom) return null
+  const parsedPom = pom ?? parsePomMetadata(rawPom)
+  if (!parsedPom || parsedPom.packaging !== 'war' || !parsedPom.hasTomcat7Plugin) return null
+
+  const webXmlPath = join(directory, 'src', 'main', 'webapp', 'WEB-INF', 'web.xml')
+  const [webXmlRaw, jdbcText, hasAppProps, hasAppMicroProps, hasRebelXml] = await Promise.all([
+    textFile(webXmlPath),
+    textFile(join(directory, 'src', 'main', 'resources', 'jdbc.properties')),
+    pathExists(join(directory, 'src', 'main', 'resources', 'application.properties')),
+    pathExists(join(directory, 'src', 'main', 'resources', 'application-micro.properties')),
+    pathExists(join(directory, 'src', 'main', 'resources', 'rebel.xml')),
+  ])
+
+  const cleanPom = stripXmlComments(rawPom)
+  const cleanWebXml = stripXmlComments(webXmlRaw)
+  const looksLikeEpoint = /epoint/i.test(cleanPom)
+    || /EpointDispatcherServlet|EnvironmentLoaderListener|SpringBootContextLoaderListener|ContextLoaderListener/.test(cleanWebXml)
+  if (!looksLikeEpoint) return null
+
+  const name = parsedPom.artifactId || basename(directory)
+  const displayName = buildDisplayName(directory, name, workspaceRoot)
+  const placeholderCtx = { artifactId: name, properties: parsedPom.properties }
+
+  const rawPluginPort = resolvePomPlaceholders(parsedPom.tomcatPluginPort, placeholderCtx)
+  const rawPropPort = resolvePomPlaceholders(parsedPom.properties['maven.tomcat.port'], placeholderCtx)
+  let rawPort = '8080'
+  let tomcatPortSource = 'default'
+  if (rawPluginPort) {
+    rawPort = rawPluginPort
+    tomcatPortSource = 'plugin'
+  } else if (rawPropPort) {
+    rawPort = rawPropPort
+    tomcatPortSource = 'property'
+  }
+  const port = /^\d+$/.test(rawPort) && Number(rawPort) > 0 && Number(rawPort) <= 65535 ? Number(rawPort) : null
+
+  const rawPluginPath = resolvePomPlaceholders(parsedPom.tomcatPluginPath, placeholderCtx)
+  const rawPropPath = resolvePomPlaceholders(parsedPom.properties['maven.tomcat.path'], placeholderCtx)
+  let rawPath = '/' + name
+  let tomcatPathSource = 'default'
+  if (rawPluginPath) {
+    rawPath = rawPluginPath
+    tomcatPathSource = 'plugin'
+  } else if (rawPropPath) {
+    rawPath = rawPropPath
+    tomcatPathSource = 'property'
+  }
+  const contextPath = normalizeSafePath(rawPath)
+  const url = port && contextPath ? 'http://localhost:' + port + contextPath : null
+
+  const profiles = parsedPom.profiles.map(p => p.id).sort()
+  const defaultProfile = parsedPom.profiles.find(p => p.activeByDefault)?.id ?? null
+  const profileMainClasses = {}
+  for (const p of parsedPom.profiles) {
+    if (p.bootClass) profileMainClasses[p.id] = p.bootClass
+  }
+
+  const hasSpringBoot = /SpringBootContextLoaderListener/.test(cleanWebXml)
+  const ctxLocMatch = cleanWebXml.match(/<param-name>\s*contextConfigLocation\s*<\/param-name>\s*<param-value>\s*([^<]+?)\s*<\/param-value>/)
+  const ctxLocation = ctxLocMatch ? ctxLocMatch[1].trim() : ''
+  let mainClass = defaultProfile && profileMainClasses[defaultProfile] ? profileMainClasses[defaultProfile] : ''
+  if (!mainClass && ctxLocation && /^[a-zA-Z_][\w.$]*$/.test(ctxLocation) && !/\.xml$/i.test(ctxLocation)) {
+    mainClass = ctxLocation
+  }
+  if (!mainClass && hasSpringBoot) mainClass = 'com.epoint.FrameWebApplication'
+
+  const jdbcProps = parseProperties(jdbcText)
+  const dbSummary = summarizeJdbcUrl(jdbcProps.url ?? '')
+  const frontend = await inspectFrontend(directory, port, envContext)
+  const toolchain = await detectF9Toolchain(directory, workspaceRoot, envContext)
+
+  const parentCoord = parsedPom.parentGroupId && parsedPom.parentArtifactId
+    ? `${parsedPom.parentGroupId}:${parsedPom.parentArtifactId}` : null
+  const dependencyCoords = parsedPom.dependencies
+    .filter(dep => dep.scope !== 'test')
+    .map(dep => `${dep.groupId}:${dep.artifactId}`)
+
+  return {
+    framework: 'f9',
+    directory,
+    name,
+    displayName,
+    mainClass: mainClass || null,
+    profileMainClasses,
+    defaultProfile,
+    profiles,
+    port,
+    contextPath,
+    url,
+    dbSummary,
+    frontend,
+    hotload: null,
+    hasBootRunJvmArgs: true,
+    maven: {
+      groupId: parsedPom.groupId,
+      artifactId: name,
+      version: parsedPom.version,
+      hasSpringBoot,
+      tomcatPortSource,
+      tomcatPathSource,
+      rawTomcatPath: rawPath,
+      hasApplicationProps: hasAppProps,
+      hasApplicationMicroProps: hasAppMicroProps,
+      hasRebelXml,
+      parentCoord,
+      dependencyCoords: [...new Set(dependencyCoords)],
+      parentAggregator: null,
+      relatedModules: [],
+      toolchain,
+    },
+  }
+}
+
+async function scanWorkspaceForMaven(root, envContext = null) {
+  const byCoord = new Map()
+  const byDir = new Map()
+  const aggregators = []
+  const projects = []
+  const frontendCandidates = []
+  const visited = new Set([root])
+  const queue = []
+
+  const topEntries = await readdir(root, { withFileTypes: true }).catch(() => [])
+  for (const entry of topEntries) {
+    if (!entry.isDirectory() || entry.name.startsWith('.') || SKIP_SCAN_DIRS.has(entry.name)) continue
+    queue.push({ candidate: join(root, entry.name), depth: 1 })
+  }
+
+  let visitedCount = 0
+  async function processTask({ candidate, depth }) {
+    let dir
+    try {
+      dir = await realpath(candidate)
+    } catch {
+      return
+    }
+    const rel = relative(root, dir)
+    if (!rel || rel.startsWith('..' + sep) || isAbsolute(rel) || rel === '..') return
+    if (visited.has(dir) || visitedCount >= MAX_VISITED_DIRS) return
+    visited.add(dir)
+    visitedCount++
+
+    const f10 = await inspectF10Project(dir, { workspaceRoot: root, envContext })
+    if (f10) {
+      projects.push(f10)
+      return
+    }
+
+    const pomText = await textFile(join(dir, 'pom.xml'))
+    if (pomText) {
+      const pom = parsePomMetadata(pomText)
+      if (pom) {
+        const f9 = await inspectF9Project(dir, { workspaceRoot: root, pomText, pom, envContext })
+        if (f9) {
+          projects.push(f9)
+          return
+        }
+        const coord = pom.groupId && pom.artifactId ? `${pom.groupId}:${pom.artifactId}` : ''
+        const isAggregator = pom.packaging === 'pom' && pom.modules.length > 0
+        const hasRebelXml = await pathExists(join(dir, 'src', 'main', 'resources', 'rebel.xml'))
+        const node = {
+          directory: dir,
+          coord,
+          groupId: pom.groupId,
+          artifactId: pom.artifactId,
+          packaging: pom.packaging,
+          isAggregator,
+          hasRebelXml,
+          parentCoord: pom.parentGroupId && pom.parentArtifactId ? `${pom.parentGroupId}:${pom.parentArtifactId}` : null,
+          dependencyCoords: pom.dependencies.filter(d => d.scope !== 'test').map(d => `${d.groupId}:${d.artifactId}`),
+          modules: pom.modules,
+        }
+        if (coord) {
+          const arr = byCoord.get(coord)
+          if (arr) arr.push(node)
+          else byCoord.set(coord, [node])
+        }
+        byDir.set(dir, node)
+        if (isAggregator) aggregators.push(node)
+        if (pom.packaging !== 'pom' && pom.modules.length === 0) {
+          return
+        }
+      }
+    }
+
+    const fe = await inspectFrontendProject(dir, { workspaceRoot: root, envContext })
+    if (fe) {
+      frontendCandidates.push(fe)
+      return
+    }
+
+    if (depth < MAX_SCAN_DEPTH) {
+      const subEntries = await readdir(dir, { withFileTypes: true }).catch(() => [])
+      for (const entry of subEntries) {
+        if (!entry.isDirectory() || entry.name.startsWith('.') || SKIP_SCAN_DIRS.has(entry.name)) continue
+        queue.push({ candidate: join(dir, entry.name), depth: depth + 1 })
+      }
+    }
+  }
+
+  let activeWorkers = 0
+  await new Promise(resolveAll => {
+    function pump() {
+      while (activeWorkers < SCAN_CONCURRENCY && queue.length > 0 && visitedCount < MAX_VISITED_DIRS) {
+        const task = queue.shift()
+        activeWorkers++
+        processTask(task).finally(() => {
+          activeWorkers--
+          if (queue.length > 0 && visitedCount < MAX_VISITED_DIRS) {
+            pump()
+          } else if (activeWorkers === 0) {
+            resolveAll()
+          }
+        })
+      }
+      if (activeWorkers === 0 && (queue.length === 0 || visitedCount >= MAX_VISITED_DIRS)) {
+        resolveAll()
+      }
+    }
+    pump()
+  })
+
+  await Promise.all(aggregators.map(async agg => {
+    agg.moduleArgByDir = new Map()
+    await Promise.all(agg.modules.map(async modPath => {
+      const resolvedModDir = await realpath(resolve(agg.directory, modPath)).catch(() => null)
+      if (resolvedModDir) agg.moduleArgByDir.set(resolvedModDir, modPath)
+    }))
+  }))
+
+  return { projects, frontendCandidates, byCoord, byDir, aggregators }
+}
+
+function sharedPrefixLen(dirA, dirB) {
+  const partsA = String(dirA || '').toLowerCase().split(sep).filter(Boolean)
+  const partsB = String(dirB || '').toLowerCase().split(sep).filter(Boolean)
+  let i = 0
+  while (i < partsA.length && i < partsB.length && partsA[i] === partsB[i]) i++
+  return i
+}
+
+function pickClosestMavenNode(byCoord, coord, targetDir) {
+  const list = byCoord.get(coord)
+  if (!list || !list.length) return null
+  if (list.length === 1) return list[0]
+  let best = list[0]
+  let bestScore = sharedPrefixLen(list[0].directory, targetDir)
+  for (let i = 1; i < list.length; i++) {
+    const score = sharedPrefixLen(list[i].directory, targetDir)
+    if (score > bestScore) {
+      best = list[i]
+      bestScore = score
+    }
+  }
+  return best
+}
+
+function attachMavenTopology(f9Projects, { byCoord, aggregators }) {
+  for (const war of f9Projects) {
+    if (war.framework !== 'f9') continue
+    const warCoord = war.maven.groupId && war.maven.artifactId ? `${war.maven.groupId}:${war.maven.artifactId}` : ''
+    const reachable = new Map()
+    const seedQueue = [
+      ...(war.maven.parentCoord ? [war.maven.parentCoord] : []),
+      ...(war.maven.dependencyCoords || []),
+    ]
+
+    while (seedQueue.length > 0) {
+      const coord = seedQueue.shift()
+      if (!coord || coord === warCoord || reachable.has(coord)) continue
+      const node = pickClosestMavenNode(byCoord, coord, war.directory)
+      if (!node || node.directory === war.directory) continue
+      reachable.set(coord, node)
+      if (node.parentCoord) seedQueue.push(node.parentCoord)
+      for (const depCoord of node.dependencyCoords) seedQueue.push(depCoord)
+    }
+
+    const moduleNodes = [...reachable.values()].filter(node => !node.isAggregator)
+    if (!moduleNodes.length) {
+      war.maven.relatedModules = []
+      war.maven.parentAggregator = null
+      continue
+    }
+
+    const moduleSet = new Set(moduleNodes.map(m => m.coord))
+    const inDegree = new Map()
+    const dependents = new Map()
+    for (const mod of moduleNodes) {
+      inDegree.set(mod.coord, 0)
+      dependents.set(mod.coord, [])
+    }
+    for (const mod of moduleNodes) {
+      const localRefs = new Set([
+        ...(mod.parentCoord ? [mod.parentCoord] : []),
+        ...mod.dependencyCoords,
+      ].filter(c => c !== mod.coord && moduleSet.has(c)))
+      inDegree.set(mod.coord, localRefs.size)
+      for (const refCoord of localRefs) {
+        dependents.get(refCoord).push(mod.coord)
+      }
+    }
+
+    const compareCoords = (a, b) => {
+      const aPom = reachable.get(a)?.packaging === 'pom' ? 0 : 1
+      const bPom = reachable.get(b)?.packaging === 'pom' ? 0 : 1
+      if (aPom !== bPom) return aPom - bPom
+      return a.localeCompare(b)
+    }
+
+    const ready = moduleNodes
+      .filter(mod => inDegree.get(mod.coord) === 0)
+      .map(mod => mod.coord)
+      .sort(compareCoords)
+    const orderedCoords = []
+    while (ready.length > 0) {
+      const current = ready.shift()
+      orderedCoords.push(current)
+      for (const nextCoord of dependents.get(current) || []) {
+        const nextDeg = inDegree.get(nextCoord) - 1
+        inDegree.set(nextCoord, nextDeg)
+        if (nextDeg === 0) {
+          ready.push(nextCoord)
+          ready.sort(compareCoords)
+        }
+      }
+    }
+    if (orderedCoords.length < moduleNodes.length) {
+      const seen = new Set(orderedCoords)
+      for (const mod of moduleNodes.slice().sort((a, b) => a.artifactId.localeCompare(b.artifactId))) {
+        if (!seen.has(mod.coord)) orderedCoords.push(mod.coord)
+      }
+    }
+
+    const orderedModules = orderedCoords.map(coord => reachable.get(coord))
+    let parentAggregator = null
+    for (const agg of aggregators) {
+      if (orderedModules.every(mod => agg.moduleArgByDir?.has(mod.directory))) {
+        parentAggregator = {
+          directory: agg.directory,
+          name: basename(agg.directory),
+          moduleArgs: orderedModules.map(mod => agg.moduleArgByDir.get(mod.directory)),
+        }
+        break
+      }
+    }
+
+    war.maven.parentAggregator = parentAggregator
+    war.maven.relatedModules = orderedModules.map(mod => ({
+      name: mod.artifactId,
+      groupId: mod.groupId,
+      artifactId: mod.artifactId,
+      packaging: mod.packaging,
+      directory: mod.directory,
+      hasRebelXml: mod.hasRebelXml,
+    }))
+  }
+}
+
+export async function inspectProject(directory, options = {}) {
+  const envContext = options.envContext?.effective
+    ? options.envContext
+    : await inspectEffectiveEnvironment(options.settings || {})
+  const f10 = await inspectF10Project(directory, { ...options, envContext })
+  if (f10) return f10
+
+  const f9 = await inspectF9Project(directory, { ...options, envContext })
+  if (f9) {
+    const scopeRoot = options.workspaceRoot || dirname(directory)
+    if (scopeRoot && scopeRoot !== directory) {
+      const index = await scanWorkspaceForMaven(scopeRoot, envContext).catch(() => null)
+      if (index) attachMavenTopology([f9], index)
+    }
+    return f9
+  }
+
+  return inspectFrontendProject(directory, { ...options, envContext })
+}
+
+function selectWorkspaceFrontends(backends, frontendCandidates, root) {
+  if (!frontendCandidates.length) return []
+  if (!backends.length) return frontendCandidates
+
+  const { isContainerRoot, nestedBackendTopDirs } = isContainerWorkspace(backends, root)
+  if (isContainerRoot) {
+    return frontendCandidates.filter(fe => {
+      const parts = relPartsFromScope(root, fe.directory)
+      return parts.length >= 2 && nestedBackendTopDirs.has(parts[0])
+    })
+  }
+  return frontendCandidates
+}
+
+export async function discoverProjects(cwd, options = {}) {
+  if (!cwd || !isAbsolute(cwd)) return []
+  const root = await realpath(cwd)
+  const envContext = options.envContext?.effective
+    ? options.envContext
+    : await inspectEffectiveEnvironment(options.settings || {})
+
+  const currentF10 = await inspectF10Project(root, { workspaceRoot: '', envContext })
+  if (currentF10) return [currentF10]
+
+  const currentF9 = await inspectF9Project(root, { workspaceRoot: '', envContext })
+  if (currentF9) {
+    const parentRoot = dirname(root)
+    if (parentRoot && parentRoot !== root) {
+      const index = await scanWorkspaceForMaven(parentRoot, envContext).catch(() => null)
+      if (index) attachMavenTopology([currentF9], index)
+    }
+    return [currentF9]
+  }
+
+  const currentFe = await inspectFrontendProject(root, { workspaceRoot: '', envContext })
+  if (currentFe) return [currentFe]
+
+  const index = await scanWorkspaceForMaven(root, envContext)
+  const f9Projects = index.projects.filter(p => p.framework === 'f9')
+  if (f9Projects.length > 0) attachMavenTopology(f9Projects, index)
+
+  const selectedFrontends = selectWorkspaceFrontends(index.projects, index.frontendCandidates || [], root)
+  const seenDirs = new Set(index.projects.map(p => p.directory))
+  const combined = [...index.projects]
+  for (const fe of selectedFrontends) {
+    if (!seenDirs.has(fe.directory)) {
+      seenDirs.add(fe.directory)
+      combined.push(fe)
+    }
+  }
+
+  return combined.sort((a, b) => {
+    const aOrder = a.framework === 'frontend' ? 1 : 0
+    const bOrder = b.framework === 'frontend' ? 1 : 0
+    if (aOrder !== bOrder) return aOrder - bOrder
+    return (a.displayName || a.name).localeCompare(b.displayName || b.name)
+  })
+}

@@ -1,0 +1,546 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { createServer } from 'node:net'
+import { PassThrough } from 'node:stream'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import { apply } from '../index.js'
+
+async function setup(t, extraWorkspaces = []) {
+  const project = await mkdtemp(join(tmpdir(), 'dsh-f10-api-'))
+  t.after(() => rm(project, { recursive: true, force: true }))
+  await mkdir(join(project, 'src', 'main', 'resources'), { recursive: true })
+  await writeFile(join(project, 'build.gradle.kts'), 'epointWebPackaging {\n  packageProfile.set("local-dev")\n}\n')
+  await writeFile(join(project, 'src', 'main', 'resources', 'application.properties'), 'server.port=8380\nserver.servlet.context-path=/epoint-web\n')
+  await writeFile(join(project, 'src', 'main', 'resources', 'jdbc.properties'), 'url=jdbc:mysql://127.0.0.1:3306/f10\nusername=root\npassword=secret-val\n')
+  const workspace = { id: 'workspace-id', title: 'F10 开发', path: project }
+  const allWorkspaces = [workspace, ...extraWorkspaces]
+  const routes = new Map()
+  apply({
+    effect: callback => callback(),
+    connection: {
+      fetch: {
+        register: route => {
+          if (routes.has(route.path)) {
+            throw new Error(`connection: exact Fetch route ${JSON.stringify(route.path)} is already registered`)
+          }
+          routes.set(route.path, { methods: new Set(route.methods), fetch: route.fetch })
+        },
+      },
+    },
+    sessions: { get: id => id === 'session-id' ? { header: { cwd: project } } : undefined },
+    workspaceRegistry: { list: () => allWorkspaces, get: id => allWorkspaces.find(w => w.id === id) },
+    subprocess: { spawnTerminal() { assert.fail('This request must not spawn a process') } },
+  }, { storePath: join(project, 'folders.json') })
+  const dispatch = (path, method) => request => {
+    const entry = routes.get(path)
+    if (!entry || !entry.methods.has(method)) return Promise.resolve(new Response('not found', { status: 404 }))
+    return entry.fetch(request)
+  }
+  return { project, workspace, routes, dispatch }
+}
+
+test('standalone sidebar can select a registered workspace without a chat session', async t => {
+  const { workspace, dispatch } = await setup(t)
+  const state = dispatch('/api/f10-runner/state', 'GET')
+  const empty = await state(new Request('http://localhost/api/f10-runner/state'))
+  const emptyBody = await empty.json()
+  assert.deepEqual(emptyBody.workspaces, [workspace])
+  assert.equal(emptyBody.projects.length, 1)
+  assert.doesNotMatch(JSON.stringify(emptyBody), /secret-val/)
+  const selected = await state(new Request('http://localhost/api/f10-runner/state?workspace=workspace-id'))
+  const selectedBody = await selected.json()
+  assert.equal(selectedBody.projects.length, 1)
+  assert.equal(selectedBody.runtime.status, 'idle')
+})
+
+test('session lookup stays scoped and action rejects a missing user-action header', async t => {
+  const { dispatch } = await setup(t)
+  const state = dispatch('/api/f10-runner/state', 'GET')
+  const scoped = await state(new Request('http://localhost/api/f10-runner/state?session=session-id'))
+  assert.equal((await scoped.json()).projects.length, 1)
+  const unknown = await state(new Request('http://localhost/api/f10-runner/state?session=unknown&workspace=workspace-id'))
+  assert.equal(unknown.status, 404)
+  const action = dispatch('/api/f10-runner/action', 'POST')
+  const blocked = await action(new Request('http://localhost/api/f10-runner/action', { method: 'POST' }))
+  assert.equal(blocked.status, 403)
+})
+
+test('config GET/POST, check-db and clear-logs work within workspace scope', async t => {
+  const { project, dispatch } = await setup(t)
+  const getConfig = dispatch('/api/f10-runner/config', 'GET')
+  const postConfig = dispatch('/api/f10-runner/config', 'POST')
+  const checkDb = dispatch('/api/f10-runner/check-db', 'POST')
+  const postAction = dispatch('/api/f10-runner/action', 'POST')
+
+  const cfgRes = await getConfig(new Request(`http://localhost/api/f10-runner/config?workspace=workspace-id&project=${encodeURIComponent(project)}`))
+  const cfgBody = await cfgRes.json()
+  assert.equal(cfgBody.jdbc.username, 'root')
+  assert.equal(cfgBody.application.port, '8380')
+
+  const blockedSave = await postConfig(new Request('http://localhost/api/f10-runner/config', { method: 'POST', body: '{}' }))
+  assert.equal(blockedSave.status, 403)
+
+  const saveRes = await postConfig(new Request('http://localhost/api/f10-runner/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({
+      workspace: 'workspace-id',
+      project,
+      jdbc: { url: 'jdbc:mysql://127.0.0.1:3306/f10_new', password: 'pw2' },
+      application: { port: '8388', contextPath: '/epoint-web' },
+    }),
+  }))
+  assert.equal(saveRes.status, 200)
+  const savedBody = await saveRes.json()
+  assert.equal(savedBody.project.port, 8388)
+  const jdbcFile = await readFile(join(project, 'src', 'main', 'resources', 'jdbc.properties'), 'utf8')
+  assert.match(jdbcFile, /url=jdbc:mysql:\/\/127\.0\.0\.1:3306\/f10_new/)
+
+  const rawForbidden = await postConfig(new Request('http://localhost/api/f10-runner/config', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({ mode: 'raw', workspace: 'workspace-id', project, file: '../evil', content: 'x' }),
+  }))
+  assert.equal(rawForbidden.status, 400)
+
+  const tcp = createServer(s => s.end())
+  await new Promise(resolve => tcp.listen(0, '127.0.0.1', resolve))
+  t.after(() => new Promise(resolve => tcp.close(resolve)))
+  const dbRes = await checkDb(new Request('http://localhost/api/f10-runner/check-db', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({ workspace: 'workspace-id', project, url: `jdbc:mysql://127.0.0.1:${tcp.address().port}/f10` }),
+  }))
+  assert.equal((await dbRes.json()).ok, true)
+
+  const clearRes = await postAction(new Request('http://localhost/api/f10-runner/action', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({ action: 'clear-logs', target: 'backend', workspace: 'workspace-id', project }),
+  }))
+  assert.equal(clearRes.status, 200)
+
+  const blockedCompile = await postAction(new Request('http://localhost/api/f10-runner/action', {
+    method: 'POST',
+    body: JSON.stringify({ action: 'hot-compile', workspace: 'workspace-id', project }),
+  }))
+  assert.equal(blockedCompile.status, 403)
+
+  const jarNoWatch = await postAction(new Request('http://localhost/api/f10-runner/action', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({ action: 'hot-deploy-jar', workspace: 'workspace-id', project }),
+  }))
+  assert.equal(jarNoWatch.status, 400)
+
+  const blockedInstall = await postAction(new Request('http://localhost/api/f10-runner/action', {
+    method: 'POST',
+    body: JSON.stringify({ action: 'install', target: 'frontend', workspace: 'workspace-id', project }),
+  }))
+  assert.equal(blockedInstall.status, 403)
+})
+
+test('discovers F9 project via API, updates pom.xml port/path via /config, and enforces sync-modules action auth', async t => {
+  const ws = await mkdtemp(join(tmpdir(), 'dsh-f9-api-'))
+  t.after(() => rm(ws, { recursive: true, force: true }))
+  const warDir = join(ws, 'epoint-web-v9.5.0-sp3')
+  await mkdir(join(warDir, 'src', 'main', 'resources'), { recursive: true })
+  await writeFile(join(warDir, 'pom.xml'), [
+    '<project>',
+    '  <parent><groupId>com.epoint.frame</groupId><artifactId>epoint-frame-dependency</artifactId><version>9.5.0-sp3</version></parent>',
+    '  <artifactId>epoint-web</artifactId>',
+    '  <packaging>war</packaging>',
+    '  <properties><maven.tomcat.port>8080</maven.tomcat.port><maven.tomcat.path>/${project.artifactId}</maven.tomcat.path></properties>',
+    '  <build><plugins><plugin><groupId>org.apache.tomcat.maven</groupId><artifactId>tomcat7-maven-plugin</artifactId></plugin></plugins></build>',
+    '</project>',
+  ].join('\n'))
+  await writeFile(join(warDir, 'src', 'main', 'resources', 'jdbc.properties'), 'url=jdbc:mysql://127.0.0.1:3306/f9\nusername=sa\npassword=secret-f9\n')
+
+  const workspace = { id: 'f9-ws', title: 'F9 开发', path: ws }
+  const routes = new Map()
+  apply({
+    effect: callback => callback(),
+    connection: { fetch: { register: route => routes.set(route.path, { methods: new Set(route.methods), fetch: route.fetch }) } },
+    sessions: { get: () => undefined },
+    workspaceRegistry: { list: () => [workspace], get: id => (id === 'f9-ws' ? workspace : undefined) },
+    subprocess: { spawnTerminal() { assert.fail('This request must not spawn a process') } },
+  }, { storePath: join(ws, 'folders.json') })
+  const call = (path, method, init) => {
+    const pathname = new URL(path, 'http://localhost').pathname
+    return routes.get(pathname).fetch(new Request('http://localhost' + path, { method, ...init }))
+  }
+
+  const stateRes = await call('/api/f10-runner/state?workspace=f9-ws', 'GET')
+  const stateBody = await stateRes.json()
+  assert.equal(stateBody.projects.length, 1)
+  assert.equal(stateBody.projects[0].framework, 'f9')
+  assert.equal(stateBody.projects[0].port, 8080)
+  assert.doesNotMatch(JSON.stringify(stateBody), /secret-f9/)
+
+  const projectPath = stateBody.projects[0].directory
+  const saveRes = await call('/api/f10-runner/config', 'POST', {
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({
+      workspace: 'f9-ws',
+      project: projectPath,
+      application: { port: '8086', contextPath: '/f9-app' },
+    }),
+  })
+  assert.equal(saveRes.status, 200)
+  const savedBody = await saveRes.json()
+  assert.equal(savedBody.project.port, 8086)
+  assert.equal(savedBody.project.url, 'http://localhost:8086/f9-app/')
+
+  const blockedSync = await call('/api/f10-runner/action', 'POST', {
+    body: JSON.stringify({ action: 'sync-modules', workspace: 'f9-ws', project: projectPath }),
+  })
+  assert.equal(blockedSync.status, 403)
+})
+
+test('folders API add/remove/restore, stop-folder, and frontend config work cleanly', async t => {
+  const ws = await mkdtemp(join(tmpdir(), 'dsh-folders-ws-'))
+  const extraDir = await mkdtemp(join(tmpdir(), 'dsh-folders-extra-'))
+  const emptyDir = await mkdtemp(join(tmpdir(), 'dsh-folders-empty-'))
+  const storePath = join(ws, 'folders.json')
+  t.after(() => rm(ws, { recursive: true, force: true }))
+  t.after(() => rm(extraDir, { recursive: true, force: true }))
+  t.after(() => rm(emptyDir, { recursive: true, force: true }))
+
+  const projDir = join(ws, 'proj-a', 'epoint-web')
+  const sibFeDir = join(ws, 'proj-a', 'vue-web')
+  await mkdir(join(projDir, 'src', 'main', 'resources'), { recursive: true })
+  await mkdir(sibFeDir, { recursive: true })
+  await writeFile(join(projDir, 'build.gradle.kts'), 'epointWebPackaging {\n  packageProfile.set("local-dev")\n}\n')
+  await writeFile(join(projDir, 'src', 'main', 'resources', 'application.properties'), 'server.port=8380\nserver.servlet.context-path=/epoint-web\n')
+  await writeFile(join(sibFeDir, 'package.json'), JSON.stringify({ name: 'vue-web', scripts: { dev: 'vite' } }))
+  await writeFile(join(sibFeDir, 'vite.config.js'), "const BACKEND_SERVER_URL = 'http://localhost:9000';\nexport default {}\n")
+
+  await writeFile(join(extraDir, 'package.json'), JSON.stringify({ name: 'kiosk', scripts: { dev: 'vite' } }))
+  await writeFile(join(extraDir, 'vite.config.ts'), "const BACKEND_SERVER_URL = 'http://localhost:8081';\nexport default { server: { port: 5179 } }\n")
+
+  const workspace = { id: 'main-ws', title: '主工作区', path: ws }
+  const routes = new Map()
+  apply({
+    effect: callback => callback(),
+    connection: { fetch: { register: route => routes.set(route.path, { methods: new Set(route.methods), fetch: route.fetch }) } },
+    sessions: { get: () => undefined },
+    workspaceRegistry: { list: () => [workspace], get: id => (id === 'main-ws' ? workspace : undefined) },
+    subprocess: { spawnTerminal() { assert.fail('This request must not spawn a process') } },
+  }, { storePath })
+
+  const call = (path, method, init) => {
+    const pathname = new URL(path, 'http://localhost').pathname
+    return routes.get(pathname).fetch(new Request('http://localhost' + path, { method, ...init }))
+  }
+
+  // 初始 state 返回 folders 且检测到同组前端 proxyMismatch
+  const st1 = await (await call('/api/f10-runner/state', 'GET')).json()
+  assert.equal(st1.folders.length, 1)
+  const feApp = st1.projects.find(p => p.framework === 'frontend')
+  assert.equal(feApp?.web?.proxyMismatch, true)
+  assert.equal(feApp?.web?.matchedBackendPort, 8380)
+
+  // 添加空目录应被拒绝
+  const badAdd = await call('/api/f10-runner/folders', 'POST', {
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({ action: 'add', path: emptyDir }),
+  })
+  assert.equal(badAdd.status, 400)
+
+  // 添加自定义纯前端目录成功
+  const okAdd = await call('/api/f10-runner/folders', 'POST', {
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({ action: 'add', path: extraDir }),
+  })
+  assert.equal(okAdd.status, 200)
+  const st2 = await (await call('/api/f10-runner/state', 'GET')).json()
+  assert.equal(st2.folders.length, 2)
+  assert.ok(st2.projects.some(p => p.directory.toLowerCase() === extraDir.toLowerCase() || p.name === 'kiosk'))
+
+  // 测试 frontend /config 读取与修改 BACKEND_SERVER_URL
+  const kioskProj = st2.projects.find(p => p.framework === 'frontend' && p.port === 5179)
+  const feCfg = await (await call(`/api/f10-runner/config?project=${encodeURIComponent(kioskProj.directory)}`, 'GET')).json()
+  assert.equal(feCfg.framework, 'frontend')
+  assert.equal(feCfg.frontend.backendServerUrl, 'http://localhost:8081')
+  const feSave = await call('/api/f10-runner/config', 'POST', {
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({ project: kioskProj.directory, frontend: { backendServerUrl: 'http://localhost:8089' } }),
+  })
+  assert.equal(feSave.status, 200)
+  assert.match(await readFile(join(extraDir, 'vite.config.ts'), 'utf8'), /http:\/\/localhost:8089/)
+
+  // 移出扫描文件夹进入 hiddenFolders，再恢复
+  const scannedFolderPath = st1.folders[0].path
+  const rmRes = await call('/api/f10-runner/folders', 'POST', {
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({ action: 'remove', path: scannedFolderPath }),
+  })
+  assert.equal(rmRes.status, 200)
+  const st3 = await (await call('/api/f10-runner/state', 'GET')).json()
+  assert.equal(st3.hiddenFolders.length, 1)
+
+  const restoreRes = await call('/api/f10-runner/folders', 'POST', {
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({ action: 'restore', path: scannedFolderPath }),
+  })
+  assert.equal(restoreRes.status, 200)
+  const st4 = await (await call('/api/f10-runner/state', 'GET')).json()
+  assert.equal(st4.hiddenFolders.length, 0)
+  assert.equal(st4.folders.length, 2)
+
+  // stop-folder 在无运行进程时安全返回 0
+  const stopRes = await (await call('/api/f10-runner/action', 'POST', {
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({ action: 'stop-folder', folderPath: scannedFolderPath }),
+  })).json()
+  assert.equal(stopRes.stoppedCount, 0)
+})
+
+test('remove-app hides individual apps, drops empty folders, and restore-app/all brings them back', async t => {
+  const ws = await mkdtemp(join(tmpdir(), 'dsh-f10-hideapp-'))
+  const storeDir = await mkdtemp(join(tmpdir(), 'dsh-f10-hideapp-store-'))
+  const storePath = join(storeDir, 'folders.json')
+  t.after(() => Promise.all([
+    rm(ws, { recursive: true, force: true }),
+    rm(storeDir, { recursive: true, force: true }),
+  ]))
+
+  const appA = join(ws, 'app-a')
+  const appB = join(ws, 'app-b')
+  await mkdir(appA, { recursive: true })
+  await mkdir(appB, { recursive: true })
+  await writeFile(join(appA, 'pom.xml'),
+    '<project><groupId>com.epoint.test</groupId><artifactId>app-a</artifactId><packaging>war</packaging><properties><maven.tomcat.port>8090</maven.tomcat.port></properties><build><plugins><plugin><artifactId>tomcat7-maven-plugin</artifactId></plugin></plugins></build></project>')
+  await writeFile(join(appB, 'pom.xml'),
+    '<project><groupId>com.epoint.test</groupId><artifactId>app-b</artifactId><packaging>war</packaging><properties><maven.tomcat.port>8093</maven.tomcat.port></properties><build><plugins><plugin><artifactId>tomcat7-maven-plugin</artifactId></plugin></plugins></build></project>')
+
+  const workspace = { id: 'ws-hideapp', title: 'hideapp', path: ws }
+  const routes = new Map()
+  apply({
+    effect: callback => callback(),
+    connection: { fetch: { register: route => routes.set(route.path, { methods: new Set(route.methods), fetch: route.fetch }) } },
+    sessions: { get: () => undefined },
+    workspaceRegistry: { list: () => [workspace], get: id => (id === 'ws-hideapp' ? workspace : undefined) },
+    subprocess: { spawnTerminal() { assert.fail('must not spawn process') } },
+  }, { storePath })
+
+  const call = (path, method, init) => {
+    const pathname = new URL(path, 'http://localhost').pathname
+    return routes.get(pathname).fetch(new Request('http://localhost' + path, { method, ...init }))
+  }
+
+  const st1 = await (await call('/api/f10-runner/state', 'GET')).json()
+  assert.equal(st1.folders.length, 1)
+  assert.equal(st1.folders[0].appDirs.length, 2)
+  assert.equal(st1.hiddenApps.length, 0)
+
+  // 移出 app-b
+  const rmB = await call('/api/f10-runner/folders', 'POST', {
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({ action: 'remove-app', path: appB }),
+  })
+  assert.equal(rmB.status, 200)
+  const st2 = await (await call('/api/f10-runner/state', 'GET')).json()
+  assert.equal(st2.folders.length, 1)
+  assert.deepEqual(st2.folders[0].appDirs, [appA])
+  assert.equal(st2.hiddenApps.length, 1)
+  assert.equal(st2.hiddenApps[0].name, 'app-b')
+
+  // 再移出最后一个 app-a 后不再保留空壳文件夹
+  const rmA = await call('/api/f10-runner/folders', 'POST', {
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({ action: 'remove-app', path: appA }),
+  })
+  assert.equal(rmA.status, 200)
+  const st3 = await (await call('/api/f10-runner/state', 'GET')).json()
+  assert.equal(st3.folders.length, 0)
+  assert.equal(st3.projects.length, 0)
+  assert.equal(st3.hiddenApps.length, 2)
+
+  // 单个恢复 app-a
+  const resA = await call('/api/f10-runner/folders', 'POST', {
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({ action: 'restore-app', path: appA }),
+  })
+  assert.equal(resA.status, 200)
+  const st4 = await (await call('/api/f10-runner/state', 'GET')).json()
+  assert.equal(st4.folders.length, 1)
+  assert.deepEqual(st4.folders[0].appDirs, [appA])
+  assert.equal(st4.hiddenApps.length, 1)
+
+  // restore all 一并恢复所有文件夹与单应用
+  const resAll = await call('/api/f10-runner/folders', 'POST', {
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({ action: 'restore', all: true }),
+  })
+  assert.equal(resAll.status, 200)
+  const st5 = await (await call('/api/f10-runner/state', 'GET')).json()
+  assert.equal(st5.folders.length, 1)
+  assert.equal(st5.folders[0].appDirs.length, 2)
+  assert.equal(st5.hiddenApps.length, 0)
+})
+
+test('debugger HTTP endpoints list/read java sources, manage preset breakpoints, and guard action header', async t => {
+  const { project, dispatch } = await setup(t)
+  const call = (path, method, init) => {
+    const pathname = new URL(path, 'http://localhost').pathname
+    return dispatch(pathname, method)(new Request('http://localhost' + path, { method, ...init }))
+  }
+  await mkdir(join(project, 'src', 'main', 'java', 'com', 'demo'), { recursive: true })
+  await writeFile(join(project, 'src', 'main', 'java', 'com', 'demo', 'HelloAction.java'), [
+    'package com.demo;',
+    'public class HelloAction {',
+    '  public String index() {',
+    '    return "ok";',
+    '  }',
+    '}',
+  ].join('\n'))
+
+  const stateRes = await call(`/api/f10-runner/debug/state?project=${encodeURIComponent(project)}`, 'GET')
+  assert.equal(stateRes.status, 200)
+  const stateJson = await stateRes.json()
+  assert.equal(stateJson.debug.connected, false)
+  assert.deepEqual(stateJson.debug.breakpoints, [])
+
+  const listRes = await call(`/api/f10-runner/debug/sources?project=${encodeURIComponent(project)}&q=hello`, 'GET')
+  assert.equal(listRes.status, 200)
+  const listJson = await listRes.json()
+  assert.equal(listJson.files.length, 1)
+  assert.equal(listJson.files[0].fqcn, 'com.demo.HelloAction')
+
+  const treeRes = await call(`/api/f10-runner/debug/sources?project=${encodeURIComponent(project)}&mode=tree`, 'GET')
+  assert.equal(treeRes.status, 200)
+  const treeJson = await treeRes.json()
+  assert.equal(treeJson.modules.length, 1)
+  assert.equal(treeJson.initialModule?.packages?.[0]?.packageName, 'com.demo')
+
+  const fileRes = await call(
+    `/api/f10-runner/debug/sources?project=${encodeURIComponent(project)}&file=${encodeURIComponent('com/demo/HelloAction.java')}`,
+    'GET',
+  )
+  assert.equal(fileRes.status, 200)
+  const fileJson = await fileRes.json()
+  assert.equal(fileJson.lines.length, 6)
+
+  const traversalRes = await call(
+    `/api/f10-runner/debug/sources?project=${encodeURIComponent(project)}&file=${encodeURIComponent('../build.gradle.kts')}`,
+    'GET',
+  )
+  assert.equal(traversalRes.status, 400)
+
+  const unauthRes = await call('/api/f10-runner/debug/action', 'POST', {
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'set-breakpoint', project, className: 'com.demo.HelloAction', line: 4 }),
+  })
+  assert.equal(unauthRes.status, 403)
+
+  const addBpRes = await call('/api/f10-runner/debug/action', 'POST', {
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({
+      action: 'set-breakpoint',
+      project,
+      className: 'com.demo.HelloAction',
+      line: 4,
+      relativePath: 'com/demo/HelloAction.java',
+    }),
+  })
+  assert.equal(addBpRes.status, 200)
+  const addBpJson = await addBpRes.json()
+  assert.equal(addBpJson.debug.breakpoints.length, 1)
+
+  const appStateRes = await call(`/api/f10-runner/state?project=${encodeURIComponent(project)}`, 'GET')
+  const appStateJson = await appStateRes.json()
+  assert.equal(appStateJson.debugSummary.breakpointCount, 1)
+
+  const clearBpRes = await call('/api/f10-runner/debug/action', 'POST', {
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({ action: 'clear-breakpoints', project }),
+  })
+  assert.equal(clearBpRes.status, 200)
+  assert.equal((await clearBpRes.json()).debug.breakpoints.length, 0)
+})
+
+test('settings HTTP endpoints probe, validate, persist settings.json, and populate /state envSummary & configFilesMap', async t => {
+  const { project, dispatch } = await setup(t)
+  const call = (path, method, init) => {
+    const pathname = new URL(path, 'http://localhost').pathname
+    return dispatch(pathname, method)(new Request('http://localhost' + path, { method, ...init }))
+  }
+
+  const stateRes = await call('/api/f10-runner/state', 'GET')
+  assert.equal(stateRes.status, 200)
+  const stateBody = await stateRes.json()
+  assert.ok(stateBody.envSummary)
+  assert.equal(stateBody.envSummary.defaultDebugPort, 5005)
+  assert.ok(Array.isArray(stateBody.configFilesMap?.f10))
+  assert.ok(stateBody.configFilesMap.f10.some(f => f.id === 'jdbc.properties'))
+
+  const getSettingsRes = await call('/api/f10-runner/settings', 'GET')
+  assert.equal(getSettingsRes.status, 200)
+  const settingsBody = await getSettingsRes.json()
+  assert.ok(settingsBody.storePath.endsWith('settings.json'))
+  assert.ok(settingsBody.resolved?.f10?.gradleLauncher)
+
+  // 无操作头拒绝保存
+  const blockedPost = await call('/api/f10-runner/settings', 'POST', {
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ defaults: { debugPort: 5011 } }),
+  })
+  assert.equal(blockedPost.status, 403)
+
+  // 非法路径应校验拦截
+  const badPathPost = await call('/api/f10-runner/settings', 'POST', {
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({ f10: { gradleLauncher: join(project, 'missing-gradle.cmd') } }),
+  })
+  assert.equal(badPathPost.status, 400)
+
+  // 有效自定义启动脚本与默认端口保存成功，并在 /state 中生效
+  const customLauncher = join(project, 'custom-gradle21.cmd')
+  await writeFile(customLauncher, '@echo off\r\n')
+  const okPost = await call('/api/f10-runner/settings', 'POST', {
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({
+      f10: { gradleLauncher: customLauncher },
+      defaults: { debugPort: 5012 },
+    }),
+  })
+  assert.equal(okPost.status, 200)
+  const okBody = await okPost.json()
+  assert.equal(okBody.resolved.f10.gradleLauncher.status, 'manual')
+  assert.equal(okBody.effective.f10.gradleLauncher, customLauncher)
+  assert.equal(okBody.effective.defaults.debugPort, 5012)
+
+  const stateAfter = await (await call('/api/f10-runner/state', 'GET')).json()
+  assert.equal(stateAfter.envSummary.defaultDebugPort, 5012)
+  assert.equal(stateAfter.envSummary.f10.gradleLauncher, customLauncher)
+  assert.equal(stateAfter.projects[0].f10?.toolchain?.gradleLauncher, customLauncher)
+})
+
+test('envSummary missingItems includes affected app names when a required tool is missing', async t => {
+  const ws = await mkdtemp(join(tmpdir(), 'dsh-env-missing-'))
+  t.after(() => rm(ws, { recursive: true, force: true }))
+  const feDir = join(ws, 'legacy-yarn-web')
+  await mkdir(feDir, { recursive: true })
+  await writeFile(join(feDir, 'package.json'), JSON.stringify({ name: 'legacy-yarn-web', scripts: { dev: 'vite' } }))
+  await writeFile(join(feDir, 'vite.config.js'), 'export default {}\n')
+  await writeFile(join(feDir, 'yarn.lock'), '')
+
+  const workspace = { id: 'yarn-ws', title: 'Yarn 测试', path: ws }
+  const routes = new Map()
+  apply({
+    effect: callback => callback(),
+    connection: { fetch: { register: route => routes.set(route.path, { methods: new Set(route.methods), fetch: route.fetch }) } },
+    sessions: { get: () => undefined },
+    workspaceRegistry: { list: () => [workspace], get: id => (id === 'yarn-ws' ? workspace : undefined) },
+    subprocess: { spawnTerminal() { assert.fail('must not spawn process') } },
+  }, { storePath: join(ws, 'folders.json'), env: { PATH: '' } })
+
+  const stateRes = await routes.get('/api/f10-runner/state').fetch(new Request('http://localhost/api/f10-runner/state?workspace=yarn-ws'))
+  const stateBody = await stateRes.json()
+  const yarnMissing = stateBody.envSummary.missingItems.find(m => m.key === 'frontend.yarnBin')
+  assert.ok(yarnMissing)
+  assert.ok(yarnMissing.apps.some(name => name.includes('legacy-yarn-web')))
+})

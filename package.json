@@ -1,0 +1,62 @@
+{
+  "name": "@local/dsh-f10-runner",
+  "version": "0.1.0",
+  "description": "Epoint F10 / F9 Web 工程的 DSH 启动、配置与日志调试面板",
+  "author": "991206772-debug",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/991206772-debug/dsh-f10-runner.git"
+  },
+  "homepage": "https://github.com/991206772-debug/dsh-f10-runner#readme",
+  "bugs": {
+    "url": "https://github.com/991206772-debug/dsh-f10-runner/issues"
+  },
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "config.js",
+    "project.js",
+    "runner.js",
+    "debugger.js",
+    "settings.js",
+    "client.js",
+    "cordis.patch.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "check": "node --check index.js && node --check config.js && node --check project.js && node --check runner.js && node --check debugger.js && node --check settings.js && node --check client.js",
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-slots"
+      ]
+    }
+  },
+  "keywords": [
+    "dsh-plugin",
+    "epoint",
+    "f10",
+    "f9",
+    "gradle",
+    "maven",
+    "tomcat7"
+  ]
+}

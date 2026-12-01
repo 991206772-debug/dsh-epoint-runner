@@ -1,0 +1,444 @@
+import assert from 'node:assert/strict'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import test from 'node:test'
+import { computeFolderGroups, discoverProjects, inspectFrontendProject, inspectProject } from '../project.js'
+
+async function fixture(t) {
+  const workspace = await mkdtemp(join(tmpdir(), 'dsh-f10-test-'))
+  t.after(() => rm(workspace, { recursive: true, force: true }))
+  const root = join(workspace, 'epoint-web')
+  await mkdir(join(root, 'gradle', 'package-profiles'), { recursive: true })
+  await mkdir(join(root, 'src', 'main', 'resources'), { recursive: true })
+  await writeFile(join(root, 'build.gradle.kts'), [
+    'epointWebPackaging {',
+    '  packageProfile.set("local-dev")',
+    '  mainClass.set("com.epoint.FrameEsfApplication")',
+    '}',
+    'tasks.named<BootRun>("bootRun") { jvmArgs("arg") }',
+  ].join('\n'))
+  await writeFile(join(root, 'settings.gradle.kts'), 'rootProject.name = "epoint-web"')
+  await writeFile(join(root, 'gradle', 'package-profiles', 'local-dev.gradle.kts'), '')
+  await writeFile(join(root, 'gradle', 'package-profiles', 'online.gradle.kts'), '')
+  await writeFile(join(root, 'gradle', 'package-profiles', 'Bad.gradle.kts'), '')
+  return { workspace, root }
+}
+
+test('identifies an F10 Web root from a workspace and reads only startup settings', async t => {
+  const { workspace, root } = await fixture(t)
+  await writeFile(join(root, 'src', 'main', 'resources', 'application.properties'),
+    'server.port=8380\nserver.servlet.context-path=/epoint-web\ndatabase.password=fixture-secret')
+  await mkdir(join(workspace, 'legacy'))
+  await writeFile(join(workspace, 'legacy', 'pom.xml'), '<project/>')
+  const [project] = await discoverProjects(workspace)
+  assert.deepEqual(await discoverProjects(root), [project])
+  assert.deepEqual(project.profiles, ['local-dev', 'online'])
+  assert.equal(project.defaultProfile, 'local-dev')
+  assert.equal(project.name, 'epoint-web')
+  assert.equal(project.url, 'http://localhost:8380/epoint-web/')
+  assert.equal(project.hasBootRunJvmArgs, true)
+  assert.doesNotMatch(JSON.stringify(project), /fixture-secret/)
+})
+
+test('does not invent a URL for dynamic ports or accept a redirected context path', async t => {
+  const { root } = await fixture(t)
+  const properties = join(root, 'src', 'main', 'resources', 'application.properties')
+  await writeFile(properties, 'server.port=\${PORT:8380}\nserver.servlet.context-path=/epoint-web'.replace('\\$', '$'))
+  assert.equal((await inspectProject(root)).port, null)
+  await writeFile(properties, 'server.port=8380\nserver.servlet.context-path=//example.org')
+  assert.equal((await inspectProject(root)).url, null)
+})
+
+test('extracts sanitized dbSummary, displayName and sibling vue-web frontend metadata without leaking password', async t => {
+  const { workspace, root } = await fixture(t)
+  await writeFile(join(root, 'src', 'main', 'resources', 'application.properties'),
+    'server.port=8380\nserver.servlet.context-path=/epoint-web')
+  await writeFile(join(root, 'src', 'main', 'resources', 'jdbc.properties'),
+    'url=jdbc:mysql://192.0.2.10:3306/f10?useSSL=false\nusername=root\npassword=super-secret-pw\n')
+
+  const vueDir = join(workspace, 'vue-web')
+  await mkdir(join(vueDir, 'src'), { recursive: true })
+  await writeFile(join(vueDir, 'package.json'), JSON.stringify({ name: 'vue-web', scripts: { dev: 'vite --host' } }))
+  await writeFile(join(vueDir, 'vite.config.js'), "const BACKEND_SERVER_URL = 'http://localhost:9000';\n")
+  await writeFile(join(vueDir, 'src', 'config.js'), "const BASEPATH = process.env.X || '/epoint-web/home/';\n")
+  await writeFile(join(workspace, 'pnpm-workspace.yaml'), "packages:\n  - 'vue-web'\n")
+
+  const [project] = await discoverProjects(workspace)
+  assert.match(project.displayName, /\/ epoint-web$/)
+  assert.equal(project.dbSummary?.label, 'MySQL · 192.0.2.10:3306/f10')
+  assert.equal(project.frontend?.name, 'vue-web')
+  assert.equal(project.frontend?.port, 5173)
+  assert.equal(project.frontend?.url, 'http://localhost:5173/epoint-web/home/')
+  assert.equal(project.frontend?.proxyMismatch, true)
+  assert.equal(project.frontend?.depsInstalled, false)
+  assert.equal(project.frontend?.installDirectory, await import('node:fs/promises').then(m => m.realpath(workspace)))
+  assert.doesNotMatch(JSON.stringify(project), /super-secret-pw/)
+
+  await mkdir(join(workspace, 'node_modules', '.bin'), { recursive: true })
+  await writeFile(join(workspace, 'node_modules', '.bin', 'vite.cmd'), '@echo off\r\n')
+  const [installedProject] = await discoverProjects(workspace)
+  assert.equal(installedProject.frontend?.depsInstalled, true)
+})
+
+test('parses hotload flags, active includeBuildIfExists entries and multi-module classDirs', async t => {
+  const { workspace, root } = await fixture(t)
+  const libA = join(workspace, 'lib-a')
+  const libB = join(workspace, 'lib-b')
+  await mkdir(join(libA, 'sub-mod'), { recursive: true })
+  await mkdir(libB, { recursive: true })
+  await writeFile(join(libA, 'settings.gradle.kts'), 'rootProject.name = "lib-a"\n')
+  await writeFile(join(libA, 'sub-mod', 'build.gradle.kts'), '')
+  await writeFile(join(libB, 'settings.gradle.kts'), 'rootProject.name = "lib-b"\n')
+  await writeFile(join(libB, 'build.gradle.kts'), '')
+
+  await writeFile(join(root, 'settings.gradle.kts'), [
+    'rootProject.name = "epoint-web"',
+    '//includeBuildIfExists("../lib-ignored")',
+    'includeBuildIfExists("../lib-a", "a:b" to ":sub-mod")',
+    'includeBuildIfExists("../lib-b")',
+  ].join('\n'))
+  await writeFile(join(root, 'gradle.properties'), 'includeBuilds=lib-a\n')
+  await writeFile(join(root, 'src', 'main', 'resources', 'epointframe.properties'),
+    'hotload.dev.classfile.enabled=1\njarhotload.watch.enabled=1\njarhotload.watch.path=D:\\hotload\\jars\n')
+
+  const [project] = await discoverProjects(workspace)
+  assert.equal(project.hotload.classfileEnabled, true)
+  assert.equal(project.hotload.jarWatchEnabled, true)
+  assert.equal(project.hotload.jarWatchPath, 'D:\\hotload\\jars')
+  assert.equal(project.hotload.includedBuilds.length, 1)
+  assert.equal(project.hotload.includedBuilds[0].name, 'lib-a')
+  assert.ok(project.hotload.classDirs.some(d => d.endsWith('epoint-web\\build\\classes\\java\\main') || d.endsWith('epoint-web/build/classes/java/main')))
+  assert.ok(project.hotload.classDirs.some(d => d.endsWith('sub-mod\\build\\classes\\java\\main') || d.endsWith('sub-mod/build/classes/java/main')))
+})
+
+test('discovers F9 9.5+ WAR with aggregator parent POM and normal/micro profiles', async t => {
+  const workspace = await mkdtemp(join(tmpdir(), 'dsh-f9-ai-'))
+  t.after(() => rm(workspace, { recursive: true, force: true }))
+
+  const parentDir = join(workspace, 'epoint-aiproject-parent')
+  const commonDir = join(parentDir, 'epoint-aiproject-common')
+  const apiDir = join(parentDir, 'epoint-aiproject-api')
+  const serviceDir = join(parentDir, 'epoint-aiproject-service')
+  const warDir = join(workspace, 'epoint-web-v9.5.0-sp3')
+
+  await mkdir(commonDir, { recursive: true })
+  await mkdir(apiDir, { recursive: true })
+  await mkdir(serviceDir, { recursive: true })
+  await mkdir(join(warDir, 'src', 'main', 'resources'), { recursive: true })
+  await mkdir(join(warDir, 'src', 'main', 'webapp', 'WEB-INF'), { recursive: true })
+
+  await writeFile(join(parentDir, 'pom.xml'), [
+    '<project>',
+    '  <groupId>com.epoint.frame</groupId>',
+    '  <artifactId>epoint-aiproject-parent</artifactId>',
+    '  <version>9.5.0-sp3</version>',
+    '  <packaging>pom</packaging>',
+    '  <modules>',
+    '    <module>epoint-aiproject-common</module>',
+    '    <module>epoint-aiproject-api</module>',
+    '    <module>epoint-aiproject-service</module>',
+    '    <module>../epoint-web-v9.5.0-sp3</module>',
+    '  </modules>',
+    '</project>',
+  ].join('\n'))
+  await writeFile(join(commonDir, 'pom.xml'),
+    '<project><parent><groupId>com.epoint.frame</groupId><artifactId>epoint-aiproject-parent</artifactId><version>9.5.0-sp3</version></parent><artifactId>epoint-aiproject-common</artifactId></project>')
+  await writeFile(join(apiDir, 'pom.xml'),
+    '<project><parent><groupId>com.epoint.frame</groupId><artifactId>epoint-aiproject-parent</artifactId><version>9.5.0-sp3</version></parent><artifactId>epoint-aiproject-api</artifactId><dependencies><dependency><groupId>com.epoint.frame</groupId><artifactId>epoint-aiproject-common</artifactId></dependency></dependencies></project>')
+  await writeFile(join(serviceDir, 'pom.xml'),
+    '<project><parent><groupId>com.epoint.frame</groupId><artifactId>epoint-aiproject-parent</artifactId><version>9.5.0-sp3</version></parent><artifactId>epoint-aiproject-service</artifactId><dependencies><dependency><groupId>com.epoint.frame</groupId><artifactId>epoint-aiproject-api</artifactId></dependency></dependencies></project>')
+
+  await writeFile(join(warDir, 'pom.xml'), [
+    '<project>',
+    '  <parent><groupId>com.epoint.frame</groupId><artifactId>epoint-frame-dependency</artifactId><version>9.5.0-sp3</version></parent>',
+    '  <artifactId>epoint-web</artifactId>',
+    '  <packaging>war</packaging>',
+    '  <properties>',
+    '    <maven.tomcat.port>8080</maven.tomcat.port>',
+    '    <maven.tomcat.path>/${project.artifactId}</maven.tomcat.path>',
+    '  </properties>',
+    '  <dependencies>',
+    '    <dependency><groupId>com.epoint.frame</groupId><artifactId>epoint-aiproject-service</artifactId></dependency>',
+    '  </dependencies>',
+    '  <profiles>',
+    '    <!-- <profile><id>commented</id></profile> -->',
+    '    <profile><id>normal</id><activation><activeByDefault>true</activeByDefault></activation><properties><bootClass>com.epoint.FrameWebApplication</bootClass></properties></profile>',
+    '    <profile><id>micro</id><properties><bootClass>com.epoint.FrameWebServiceApplication</bootClass></properties></profile>',
+    '  </profiles>',
+    '  <build><plugins><plugin><groupId>org.apache.tomcat.maven</groupId><artifactId>tomcat7-maven-plugin</artifactId></plugin></plugins></build>',
+    '</project>',
+  ].join('\n'))
+  await writeFile(join(warDir, 'src', 'main', 'webapp', 'WEB-INF', 'web.xml'),
+    '<web-app><listener><listener-class>org.springframework.boot.legacy.context.web.SpringBootContextLoaderListener</listener-class></listener></web-app>')
+  await writeFile(join(warDir, 'src', 'main', 'resources', 'jdbc.properties'),
+    'url=jdbc:mysql://127.0.0.1:3306/guangxi_soa\npassword=f9-secret\n')
+
+  const projects = await discoverProjects(workspace)
+  assert.equal(projects.length, 1)
+  const [p] = projects
+  assert.equal(p.framework, 'f9')
+  assert.equal(p.port, 8080)
+  assert.equal(p.url, 'http://localhost:8080/epoint-web/')
+  assert.deepEqual(p.profiles, ['micro', 'normal'])
+  assert.equal(p.defaultProfile, 'normal')
+  assert.equal(p.mainClass, 'com.epoint.FrameWebApplication')
+  assert.equal(p.profileMainClasses.micro, 'com.epoint.FrameWebServiceApplication')
+  assert.equal(p.maven.parentAggregator?.name, 'epoint-aiproject-parent')
+  assert.deepEqual(p.maven.parentAggregator?.moduleArgs, [
+    'epoint-aiproject-common',
+    'epoint-aiproject-api',
+    'epoint-aiproject-service',
+  ])
+  assert.deepEqual(p.maven.relatedModules.map(m => m.artifactId), [
+    'epoint-aiproject-common',
+    'epoint-aiproject-api',
+    'epoint-aiproject-service',
+  ])
+  assert.doesNotMatch(JSON.stringify(p), /f9-secret/)
+})
+
+test('discovers F9 9.3.4 legacy WAR with plugin port, nested folders, and topological loose jars', async t => {
+  const workspace = await mkdtemp(join(tmpdir(), 'dsh-f9-legacy-'))
+  t.after(() => rm(workspace, { recursive: true, force: true }))
+
+  const nestedGroup = join(workspace, '7.11（升级专用）网厅')
+  const apiDir = join(nestedGroup, 'epoint-web-zwdt-qh-api')
+  const implDir = join(nestedGroup, 'epoint-web-zwdt-qh-impl')
+  const qhDir = join(nestedGroup, 'epoint-web-zwdt-qh')
+  const warDir = join(nestedGroup, 'epoint-web-qhzwdt')
+
+  await mkdir(apiDir, { recursive: true })
+  await mkdir(implDir, { recursive: true })
+  await mkdir(qhDir, { recursive: true })
+  await mkdir(join(warDir, 'src', 'main', 'webapp', 'WEB-INF'), { recursive: true })
+
+  await writeFile(join(apiDir, 'pom.xml'),
+    '<project><groupId>epoint.qh</groupId><artifactId>epoint-web-zwdt-qh-api</artifactId><version>0.0.1</version></project>')
+  await writeFile(join(implDir, 'pom.xml'),
+    '<project><groupId>epoint.qh</groupId><artifactId>epoint-web-zwdt-qh-impl</artifactId><version>0.0.1</version><dependencies><dependency><groupId>epoint.qh</groupId><artifactId>epoint-web-zwdt-qh-api</artifactId></dependency></dependencies></project>')
+  await writeFile(join(qhDir, 'pom.xml'),
+    '<project><groupId>epoint.qh</groupId><artifactId>epoint-web-zwdt-qh</artifactId><version>0.0.1</version><dependencies><dependency><groupId>epoint.qh</groupId><artifactId>epoint-web-zwdt-qh-impl</artifactId></dependency></dependencies></project>')
+  await writeFile(join(warDir, 'pom.xml'), [
+    '<project>',
+    '  <groupId>com.epoint.qhzwfw</groupId>',
+    '  <artifactId>epoint-web-qhzwdt</artifactId>',
+    '  <packaging>war</packaging>',
+    '  <dependencies>',
+    '    <dependency><groupId>epoint.qh</groupId><artifactId>epoint-web-zwdt-qh</artifactId></dependency>',
+    '  </dependencies>',
+    '  <build><plugins><plugin>',
+    '    <groupId>org.apache.tomcat.maven</groupId><artifactId>tomcat7-maven-plugin</artifactId>',
+    '    <!-- <configuration><port>9999</port></configuration> -->',
+    '    <configuration><path>/${project.artifactId}</path><port>8070</port><url>http://localhost:8070/</url></configuration>',
+    '  </plugin></plugins></build>',
+    '</project>',
+  ].join('\n'))
+  await writeFile(join(warDir, 'src', 'main', 'webapp', 'WEB-INF', 'web.xml'),
+    '<web-app><context-param><param-name>contextConfigLocation</param-name><param-value>classpath:spring/appcontext.xml</param-value></context-param><listener><listener-class>org.springframework.web.context.ContextLoaderListener</listener-class></listener></web-app>')
+
+  const [p] = await discoverProjects(workspace)
+  assert.equal(p.framework, 'f9')
+  assert.equal(p.displayName, '7.11（升级专用）网厅 / epoint-web-qhzwdt')
+  assert.equal(p.port, 8070)
+  assert.equal(p.url, 'http://localhost:8070/epoint-web-qhzwdt/')
+  assert.equal(p.mainClass, null)
+  assert.equal(p.maven.tomcatPortSource, 'plugin')
+  assert.equal(p.maven.hasApplicationProps, false)
+  assert.equal(p.maven.parentAggregator, null)
+  assert.deepEqual(p.maven.relatedModules.map(m => m.artifactId), [
+    'epoint-web-zwdt-qh-api',
+    'epoint-web-zwdt-qh-impl',
+    'epoint-web-zwdt-qh',
+  ])
+})
+
+test('discovers cross-directory F9 dependencies including BOM parent pom', async t => {
+  const workspace = await mkdtemp(join(tmpdir(), 'dsh-f9-cross-'))
+  t.after(() => rm(workspace, { recursive: true, force: true }))
+
+  const bomDir = join(workspace, '事项中心', 'epoint-zwfwbase-dependencies')
+  const warDir = join(workspace, '事项中心', 'epoint-zwfwbase-web')
+  const libDir = join(workspace, 'epoint-zwfw-nomanwindow')
+  await mkdir(bomDir, { recursive: true })
+  await mkdir(warDir, { recursive: true })
+  await mkdir(libDir, { recursive: true })
+
+  await writeFile(join(bomDir, 'pom.xml'),
+    '<project><groupId>com.epoint.zwfwbase</groupId><artifactId>epoint-zwfwbase-dependencies</artifactId><version>5.0</version><packaging>pom</packaging></project>')
+  await writeFile(join(libDir, 'pom.xml'),
+    '<project><groupId>com.epoint.zwfw</groupId><artifactId>epoint-zwfw-nomanwindow</artifactId><version>1.0</version></project>')
+  await writeFile(join(warDir, 'pom.xml'), [
+    '<project>',
+    '  <parent><groupId>com.epoint.zwfwbase</groupId><artifactId>epoint-zwfwbase-dependencies</artifactId><version>5.0</version></parent>',
+    '  <artifactId>epoint-zwfwbase-web</artifactId>',
+    '  <packaging>war</packaging>',
+    '  <properties><maven.tomcat.port>8081</maven.tomcat.port><maven.tomcat.path>/${project.artifactId}</maven.tomcat.path></properties>',
+    '  <dependencies><dependency><groupId>com.epoint.zwfw</groupId><artifactId>epoint-zwfw-nomanwindow</artifactId></dependency></dependencies>',
+    '  <build><plugins><plugin><groupId>org.apache.tomcat.maven</groupId><artifactId>tomcat7-maven-plugin</artifactId></plugin></plugins></build>',
+    '</project>',
+  ].join('\n'))
+
+  const [p] = await discoverProjects(workspace)
+  assert.equal(p.displayName, '事项中心 / epoint-zwfwbase-web')
+  assert.equal(p.port, 8081)
+  assert.deepEqual(p.maven.relatedModules.map(m => m.artifactId).sort(), [
+    'epoint-zwfw-nomanwindow',
+    'epoint-zwfwbase-dependencies',
+  ])
+})
+
+test('discovers generic Vite/Vue frontends with pm detection and respects container vs project grouping', async t => {
+  const container = await mkdtemp(join(tmpdir(), 'dsh-container-'))
+  t.after(() => rm(container, { recursive: true, force: true }))
+
+  // 容器根目录下的 1 个直接 WAR + 2 个多级项目 + 1 个无关独立前端
+  const rootWar = join(container, 'root-war')
+  await mkdir(rootWar, { recursive: true })
+  await writeFile(join(rootWar, 'pom.xml'),
+    '<project><artifactId>root-war</artifactId><packaging>war</packaging><properties><maven.tomcat.port>8050</maven.tomcat.port></properties><build><plugins><plugin><artifactId>tomcat7-maven-plugin</artifactId></plugin></plugins></build></project>')
+
+  const p953 = join(container, 'proj-a', 'epoint-web')
+  const feA = join(container, 'proj-a', 'custom-fe')
+  await mkdir(join(p953, 'src', 'main', 'resources'), { recursive: true })
+  await mkdir(feA, { recursive: true })
+  await writeFile(join(p953, 'build.gradle.kts'), 'epointWebPackaging {\n  packageProfile.set("local-dev")\n}\n')
+  await writeFile(join(p953, 'src', 'main', 'resources', 'application.properties'), 'server.port=8380\nserver.servlet.context-path=/epoint-web\n')
+  await writeFile(join(feA, 'package.json'), JSON.stringify({ name: 'custom-fe', scripts: { dev: 'vite' } }))
+  await writeFile(join(feA, 'vite.config.ts'), "const BACKEND_SERVER_URL = 'http://localhost:8380';\nexport default { server: { port: 5174 } }\n")
+  await writeFile(join(feA, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n')
+
+  const pYc = join(container, 'demo-suite', '事项中心', 'zwfw-web')
+  const feYc = join(container, 'demo-suite', '政务', 'h5-vue')
+  const modYc = join(container, 'demo-suite', 'shared-mod')
+  await mkdir(pYc, { recursive: true })
+  await mkdir(feYc, { recursive: true })
+  await mkdir(modYc, { recursive: true })
+  await writeFile(join(modYc, 'pom.xml'), '<project><groupId>com.ep</groupId><artifactId>shared-mod</artifactId><version>1.0</version></project>')
+  await writeFile(join(pYc, 'pom.xml'),
+    '<project><groupId>com.epoint.zwfw</groupId><artifactId>zwfw-web</artifactId><packaging>war</packaging><properties><maven.tomcat.port>8081</maven.tomcat.port></properties><dependencies><dependency><groupId>com.ep</groupId><artifactId>shared-mod</artifactId></dependency></dependencies><build><plugins><plugin><artifactId>tomcat7-maven-plugin</artifactId></plugin></plugins></build></project>')
+  await writeFile(join(feYc, 'package.json'), JSON.stringify({ name: 'h5-vue', scripts: { dev: 'vite --host 127.0.0.1 --port 5175 --strictPort' } }))
+  await writeFile(join(feYc, 'vite.config.js'), 'export default {}\n')
+  await writeFile(join(feYc, 'package-lock.json'), '{}')
+
+  // 无关纯前端 & 非 Web Node 项目在容器级扫描时应被过滤
+  const miscFe = join(container, 'knowledge', 'docs-web')
+  await mkdir(miscFe, { recursive: true })
+  await writeFile(join(miscFe, 'package.json'), JSON.stringify({ name: 'docs-web', scripts: { dev: 'vite' } }))
+  await writeFile(join(miscFe, 'vite.config.js'), 'export default {}\n')
+
+  const list = await discoverProjects(container)
+  assert.ok(list.some(p => p.framework === 'frontend' && p.name === 'custom-fe' && p.web?.packageManager === 'pnpm' && p.port === 5174))
+  assert.ok(list.some(p => p.framework === 'frontend' && p.name === 'h5-vue' && p.web?.packageManager === 'npm' && p.port === 5175))
+  assert.equal(list.some(p => p.name === 'docs-web'), false)
+
+  const containerGroup = computeFolderGroups(list, container)
+  assert.equal(containerGroup.isContainerRoot, true)
+  assert.equal(containerGroup.byDir.get(list.find(p => p.name === 'h5-vue').directory)?.groupName, 'demo-suite')
+  assert.equal(containerGroup.byDir.get(list.find(p => p.name === 'h5-vue').directory)?.subPath, '政务')
+
+  // 单独打开 demo-suite 时因为存在根共享模块 shared-mod，整体保留为单个 demo-suite 组
+  const ycList = await discoverProjects(join(container, 'demo-suite'))
+  const ycGroup = computeFolderGroups(ycList, join(container, 'demo-suite'))
+  assert.equal(ycGroup.isContainerRoot, false)
+  assert.equal(ycGroup.byDir.get(ycList.find(p => p.name === 'h5-vue').directory)?.groupName, 'demo-suite')
+
+  // 单独打开纯前端目录时能识别，非 Web 脚本则忽略
+  const standaloneFe = await inspectFrontendProject(miscFe)
+  assert.equal(standaloneFe?.framework, 'frontend')
+  const nonWeb = join(container, 'cli-tool')
+  await mkdir(nonWeb, { recursive: true })
+  await writeFile(join(nonWeb, 'package.json'), JSON.stringify({ name: 'cli', scripts: { dev: 'node index.js' } }))
+  assert.equal(await inspectFrontendProject(nonWeb), null)
+})
+
+test('ignores Vite/Vue frontends nested inside or alongside a pom.xml Maven project', async t => {
+  const ws = await mkdtemp(join(tmpdir(), 'dsh-fe-maven-'))
+  t.after(() => rm(ws, { recursive: true, force: true }))
+
+  const warDir = join(ws, 'zwbg-soa')
+  const nestedJarMod = join(ws, 'zwbg-soa-weknora')
+  const nestedH5 = join(nestedJarMod, 'h5-vue')
+  const selfPomFe = join(ws, 'epoint-wrxq-kiosk')
+  const realFe = join(ws, 'standalone-web')
+
+  await mkdir(warDir, { recursive: true })
+  await mkdir(nestedH5, { recursive: true })
+  await mkdir(selfPomFe, { recursive: true })
+  await mkdir(realFe, { recursive: true })
+
+  await writeFile(join(warDir, 'pom.xml'),
+    '<project><groupId>com.epoint.zwbg</groupId><artifactId>zwbg-soa</artifactId><packaging>war</packaging><properties><maven.tomcat.port>8089</maven.tomcat.port></properties><build><plugins><plugin><artifactId>tomcat7-maven-plugin</artifactId></plugin></plugins></build></project>')
+  await writeFile(join(nestedJarMod, 'pom.xml'), '<project><artifactId>zwbg-soa-weknora</artifactId><packaging>jar</packaging></project>')
+  await writeFile(join(nestedH5, 'package.json'), JSON.stringify({ name: 'h5-vue', scripts: { dev: 'vite' } }))
+  await writeFile(join(nestedH5, 'vite.config.js'), 'export default { server: { port: 5175 } }\n')
+
+  await writeFile(join(selfPomFe, 'pom.xml'), '<project><artifactId>epoint-wrxq-kiosk</artifactId><packaging>jar</packaging></project>')
+  await writeFile(join(selfPomFe, 'package.json'), JSON.stringify({ name: 'epoint-wrxq-kiosk', scripts: { dev: 'vite' } }))
+  await writeFile(join(selfPomFe, 'vite.config.js'), 'export default { server: { port: 5173 } }\n')
+
+  await writeFile(join(realFe, 'package.json'), JSON.stringify({ name: 'standalone-web', scripts: { dev: 'vite' } }))
+  await writeFile(join(realFe, 'vite.config.js'), 'export default { server: { port: 5174 } }\n')
+
+  assert.equal(await inspectFrontendProject(nestedH5), null)
+  assert.equal(await inspectFrontendProject(selfPomFe), null)
+  assert.equal((await inspectFrontendProject(realFe))?.framework, 'frontend')
+
+  const list = await discoverProjects(ws)
+  assert.deepEqual(list.map(p => p.name).sort(), ['standalone-web', 'zwbg-soa'])
+})
+
+test('detects sibling vue-web package manager instead of hardcoding pnpm and applies settings priority for F9', async t => {
+  const ws = await mkdtemp(join(tmpdir(), 'dsh-fe-pm-'))
+  t.after(() => rm(ws, { recursive: true, force: true }))
+
+  const f9Dir = join(ws, 'epoint-web')
+  const vueDir = join(ws, 'vue-web')
+  const globalJdk8 = join(ws, 'global-jdk8')
+  const localJdk8 = join(ws, 'local-jdk8')
+  const mvnDir = join(ws, 'maven')
+
+  await mkdir(join(f9Dir, 'src', 'main', 'resources'), { recursive: true })
+  await mkdir(vueDir, { recursive: true })
+  await mkdir(join(globalJdk8, 'bin'), { recursive: true })
+  await mkdir(join(localJdk8, 'bin'), { recursive: true })
+  await mkdir(join(mvnDir, 'bin'), { recursive: true })
+
+  await writeFile(join(globalJdk8, 'bin', 'java.exe'), '')
+  await writeFile(join(globalJdk8, 'release'), 'JAVA_VERSION="1.8.0_301"\n')
+  await writeFile(join(localJdk8, 'bin', 'java.exe'), '')
+  await writeFile(join(localJdk8, 'release'), 'JAVA_VERSION="1.8.0_401"\n')
+  await writeFile(join(mvnDir, 'bin', 'mvn.bat'), '@echo off\r\n')
+
+  await writeFile(join(f9Dir, 'pom.xml'),
+    '<project><artifactId>epoint-web</artifactId><packaging>war</packaging><build><plugins><plugin><artifactId>tomcat7-maven-plugin</artifactId></plugin></plugins></build></project>')
+  await writeFile(join(vueDir, 'package.json'), JSON.stringify({ name: 'vue-web', scripts: { dev: 'vite' } }))
+  await writeFile(join(vueDir, 'vite.config.ts'), 'export default { server: { port: 5178 } }\n')
+  await writeFile(join(vueDir, 'package-lock.json'), '{}')
+
+  const [pGlobal] = await discoverProjects(ws, {
+    settings: {
+      f9: {
+        javaHome: globalJdk8,
+        mavenBin: join(mvnDir, 'bin', 'mvn.bat'),
+      },
+    },
+  })
+  assert.equal(pGlobal.frontend?.packageManager, 'npm')
+  assert.ok(/npm/i.test(pGlobal.frontend?.launcher || ''))
+  assert.equal(pGlobal.maven.toolchain.javaHome, globalJdk8)
+  assert.equal(pGlobal.maven.toolchain.mavenBin, join(mvnDir, 'bin', 'mvn.bat'))
+
+  // 项目级 .devflow/local.json 优先级高于全局配置
+  await mkdir(join(ws, '.devflow'), { recursive: true })
+  await writeFile(join(ws, '.devflow', 'local.json'), JSON.stringify({ javaHome: localJdk8 }))
+  const [pLocal] = await discoverProjects(ws, {
+    settings: {
+      f9: {
+        javaHome: globalJdk8,
+        mavenBin: join(mvnDir, 'bin', 'mvn.bat'),
+      },
+    },
+  })
+  assert.equal(pLocal.maven.toolchain.javaHome, localJdk8)
+})
