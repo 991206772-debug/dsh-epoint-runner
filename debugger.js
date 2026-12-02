@@ -1,6 +1,7 @@
-import { spawn, spawnSync } from 'node:child_process'
+import { execFile, spawn, spawnSync } from 'node:child_process'
 import { access, readdir, readFile, realpath } from 'node:fs/promises'
 import { basename, isAbsolute, join, relative, sep, win32 } from 'node:path'
+import { promisify } from 'node:util'
 import {
   extractJavaHomeFromLauncher,
   inspectEffectiveEnvironment,
@@ -11,6 +12,7 @@ const MAX_SOURCE_FILES = 400
 const MAX_SOURCE_BYTES = 512 * 1024
 const CMD_TIMEOUT_MS = 6000
 const CONSOLE_LIMIT = 400
+const execFileAsync = promisify(execFile)
 
 async function pathExists(targetPath) {
   try {
@@ -469,8 +471,50 @@ function breakpointId(className, line) {
   return `${className}:${line}`
 }
 
+async function resolveBreakpointClass(project, bp, javapExe, execFileFn) {
+  if (!javapExe) return bp.className
+  const packageParts = bp.className.split('.')
+  const simpleName = packageParts.pop()
+  const outerFile = `${simpleName}.class`
+  const sourceFile = typeof bp.relativePath === 'string' ? win32.basename(bp.relativePath) : ''
+  const lineEntry = new RegExp(`^[ \\t]+line ${bp.line}:`, 'm')
+
+  const roots = await collectSourceRoots(project)
+  for (const { moduleName, moduleDir } of roots) {
+    if (bp.moduleName && bp.moduleName !== moduleName) continue
+    const classRoot = project.framework === 'f9'
+      ? join(moduleDir, 'target', 'classes')
+      : join(moduleDir, 'build', 'classes', 'java', 'main')
+    const classDir = join(classRoot, ...packageParts)
+    const entries = await readdir(classDir, { withFileTypes: true }).catch(() => [])
+    const files = entries.filter(entry => entry.isFile()).map(entry => entry.name)
+    const nestedFiles = files.filter(name => name.startsWith(`${simpleName}$`) && name.endsWith('.class'))
+    if (!files.includes(outerFile) || !nestedFiles.length) continue
+
+    // An anonymous or nested class can own a line in the enclosing Java file.
+    const classFiles = [outerFile, ...nestedFiles.sort()]
+    const args = ['-J-Duser.language=en', '-l', '-p', '-sysinfo', ...classFiles.map(name => join(classDir, name))]
+    const result = await execFileFn(javapExe, args, {
+      windowsHide: true,
+      timeout: CMD_TIMEOUT_MS,
+      env: { ...process.env, JAVA_TOOL_OPTIONS: '', JDK_JAVA_OPTIONS: '', _JAVA_OPTIONS: '' },
+    }).catch(() => null)
+    if (!result) continue
+
+    const classOutputs = result.stdout.split(/^Classfile [^\r\n]*\r?$/m).slice(1)
+    if (classOutputs.length !== classFiles.length) continue
+    const owner = classOutputs.findIndex(output => {
+      const compiledFrom = output.match(/^\s*Compiled from "([^"\r\n]+)"/m)?.[1]
+      return (!sourceFile || !compiledFrom || sourceFile === compiledFrom) && lineEntry.test(output)
+    })
+    if (owner >= 0) return [...packageParts, basename(classFiles[owner], '.class')].join('.')
+  }
+  return bp.className
+}
+
 export function createDebuggerManager({
   spawnProcess = (cmd, args, opts) => spawn(cmd, args, opts),
+  execFileFn = execFileAsync,
   execSyncFn = defaultRunExec,
   getEnvironment = null,
 } = {}) {
@@ -497,9 +541,11 @@ export function createDebuggerManager({
         lastThreadDump: null,
         error: '',
         proc: null,
+        javapExe: '',
         queue: Promise.resolve(),
         pendingWaiter: null,
-        buffer: '',
+        pendingPause: null,
+        stdoutRemainder: '',
       }
       sessions.set(directory, session)
     }
@@ -543,7 +589,7 @@ export function createDebuggerManager({
       frames: session.frames,
       locals: session.locals,
       localsWarning: session.localsWarning,
-      breakpoints: [...session.breakpoints.values()],
+      breakpoints: [...session.breakpoints.values()].map(({ targetClassName, ...bp }) => bp),
       consoleLines: session.consoleLines.slice(),
       lastThreadDump: session.lastThreadDump,
       error: session.error,
@@ -607,37 +653,27 @@ export function createDebuggerManager({
     return job
   }
 
-  function inspectBreakpointsFromOutput(session, output) {
-    for (const rawLine of String(output || '').split(/\r?\n/)) {
-      const line = rawLine.trim()
-      const setMatch = line.match(/^(?:Set|Set deferred)\s+breakpoint\s+([^:\s]+):(\d+)/)
-      if (setMatch) {
-        const bp = session.breakpoints.get(breakpointId(setMatch[1], Number(setMatch[2])))
-        if (bp) {
-          bp.verified = true
-          bp.deferred = false
-          bp.error = ''
-        }
-        continue
-      }
-      const deferMatch = line.match(/^Deferring breakpoint\s+([^:\s]+):(\d+)/)
-      if (deferMatch) {
-        const bp = session.breakpoints.get(breakpointId(deferMatch[1], Number(deferMatch[2])))
-        if (bp) {
-          bp.verified = false
-          bp.deferred = true
-          bp.error = ''
-        }
-        continue
-      }
-      const errMatch = line.match(/^(?:Unable to set|Invalid line number|No code at line|Not found).*?([^:\s]+):(\d+)/i)
-      if (errMatch) {
-        const bp = session.breakpoints.get(breakpointId(errMatch[1], Number(errMatch[2])))
-        if (bp) {
-          bp.verified = false
-          bp.error = line
-        }
-      }
+  function findBreakpointForTarget(session, className, line) {
+    return [...session.breakpoints.values()].find(bp => bp.targetClassName === className && bp.line === Number(line))
+  }
+
+  function inspectBreakpointLine(session, line) {
+    const status = line.match(/^(Set(?: deferred)?|Deferring)\s+breakpoint\s+([^:\s]+):(\d+)/)
+    if (status) {
+      const bp = findBreakpointForTarget(session, status[2], status[3])
+      if (!bp) return
+      bp.deferred = status[1] === 'Deferring'
+      bp.verified = !bp.deferred
+      bp.error = ''
+      return
+    }
+    const error = line.match(/^(?:Unable to set|Invalid line number|No code at line|Not found).*?([^:\s]+):(\d+)/i)
+    if (error) {
+      const bp = findBreakpointForTarget(session, error[1], error[2])
+      if (!bp) return
+      bp.verified = false
+      bp.deferred = false
+      bp.error = line
     }
   }
 
@@ -667,45 +703,60 @@ export function createDebuggerManager({
   }
 
   function handleAsyncStream(session, chunk) {
-    inspectBreakpointsFromOutput(session, chunk)
-    let hitDetected = null
+    const lines = (session.stdoutRemainder + chunk).split(/\r?\n/)
+    const tail = lines.pop()
+    const hasPrompt = PROMPT_TAIL_RE.test(tail)
+    session.stdoutRemainder = hasPrompt ? '' : tail
     let appExited = false
 
-    for (const line of String(chunk || '').split(/\r?\n/)) {
+    for (const line of lines) {
       const clean = line.replace(/^(?:[^\r\n>\[\]]+\[\d+\]|>)\s*/, '').trim()
+      inspectBreakpointLine(session, clean)
       const hit = parseHitOrStepEvent(clean)
-      if (hit) hitDetected = hit
+      if (hit) session.pendingPause = hit
       if (/^The application exited\b|^VM Disconnected\b/i.test(clean)) appExited = true
-    }
-
-    if (hitDetected) {
-      session.paused = true
-      session.thread = hitDetected.thread
-      session.location = {
-        kind: hitDetected.kind,
-        className: hitDetected.className,
-        method: hitDetected.method,
-        line: hitDetected.line,
-        sourceFile: null,
-      }
-      void refreshPausedContext(session)
     }
 
     if (appExited) {
       session.connected = false
       session.attaching = false
       session.paused = false
+      session.pendingPause = null
       session.location = null
       session.frames = []
       session.locals = []
+    } else if (hasPrompt && session.pendingPause) {
+      // jdb can write a hit and its prompt separately. Wait before issuing where/locals.
+      const hit = session.pendingPause
+      session.pendingPause = null
+      session.paused = true
+      session.thread = hit.thread
+      session.location = {
+        kind: hit.kind,
+        className: hit.className,
+        method: hit.method,
+        line: hit.line,
+        sourceFile: null,
+      }
+      void refreshPausedContext(session)
     }
   }
 
   async function applyBreakpointOnJdb(session, bp) {
-    const out = await sendCommand(session, `stop at ${bp.className}:${bp.line}`)
-    inspectBreakpointsFromOutput(session, out)
+    const proc = session.proc
+    const targetClassName = await resolveBreakpointClass(session.project, bp, session.javapExe, execFileFn)
+    if (!session.connected || session.proc !== proc || session.breakpoints.get(bp.id) !== bp) return
+    Object.assign(bp, { targetClassName, verified: false, deferred: false, error: '' })
+
+    const out = await sendCommand(session, `stop at ${targetClassName}:${bp.line}`)
     if (!bp.verified && !bp.deferred && !bp.error && /Unable|Invalid|No code|cannot/i.test(out)) {
       bp.error = out.trim().split(/\r?\n/)[0] || '断点设置失败'
+    }
+  }
+
+  async function clearBreakpointOnJdb(session, bp) {
+    if (session.connected && bp.targetClassName) {
+      await sendCommand(session, `clear ${bp.targetClassName}:${bp.line}`).catch(() => {})
     }
   }
 
@@ -729,6 +780,8 @@ export function createDebuggerManager({
     if (!tools.jdbExe) {
       throw new Error('未找到对应 JDK 的 jdb.exe，请在「环境配置」中维护 JDK 目录')
     }
+    const javapExe = win32.join(tools.javaHome, 'bin', 'javap.exe')
+    session.javapExe = await pathExists(javapExe) ? javapExe : ''
 
     session.attaching = true
     session.connected = false
@@ -741,6 +794,8 @@ export function createDebuggerManager({
     session.locals = []
     session.localsWarning = ''
     session.consoleLines = []
+    session.pendingPause = null
+    session.stdoutRemainder = ''
     session.queue = Promise.resolve()
 
     const proc = spawnProcess(tools.jdbExe, [
@@ -789,6 +844,7 @@ export function createDebuggerManager({
             clearTimeout(timer)
             session.attaching = false
             session.connected = true
+            session.stdoutRemainder = ''
             resolve()
             return
           }
@@ -838,7 +894,7 @@ export function createDebuggerManager({
       })
     })
 
-    for (const bp of session.breakpoints.values()) {
+    for (const bp of [...session.breakpoints.values()]) {
       await applyBreakpointOnJdb(session, bp)
     }
 
@@ -870,6 +926,7 @@ export function createDebuggerManager({
     session.connected = false
     session.attaching = false
     session.paused = false
+    session.pendingPause = null
     session.thread = ''
     session.location = null
     session.frames = []
@@ -877,6 +934,7 @@ export function createDebuggerManager({
     session.localsWarning = ''
     if (session.pendingWaiter) session.pendingWaiter.abort('调试器已断开')
     for (const bp of session.breakpoints.values()) {
+      bp.targetClassName = ''
       bp.verified = false
       bp.deferred = false
       bp.error = ''
@@ -903,6 +961,7 @@ export function createDebuggerManager({
       line: lineNum,
       relativePath,
       moduleName,
+      targetClassName: '',
       verified: false,
       deferred: false,
       error: '',
@@ -922,9 +981,7 @@ export function createDebuggerManager({
     const bp = session.breakpoints.get(key)
     if (!bp) return formatState(session)
     session.breakpoints.delete(key)
-    if (session.connected) {
-      await sendCommand(session, `clear ${bp.className}:${bp.line}`).catch(() => {})
-    }
+    await clearBreakpointOnJdb(session, bp)
     return formatState(session)
   }
 
@@ -933,10 +990,8 @@ export function createDebuggerManager({
     session.project = project
     const list = [...session.breakpoints.values()]
     session.breakpoints.clear()
-    if (session.connected) {
-      for (const bp of list) {
-        await sendCommand(session, `clear ${bp.className}:${bp.line}`).catch(() => {})
-      }
+    for (const bp of list) {
+      await clearBreakpointOnJdb(session, bp)
     }
     return formatState(session)
   }

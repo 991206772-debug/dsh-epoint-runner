@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { EventEmitter } from 'node:events'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import test from 'node:test'
 import {
@@ -220,7 +220,8 @@ test('debugger manager handles preset breakpoints, attach, hit pause, where/loca
             const expr = cmd.slice('print '.length)
             proc.stdout.write(` ${expr} = 99\nhttp-exec-1[1] `)
           } else if (cmd === 'next') {
-            proc.stdout.write('http-exec-1[1] \nStep completed: "thread=http-exec-1", com.demo.OrderAction.save(), line=5 bci=4\nhttp-exec-1[1] ')
+            proc.stdout.write('http-exec-1[1] \nStep completed: ')
+            proc.stdout.write('"thread=http-exec-1", com.demo.OrderAction.save(), line=5 bci=4\nhttp-exec-1[1] ')
           } else if (cmd === 'cont') {
             proc.stdout.write('> ')
           } else if (cmd === 'exit') {
@@ -255,7 +256,11 @@ test('debugger manager handles preset breakpoints, attach, hit pause, where/loca
   assert.equal(st2.breakpoints[0].verified, true)
 
   // 3. 模拟命中断点，验证自动拉取 where & locals + 源码定位
-  spawned[0].proc.stdout.write('Breakpoint hit: "thread=http-exec-1", com.demo.OrderAction.save(), line=4 bci=0\nhttp-exec-1[1] ')
+  spawned[0].proc.stdout.write('\r\nBreakpoint hit: ')
+  spawned[0].proc.stdout.write('"thread=http-exec-1", com.demo.OrderAction.save(), line=4 bci=0\r\n')
+  await new Promise(resolve => setImmediate(resolve))
+  assert.ok(!sentCommands.includes('where'), 'wait for the breakpoint prompt before requesting the stack')
+  spawned[0].proc.stdout.write('http-exec-1[1] ')
   await tick(60)
   const st3 = mgr.state(projDir)
   assert.equal(st3.paused, true)
@@ -285,6 +290,113 @@ test('debugger manager handles preset breakpoints, attach, hit pause, where/loca
   assert.ok(contIdx >= 0 && exitIdx > contIdx)
 
   await mgr.dispose()
+})
+
+test('debugger binds a source line to its anonymous class and clears that same JVM breakpoint', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh nested breakpoint '))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const jdkDir = join(root, 'jdk')
+  const app = join(root, 'web')
+  const action = join(root, 'action')
+  const javaDir = join(action, 'src', 'main', 'java', 'com', 'demo')
+  const classes = join(action, 'target', 'classes', 'com', 'demo')
+  await mkdir(app)
+  await mkdir(join(jdkDir, 'bin'), { recursive: true })
+  await mkdir(javaDir, { recursive: true })
+  await mkdir(classes, { recursive: true })
+  await writeFile(join(jdkDir, 'bin', 'jdb.exe'), '')
+  await writeFile(join(jdkDir, 'bin', 'javap.exe'), '')
+  await writeFile(join(javaDir, 'OrderAction.java'), [
+    'package com.demo;',
+    'public class OrderAction {',
+    '  void save() {',
+    '    Runnable first = new Runnable() {',
+    '      public void run() {',
+    '        System.out.println(1);',
+    '      }',
+    '    };',
+    '    Runnable second = new Runnable() {',
+    '      public void run() {',
+    '        System.out.println(2);',
+    '      }',
+    '    };',
+    '    first.run();',
+    '    second.run();',
+    '  }',
+    '}',
+  ].join('\n'))
+  const lineTables = {
+    'OrderAction.class': [4, 9, 14, 15, 16],
+    'OrderAction$1.class': [4, 6, 7],
+    'OrderAction$2.class': [9, 11, 12],
+  }
+  await Promise.all(Object.keys(lineTables).map(name => writeFile(join(classes, name), '')))
+  const project = {
+    framework: 'f9',
+    directory: app,
+    name: 'web',
+    maven: { toolchain: { javaHome: jdkDir }, relatedModules: [{ name: 'action', directory: action }] },
+  }
+  const commands = []
+  const jdb = new EventEmitter()
+  jdb.stdin = new PassThrough()
+  jdb.stdout = new PassThrough()
+  jdb.stderr = new PassThrough()
+  jdb.kill = () => jdb.emit('exit', 0)
+  let loaded = false
+  jdb.stdin.on('data', data => {
+    const command = data.toString().trim()
+    commands.push(command)
+    if (command === 'stop at com.demo.OrderAction:11') {
+      jdb.stdout.write('Unable to set breakpoint com.demo.OrderAction:11 : No code at line 11 in com.demo.OrderAction\n> ')
+    } else if (command === 'stop at com.demo.OrderAction$2:11' && !loaded) {
+      jdb.stdout.write('Deferring breakpoint com.demo.OrderAction$2:11.\nIt will be set after the class is loaded.\n> ')
+    } else if (command.startsWith('stop at ')) {
+      jdb.stdout.write(`Set breakpoint ${command.slice(8)}\n> `)
+    } else if (command.startsWith('clear ')) {
+      jdb.stdout.write(`Removed: breakpoint ${command.slice(6)}\n> `)
+    }
+  })
+  const mgr = createDebuggerManager({
+    spawnProcess() {
+      setImmediate(() => jdb.stdout.write('Initializing jdb ...\n> '))
+      return jdb
+    },
+    async execFileFn(exe, args) {
+      assert.equal(exe, join(jdkDir, 'bin', 'javap.exe'))
+      const outputs = args.filter(arg => arg.endsWith('.class')).map(file => [
+        `Classfile ${file}`,
+        '  Compiled from "OrderAction.java"',
+        '    LineNumberTable:',
+        ...lineTables[basename(file)].map(line => `      line ${line}: 0`),
+      ].join('\n'))
+      return { stdout: outputs.join('\r\n') }
+    },
+  })
+  t.after(() => mgr.dispose())
+
+  const src = await readSourceFile(project, 'action', 'com/demo/OrderAction.java')
+  const breakpoint = { className: src.fqcn, relativePath: src.relativePath, moduleName: src.moduleName, line: 11 }
+  await mgr.setBreakpoint(project, breakpoint)
+  const attached = await mgr.attach(project)
+  assert.equal(attached.connected, true)
+  assert.equal(attached.breakpoints[0].deferred, true, JSON.stringify(attached.breakpoints[0]))
+  assert.equal(attached.breakpoints[0].id, 'com.demo.OrderAction:11')
+  assert.ok(commands.includes('stop at com.demo.OrderAction$2:11'))
+
+  loaded = true
+  jdb.stdout.write('Set deferred breakpoint com.demo.Order')
+  jdb.stdout.write('Action$2:11\r\n')
+  assert.equal(mgr.state(app).breakpoints[0].verified, true)
+  await mgr.removeBreakpoint(project, { id: attached.breakpoints[0].id })
+  assert.equal(commands.at(-1), 'clear com.demo.OrderAction$2:11')
+
+  const inner = await mgr.setBreakpoint(project, breakpoint)
+  assert.equal(inner.breakpoints[0].verified, true)
+  await mgr.setBreakpoint(project, { ...breakpoint, line: 9 })
+  assert.equal(commands.at(-1), 'stop at com.demo.OrderAction:9')
+  await mgr.clearBreakpoints(project)
+  assert.deepEqual(commands.slice(-2), ['clear com.demo.OrderAction$2:11', 'clear com.demo.OrderAction:9'])
 })
 
 test('listSourceTree skips empty modules for initialModule and groups packages lazily by module', async t => {
