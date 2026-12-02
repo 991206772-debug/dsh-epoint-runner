@@ -3,9 +3,11 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useEffect, useMemo, useRef, useState } = React
+    const { useEffect, useMemo, useRef, useState, useSyncExternalStore } = React
     const API = '/api/f10-runner'
     const PREFS_KEY = 'f10_runner_prefs_v1'
+    const UPDATE_POLL_MS = 15 * 60 * 1000
+    const UPDATE_SNOOZE_MS = 24 * 60 * 60 * 1000
 
     const states = {
       idle: '尚未启动',
@@ -171,6 +173,11 @@ window.__ModuleLoader__.load({
       '.f10-link:hover{text-decoration:underline}',
       '.f10-notice{padding:7px 10px;border-radius:6px;border:1px solid color-mix(in srgb,var(--f10-warn) 38%,transparent);background:color-mix(in srgb,var(--f10-warn) 10%,var(--f10-surface));color:color-mix(in srgb,var(--f10-warn) 68%,var(--f10-ink));font-size:12px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;overflow-wrap:anywhere}',
       '.f10-notice--info{border-color:color-mix(in srgb,var(--f10-accent) 32%,transparent);background:color-mix(in srgb,var(--f10-accent) 8%,var(--f10-surface));color:var(--f10-faint)}',
+      '.f10-update-notice{flex:none;margin:8px 12px 0}',
+      '.f10-update-notice strong{color:var(--f10-ink);margin-right:8px}',
+      '.f10-update-actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap}',
+      '.f10-sidebar-icon{position:relative;display:inline-flex;font:600 10px Consolas,monospace}',
+      '.f10-sidebar-update-dot{position:absolute;top:-3px;right:-5px;width:6px;height:6px;border-radius:50%;background:var(--dsw-alias-state-error-primary,#d94a4a)}',
       '.f10-notice--error{border-color:color-mix(in srgb,var(--f10-bad) 42%,transparent);background:color-mix(in srgb,var(--f10-bad) 10%,var(--f10-surface));color:var(--f10-log-err)}',
       '.f10-notice--ok{border-color:color-mix(in srgb,var(--f10-ok) 40%,transparent);background:color-mix(in srgb,var(--f10-ok) 10%,var(--f10-surface));color:color-mix(in srgb,var(--f10-ok) 75%,var(--f10-ink))}',
       '.f10-tabs{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:0 16px;border-bottom:1px solid var(--f10-line);background:var(--f10-raised);flex:0 0 auto}',
@@ -355,6 +362,57 @@ window.__ModuleLoader__.load({
       return body
     }
 
+    function createUpdateStore() {
+      let update = null
+      let snooze = readPrefs().updateSnooze
+      const listeners = new Set()
+      const notify = () => listeners.forEach(listener => listener())
+      return {
+        subscribe(listener) {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        snapshot() {
+          return update && snooze?.version === update.latestVersion && snooze.until > Date.now() ? null : update
+        },
+        async refresh(signal) {
+          try {
+            const result = await json('/update', { signal })
+            if (signal.aborted) return
+            update = result?.update || null
+            notify()
+          } catch {
+            // Update checks are independent of the running projects.
+          }
+        },
+        dismiss(version) {
+          snooze = { version, until: Date.now() + UPDATE_SNOOZE_MS }
+          writePrefs({ updateSnooze: snooze })
+          notify()
+        },
+      }
+    }
+
+    function SidebarIcon({ updates }) {
+      const update = useSyncExternalStore(updates.subscribe, updates.snapshot)
+      return h('span', { className: 'f10-sidebar-icon', title: update ? `Epoint 运行有新版 v${update.latestVersion}` : undefined },
+        h('span', { 'aria-hidden': true }, 'EP'),
+        update ? h('span', { className: 'f10-sidebar-update-dot', 'aria-hidden': true }) : null)
+    }
+
+    function UpdateNotice({ updates, hasRunningProjects }) {
+      const update = useSyncExternalStore(updates.subscribe, updates.snapshot)
+      if (!update) return null
+      return h('div', { className: 'f10-notice f10-notice--info f10-update-notice' },
+        h('div', { role: 'status' },
+          h('strong', null, `有新版 v${update.latestVersion}`), `当前 v${update.currentVersion}`,
+          hasRunningProjects ? h('div', null, '有工程正在运行，请先停止再更新。') : null),
+        h('div', { className: 'f10-update-actions' },
+          h('a', { className: 'f10-btn f10-btn--sm', href: update.releaseUrl, target: '_blank', rel: 'noopener noreferrer' },
+            icon('external'), '查看更新与安装'),
+          h('button', { type: 'button', className: 'f10-btn f10-btn--sm', onClick: () => updates.dismiss(update.latestVersion) }, '稍后')))
+    }
+
     function isError(line) {
       return /\b(?:ERROR|FATAL|SEVERE|BUILD FAILED|BUILD FAILURE)\b|^Caused by:|\b\w+(?:Exception|Error):/i.test(line)
     }
@@ -537,7 +595,7 @@ window.__ModuleLoader__.load({
       }
     }
 
-    function Panel({ sessionId = '' }) {
+    function Panel({ sessionId = '', updates }) {
       const initialPrefs = useMemo(() => (sessionId ? {} : readPrefs()), [sessionId])
       const [darkTheme, setDarkTheme] = useState(() => prefersDarkTheme(null))
       const [data, setData] = useState(null)
@@ -3911,6 +3969,7 @@ window.__ModuleLoader__.load({
       },
         toastNode,
         modalNode,
+        h(UpdateNotice, { updates, hasRunningProjects: activeRuns.length > 0 }),
         h('div', { className: 'f10-shell' + (visibleSidebar ? '' : ' f10-shell--single') },
           visibleSidebar ? sidebar : null,
           mainContent))
@@ -3924,18 +3983,30 @@ window.__ModuleLoader__.load({
         document.head.appendChild(style)
         ctx.effect(() => () => style.remove())
 
+        const updates = createUpdateStore()
+        ctx.effect(() => {
+          const controller = new AbortController()
+          const refresh = () => { void updates.refresh(controller.signal) }
+          refresh()
+          const timer = setInterval(refresh, UPDATE_POLL_MS)
+          return () => {
+            controller.abort()
+            clearInterval(timer)
+          }
+        })
+
         ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
           name: 'sidebar.panellist', id: 'f10-runner', order: 45, label: () => 'Epoint 运行',
-        }, () => h('span', { 'aria-hidden': true, style: { font: '600 10px Consolas, monospace' } }, 'EP')))
+        }, () => h(SidebarIcon, { updates })))
         ctx.slots.inject('main', () => ctx.slots.register({
           name: 'main', key: 'f10-runner',
-        }, () => h(Panel)))
+        }, () => h(Panel, { updates })))
 
         ctx.slots.inject('conversation.view', () => ctx.slots.register({
           name: 'conversation.view', id: 'f10-runner', order: 45, label: () => 'Epoint 运行',
         }, props => {
           const sessionId = props?.sessionId || props?.scope?.sessionId || ''
-          return h(Panel, { key: sessionId, sessionId })
+          return h(Panel, { key: sessionId, sessionId, updates })
         }))
       },
     }

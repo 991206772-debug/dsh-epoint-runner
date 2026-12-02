@@ -12,6 +12,7 @@ import {
 import { computeFolderGroups, discoverProjects, inspectProject } from './project.js'
 import { createRunner } from './runner.js'
 import { createSettingsStore } from './settings.js'
+import { createUpdateChecker } from './update.js'
 import {
   createDebuggerManager,
   findSourceForLocation,
@@ -59,6 +60,7 @@ export function apply(ctx, options = {}) {
     getEnvironment,
   })
   const debuggerManager = createDebuggerManager({ getEnvironment })
+  const getUpdate = createUpdateChecker({ fetchFn: options.fetchRelease })
   let folderStoreCache = null
 
   ctx.effect(() => () => {
@@ -437,6 +439,8 @@ export function apply(ctx, options = {}) {
       },
     }))
   }
+
+  route('/update', 'GET', async () => json({ update: await getUpdate() }))
 
   route('/settings', ['GET', 'POST'], async request => {
     if (request.method === 'GET') {
