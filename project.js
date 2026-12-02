@@ -2,6 +2,7 @@ import { access, readdir, readFile, realpath } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path'
 import { parseProperties, readViteBackendUrl, summarizeJdbcUrl } from './config.js'
 import {
+  detectJrebelAgent,
   inspectEffectiveEnvironment,
   inspectJavaHome,
   pathExists as fileOrDirExists,
@@ -235,27 +236,12 @@ export async function detectF9Toolchain(projectDir, workspaceRoot = '', envConte
   const f9Cfg = resolvedEnv.settings?.f9 || {}
   const f9Eff = resolvedEnv.effective?.f9 || {}
 
-  let javaHome = ''
-  for (const candidate of [localJson?.javaHome, process.env.F9_JAVA_HOME].filter(Boolean)) {
-    const info = await inspectJavaHome(candidate, { runVersionProbe: false })
-    if (info.valid && (info.major === null || info.major === 8)) {
-      javaHome = candidate
-      break
-    }
-  }
-  if (!javaHome) javaHome = f9Eff.javaHome || ''
-
-  let mavenBin = ''
-  for (const candidate of [localJson?.mavenBin, process.env.F9_MAVEN_BIN].filter(Boolean)) {
-    if (await fileOrDirExists(candidate)) {
-      mavenBin = candidate
-      break
-    }
-  }
-  if (!mavenBin) mavenBin = f9Eff.mavenBin || ''
+  const localJava = await inspectJavaHome(localJson?.javaHome, { runVersionProbe: false })
+  const javaHome = localJava.valid && (localJava.major === null || localJava.major === 8) ? localJava.path : f9Eff.javaHome || ''
+  const mavenBin = await fileOrDirExists(localJson?.mavenBin) ? localJson.mavenBin : f9Eff.mavenBin || ''
 
   let mavenSettings = ''
-  for (const candidate of [localJson?.mavenSettings, process.env.F9_MAVEN_SETTINGS, f9Cfg.mavenSettings].filter(Boolean)) {
+  for (const candidate of [localJson?.mavenSettings, f9Cfg.mavenSettings, process.env.F9_MAVEN_SETTINGS].filter(Boolean)) {
     if (await fileOrDirExists(candidate)) {
       mavenSettings = candidate
       break
@@ -268,14 +254,10 @@ export async function detectF9Toolchain(projectDir, workspaceRoot = '', envConte
   }
   if (!detectedSettings) detectedSettings = f9Eff.mavenSettings || ''
 
-  let jrebelJar = null
-  if (f9Cfg.jrebelJar) {
-    jrebelJar = f9Eff.jrebelJar || null
-  } else if (process.env.JREBEL_JAR && await fileOrDirExists(process.env.JREBEL_JAR)) {
-    jrebelJar = process.env.JREBEL_JAR
-  } else {
-    jrebelJar = f9Eff.jrebelJar || null
-  }
+  const sameTools = javaHome === f9Eff.javaHome && mavenBin === f9Eff.mavenBin
+  const jrebelJar = (f9Cfg.jrebelJar || sameTools
+    ? f9Eff.jrebelJar
+    : await detectJrebelAgent({ javaHome, mavenBin })) || null
 
   return {
     javaHome,

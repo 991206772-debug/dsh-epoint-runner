@@ -3447,7 +3447,7 @@ window.__ModuleLoader__.load({
                     h('option', { value: '0' }, '0（禁用）'),
                     h('option', { value: '' }, '未设置'))) : null,
                     !cfgIsF9 ? field('JAR 监听目录 (jarhotload.watch.path)', h('input', {
-                      type: 'text', value: configDraft.frame.jarHotloadWatchPath ?? '', placeholder: 'D:\\hotload\\jars',
+                      type: 'text', value: configDraft.frame.jarHotloadWatchPath ?? '', placeholder: '填写用于热部署的 JAR 目录',
                       onChange: event => updateDraft('frame', 'jarHotloadWatchPath', event.target.value),
                     })) : null,
                     field('SOA 服务端开关 (enableSoaFlag)', h('select', {
@@ -3494,10 +3494,10 @@ window.__ModuleLoader__.load({
                       type: 'number', min: 1, max: 65535, value: debugPortInput,
                       onChange: event => { setDebugPortInput(event.target.value); setConfigDirty(true) },
                     })),
-                    field('JRebel Agent (jrebel.jar)', h('input', {
+                    field('JRebel Agent 文件', h('input', {
                       type: 'text',
                       value: jrebelJarInput,
-                      placeholder: configDraft.maven?.toolchain?.jrebelJar || '未检测到 jrebel.jar（可选填写）',
+                      placeholder: configDraft.maven?.toolchain?.jrebelJar || '可填写匹配 JDK 的 DLL 或发行包中的 jrebel.jar',
                       onChange: event => { setJrebelJarInput(event.target.value); setConfigDirty(true) },
                     }))),
                   h('label', { className: 'f10-toggle', style: { marginTop: '2px', color: 'var(--f10-ink)' } },
@@ -3581,7 +3581,7 @@ window.__ModuleLoader__.load({
             field('本地项目文件夹绝对路径', h('input', {
               type: 'text',
               value: addPathInput,
-              placeholder: '例如 D:\\eclipse-workspace\\demo-suite 或 D:\\work\\my-project',
+              placeholder: '填写项目文件夹的完整路径',
               onChange: event => { setAddPathInput(event.target.value); setModalError('') },
               onKeyDown: event => { if (event.key === 'Enter') void addFolder() },
             }), true),
@@ -3782,8 +3782,8 @@ window.__ModuleLoader__.load({
               h('span', { className: 'f10-cfg-title' }, 'F10 运行与调试环境（Gradle / JDK 21）'),
               h('span', { className: 'f10-cfg-sub' }, '不注入 JAVA_HOME')),
             h('div', { className: 'f10-form-grid' },
-              renderEnvField('f10', 'gradleLauncher', 'Gradle 启动脚本 / 命令', '例如 D:\\Develop\\gradle21.cmd 或 gradle.bat', { required: true }),
-              renderEnvField('f10', 'javaHome', 'JDK 21 目录（仅用于内置 jdb / jstack 调试，不会误抓 JDK 8）', '例如 D:\\Develop\\Java\\jdk-21.0.11_10', { required: false }))),
+              renderEnvField('f10', 'gradleLauncher', 'Gradle 启动脚本 / 命令', '填写脚本路径或 PATH 中的 Gradle 命令', { required: true }),
+              renderEnvField('f10', 'javaHome', 'JDK 21 目录（用于内置 jdb / jstack 调试）', '填写包含 bin\\java.exe 的 JDK 21 目录', { required: false }))),
           },
           {
             id: 'f9',
@@ -3796,10 +3796,10 @@ window.__ModuleLoader__.load({
               h('span', { className: 'f10-cfg-title' }, 'F9 运行环境（JDK 8 / Maven / JRebel）'),
               h('span', { className: 'f10-cfg-sub' }, '单项目可在「项目配置」单独覆写')),
             h('div', { className: 'f10-form-grid' },
-              renderEnvField('f9', 'javaHome', 'JDK 8 目录 (JAVA_HOME)', '例如 D:\\eclipse4.9\\jdk1.8.0_60', { required: true }),
-              renderEnvField('f9', 'mavenBin', 'Maven 可执行文件 (mvn.bat / mvn.cmd)', '例如 D:\\eclipse4.9\\apache-maven-3.2.5\\bin\\mvn.bat', { required: true }),
+              renderEnvField('f9', 'javaHome', 'JDK 8 目录 (JAVA_HOME)', '填写包含 bin\\java.exe 的 JDK 8 目录', { required: true }),
+              renderEnvField('f9', 'mavenBin', 'Maven 可执行文件 (mvn.bat / mvn.cmd)', '填写脚本路径或 PATH 中的 Maven 命令', { required: true }),
               renderEnvField('f9', 'mavenSettings', '全局 Maven settings.xml（可选）', '留空自动使用 Maven conf/settings.xml', { required: false }),
-              renderEnvField('f9', 'jrebelJar', 'JRebel Agent (jrebel.jar，可选)', '留空仅在探测到时启用', { required: false }))),
+              renderEnvField('f9', 'jrebelJar', 'JRebel Agent 文件（可选）', '填写匹配 JDK 的 DLL 或发行包中的 jrebel.jar', { required: false }))),
           },
           {
             id: 'frontend',

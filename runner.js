@@ -4,9 +4,12 @@ import { createConnection, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { basename, join, win32 } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
-import { inspectEffectiveEnvironment } from './settings.js'
+import { detectJrebelAgent, inspectEffectiveEnvironment } from './settings.js'
+import { javaArchitecture, resolveJrebelJvmOption } from './jrebel.js'
 
-export const LAUNCHER = 'D:\\Develop\\gradle21.cmd'
+export { resolveJrebelJvmOption } from './jrebel.js'
+
+export const LAUNCHER = 'gradle.bat'
 export const PNPM_LAUNCHER = 'pnpm.cmd'
 export const DEFAULT_DEBUG_PORT = 5005
 export const DEFAULT_FRONTEND_PORT = 5173
@@ -81,9 +84,9 @@ function validPort(value, label) {
 }
 
 function cmdPrefix() {
-  const systemDirectory = win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32')
-  const command = win32.join(systemDirectory, 'cmd.exe')
-  const codePage = win32.join(systemDirectory, 'chcp.com')
+  const windowsDirectory = process.env.SystemRoot || process.env.WINDIR
+  const command = windowsDirectory ? win32.join(windowsDirectory, 'System32', 'cmd.exe') : 'cmd.exe'
+  const codePage = windowsDirectory ? win32.join(windowsDirectory, 'System32', 'chcp.com') : 'chcp.com'
   // Set UTF-8 code page in the spawned console before starting child processes.
   return [command, '/d', '/v:off', '/c', codePage, '65001', '>nul', '&&']
 }
@@ -165,6 +168,22 @@ export function buildMavenArguments({
   return argv
 }
 
+function jvmArguments(value, javaEnvironment = false) {
+  const pattern = javaEnvironment ? /(?:[^\s"']+|"[^"]*"|'[^']*')+/g : /(?:[^\s"]+|"[^"]*")+/g
+  return value?.match(pattern) || []
+}
+
+function isManagedJvmAgent(argument, configuredAgent, javaEnvironment = false) {
+  const option = javaEnvironment
+    ? argument.replace(/"([^"]*)"|'([^']*)'/g, (_, doubleQuoted, singleQuoted) => doubleQuoted ?? singleQuoted)
+    : argument.replaceAll('"', '')
+  if (/^(?:-agentlib:jdwp(?:=|$)|-Xrunjdwp:|-Xdebug$)/i.test(option)) return true
+  const path = /^-(?:javaagent|agentpath):([^=]+)/i.exec(option)?.[1]
+  if (!path) return false
+  const agent = win32.normalize(path).toLowerCase()
+  return agent === configuredAgent || /^(?:lib)?jrebel(?:32|64)?\.(?:jar|dll|so|dylib)$/.test(win32.basename(agent))
+}
+
 export function buildMavenEnv({
   javaHome = '',
   mavenBin = '',
@@ -172,6 +191,7 @@ export function buildMavenEnv({
   debugPort = DEFAULT_DEBUG_PORT,
   debugSuspend = true,
   jrebelJar = '',
+  jrebel = Boolean(jrebelJar),
 } = {}) {
   const env = {}
   if (javaHome) {
@@ -187,18 +207,21 @@ export function buildMavenEnv({
     env.MAVEN_HOME = mavenHome
   }
 
-  const opts = []
-  const existingOpts = (process.env.MAVEN_OPTS || '').trim()
-  if (existingOpts) opts.push(existingOpts)
+  const arch32 = javaArchitecture(javaHome) === 'x86'
+  const configuredAgent = jrebelJar ? win32.normalize(jrebelJar.trim()).toLowerCase() : ''
+  const opts = jvmArguments(process.env.MAVEN_OPTS).filter(argument => !isManagedJvmAgent(argument, configuredAgent))
+  const existingOpts = opts.join(' ')
+  for (const key of ['JAVA_TOOL_OPTIONS', 'JDK_JAVA_OPTIONS', '_JAVA_OPTIONS']) {
+    const inherited = jvmArguments(process.env[key], true)
+    const filtered = inherited.filter(argument => !isManagedJvmAgent(argument, configuredAgent, true))
+    if (filtered.length !== inherited.length) env[key] = filtered.join(' ')
+  }
   if (!/-Dfile\.encoding=/i.test(existingOpts)) opts.push('-Dfile.encoding=UTF-8')
-  if (!/-Xmx\d+/i.test(existingOpts)) opts.push('-Xms512m', '-Xmx2048m')
+  if (!/-Xmx\d+/i.test(existingOpts)) opts.push('-Xms512m', arch32 ? '-Xmx1024m' : '-Xmx2048m')
   if (debug) {
     opts.push(`-agentlib:jdwp=transport=dt_socket,server=y,suspend=${debugSuspend ? 'y' : 'n'},address=127.0.0.1:${debugPort}`)
   }
-  if (jrebelJar) {
-    const quoted = jrebelJar.includes(' ') ? `"${jrebelJar}"` : jrebelJar
-    opts.push(`-javaagent:${quoted}`)
-  }
+  if (jrebel && jrebelJar) opts.push(resolveJrebelJvmOption(jrebelJar, javaHome))
   env.MAVEN_OPTS = opts.join(' ')
   return env
 }
@@ -618,10 +641,10 @@ export function createRunner({
     }
     if (requireJrebel) {
       if (!toolchain.jrebelJar) {
-        throw new Error('已开启 JRebel，但未找到 jrebel.jar，请在「环境配置」或「项目配置」中指定')
+        throw new Error('已开启 JRebel，请在「环境配置」或「项目配置」选择匹配的 Agent DLL 或发行包中的 jrebel.jar')
       }
       await checkFileExists(toolchain.jrebelJar).catch(() => {
-        throw new Error('找不到 jrebel.jar：' + toolchain.jrebelJar)
+        throw new Error('找不到 JRebel Agent：' + toolchain.jrebelJar)
       })
     }
   }
@@ -764,6 +787,7 @@ export function createRunner({
     const toolchain = isF9
       ? resolveF9ToolchainOptions(project, { javaHome, mavenBin, mavenSettings, jrebelJar }, envSnap)
       : null
+    const explicitAgent = (typeof jrebelJar === 'string' && jrebelJar.trim()) || envSnap?.settings?.f9?.jrebelJar
     const f10Launcher = isF9 ? '' : resolveF10LauncherPath(project, { gradleLauncher }, envSnap)
 
     const hotloadDirs = !isF9 && project.hotload?.classfileEnabled ? (project.hotload.classDirs || []) : []
@@ -776,7 +800,13 @@ export function createRunner({
       ports: requestedPorts,
       portChecks: [[project.port, '应用'], ...(debug ? [[resolvedDebugPort, '调试']] : [])],
       verifyLauncher: isF9
-        ? () => verifyF9Toolchain(toolchain, { requireJrebel: Boolean(jrebel) })
+        ? async () => {
+            const detected = project.maven?.toolchain
+            if (jrebel && !explicitAgent && (toolchain.javaHome !== detected?.javaHome || toolchain.mavenBin !== detected?.mavenBin)) {
+              toolchain.jrebelJar = await detectJrebelAgent(toolchain) || toolchain.jrebelJar
+            }
+            return verifyF9Toolchain(toolchain, { requireJrebel: Boolean(jrebel) })
+          }
         : async () => {
             if (!f10Launcher) {
               throw new Error('未探测到 F10 Gradle 启动脚本，请在「环境配置」中维护 gradle21.cmd 或 gradle.bat 路径')
@@ -817,14 +847,23 @@ export function createRunner({
 
     if (isF9) {
       run.launch = launch(run, async () => {
+        const startupEnv = buildMavenEnv({
+          javaHome: toolchain.javaHome,
+          mavenBin: toolchain.mavenBin,
+          debug: run.debug,
+          debugPort: run.debugPort,
+          debugSuspend: run.debugSuspend,
+          jrebelJar: toolchain.jrebelJar,
+          jrebel: run.jrebel,
+        })
         if (run.syncModules && (project.maven?.relatedModules?.length > 0)) {
           recordEvent(run, 'info', `正在同步 ${project.maven.relatedModules.length} 个源码模块…`)
           const steps = buildF9PrebuildSteps(project, toolchain.mavenSettings, toolchain.mavenBin)
           const preEnv = buildMavenEnv({
             javaHome: toolchain.javaHome,
             mavenBin: toolchain.mavenBin,
-            debug: false,
-            jrebelJar: '',
+            jrebelJar: toolchain.jrebelJar,
+            jrebel: false,
           })
           const ok = await runMavenPrebuildSteps(run, steps, preEnv)
           if (!ok || run.controller.signal.aborted) return null
@@ -836,14 +875,7 @@ export function createRunner({
             profile: run.selectedProfile,
             settings: toolchain.mavenSettings,
           }),
-          env: buildMavenEnv({
-            javaHome: toolchain.javaHome,
-            mavenBin: toolchain.mavenBin,
-            debug: run.debug,
-            debugPort: run.debugPort,
-            debugSuspend: run.debugSuspend,
-            jrebelJar: run.jrebel ? toolchain.jrebelJar : '',
-          }),
+          env: startupEnv,
         }
       })
     } else {
@@ -1060,6 +1092,7 @@ export function createRunner({
         javaHome: javaHome || run.toolchainOverrides?.javaHome || '',
         mavenBin: mavenBin || run.toolchainOverrides?.mavenBin || '',
         mavenSettings: mavenSettings || run.toolchainOverrides?.mavenSettings || '',
+        jrebelJar: run.toolchainOverrides?.jrebelJar || '',
       }, envSnap)
       await verifyF9Toolchain(toolchain, { requireJrebel: false })
 
@@ -1078,8 +1111,8 @@ export function createRunner({
         const env = buildMavenEnv({
           javaHome: toolchain.javaHome,
           mavenBin: toolchain.mavenBin,
-          debug: false,
-          jrebelJar: '',
+          jrebelJar: toolchain.jrebelJar,
+          jrebel: false,
         })
         const related = project.maven?.relatedModules || []
         const agg = project.maven?.parentAggregator

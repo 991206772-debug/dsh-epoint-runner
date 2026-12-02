@@ -5,11 +5,49 @@ import { join } from 'node:path'
 import test from 'node:test'
 import {
   createSettingsStore,
+  detectMachineEnvironment,
   extractJavaHomeFromLauncher,
   inspectEffectiveEnvironment,
   inspectJavaHome,
   validateSettingsBeforeSave,
 } from '../settings.js'
+
+test('discovers tools and a matching JRebel agent from a relocated Windows installation', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-settings-portable-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const eclipse = join(root, 'Portable Tools', 'Eclipse')
+  const javaHome = join(eclipse, 'jdk8')
+  const mvnBin = join(eclipse, 'maven', 'bin')
+  const gradleBin = join(root, 'Gradle', 'bin')
+  const jrebel = join(eclipse, 'plugins', 'org.zeroturnaround.eclipse.embedder_2024', 'jrebel')
+  const javaBin = join(javaHome, 'bin')
+  await Promise.all([javaBin, mvnBin, gradleBin, join(jrebel, 'lib')].map(dir => mkdir(dir, { recursive: true })))
+  const x64 = Buffer.alloc(70)
+  x64.write('MZ')
+  x64.writeUInt32LE(64, 0x3c)
+  x64.write('PE\0\0', 64)
+  x64.writeUInt16LE(0x8664, 68)
+  await Promise.all([
+    writeFile(join(javaBin, 'java.exe'), x64),
+    writeFile(join(javaHome, 'release'), 'JAVA_VERSION="1.8.0_401"\n'),
+    writeFile(join(mvnBin, 'mvn.cmd'), ''),
+    writeFile(join(gradleBin, 'gradle.bat'), ''),
+    writeFile(join(eclipse, 'eclipse.exe'), ''),
+    writeFile(join(jrebel, 'lib', 'jrebel64.dll'), x64),
+  ])
+  const PATH = [javaBin, mvnBin, gradleBin, eclipse].join(';')
+  const found = await detectMachineEnvironment({ env: { PATH }, forceRefresh: true })
+  assert.equal(found.f9.javaHome, javaHome)
+  assert.equal(found.f9.mavenBin, join(mvnBin, 'mvn.cmd'))
+  assert.equal(found.f10.gradleLauncher, join(gradleBin, 'gradle.bat'))
+  assert.equal(found.f9.jrebelJar, join(jrebel, 'lib', 'jrebel64.dll'))
+
+  // The explicit path works even when Eclipse itself is not on PATH.
+  const customAgentPath = join(root, 'custom-agent.dll')
+  await writeFile(customAgentPath, x64)
+  const explicit = await detectMachineEnvironment({ env: { JREBEL_JAR: customAgentPath, JAVA_HOME: javaHome }, forceRefresh: true })
+  assert.equal(explicit.f9.jrebelJar, customAgentPath)
+})
 
 test('inspectJavaHome detects JDK major versions and never mistakes JDK 8 JAVA_HOME for F10 JDK 21', async t => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-settings-jdk-'))

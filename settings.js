@@ -1,8 +1,9 @@
 import { execFile } from 'node:child_process'
-import { access, mkdir, readdir, readFile, writeFile } from 'node:fs/promises'
+import { access, mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, win32 } from 'node:path'
 import { promisify } from 'node:util'
+import { findJrebelDll, javaArchitecture } from './jrebel.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -181,11 +182,14 @@ export async function inspectJavaHome(javaHomeDir, { runVersionProbe = true } = 
   }
 }
 
+function pathDirectories(env) {
+  return (env.PATH || env.Path || '').split(';').map(cleanPathInput).filter(Boolean)
+}
+
 export async function findExecutableInPath(names, extraDirs = [], env = process.env) {
-  const pathEnv = env.PATH || env.Path || ''
   const dirs = [
     ...extraDirs.filter(Boolean),
-    ...pathEnv.split(';').filter(Boolean),
+    ...pathDirectories(env),
   ]
   const seen = new Set()
   for (const dir of dirs) {
@@ -224,19 +228,12 @@ export async function extractJavaHomeFromLauncher(launcherPath) {
 }
 
 function getCommonJavaParentDirs(env = process.env) {
-  const home = homedir()
+  const vendors = ['Java', 'Eclipse Adoptium', 'Amazon Corretto', 'BellSoft', 'Microsoft']
   return [
-    'D:\\Develop\\Java',
-    'C:\\Program Files\\Java',
-    'C:\\Program Files\\Eclipse Adoptium',
-    'C:\\Program Files\\Amazon Corretto',
-    'C:\\Program Files\\BellSoft',
-    'C:\\Program Files\\Microsoft',
-    'D:\\Java',
-    'C:\\Java',
-    'D:\\eclipse4.9',
-    env.ProgramFiles ? win32.join(env.ProgramFiles, 'Java') : '',
-    join(home, '.jdks'),
+    ...new Set([env.ProgramW6432, env.ProgramFiles, env['ProgramFiles(x86)']].filter(Boolean)
+      .flatMap(programs => vendors.map(vendor => win32.join(programs, vendor)))),
+    cleanPathInput(env.ECLIPSE_HOME),
+    join(homedir(), '.jdks'),
   ].filter(Boolean)
 }
 
@@ -254,8 +251,10 @@ async function findJdkByMajor(expectedMajor, extraCandidates = [], env = process
 
   for (const c of extraCandidates) pushCandidate(c)
 
-  // 优先检查环境变量 JAVA_HOME（仅在确认版本号精确匹配 expectedMajor 时才会采纳，绝不会用 JDK 8 充当 JDK 21）
   if (env.JAVA_HOME) pushCandidate(env.JAVA_HOME)
+  for (const bin of pathDirectories(env)) {
+    if (win32.basename(bin).toLowerCase() === 'bin') pushCandidate(win32.dirname(bin))
+  }
 
   for (const parentDir of getCommonJavaParentDirs(env)) {
     const entries = await readDirsSafe(parentDir)
@@ -288,8 +287,6 @@ async function findJdkByMajor(expectedMajor, extraCandidates = [], env = process
 async function detectF10GradleLauncher(env = process.env) {
   const directCandidates = [
     env.F10_GRADLE_BIN,
-    'D:\\Develop\\gradle21.cmd',
-    'D:\\Develop\\gradle.cmd',
     env.GRADLE_HOME ? win32.join(env.GRADLE_HOME, 'bin', 'gradle.bat') : '',
     env.GRADLE_HOME ? win32.join(env.GRADLE_HOME, 'bin', 'gradle.cmd') : '',
   ].filter(Boolean)
@@ -299,27 +296,12 @@ async function detectF10GradleLauncher(env = process.env) {
     if (resolved) return resolved
   }
 
-  for (const rootDir of ['D:\\Develop', 'C:\\Develop', 'D:\\Tools', 'C:\\Gradle']) {
-    const entries = await readDirsSafe(rootDir)
-    for (const entry of entries) {
-      if (entry.isFile() && /^gradle.*21.*\.(?:cmd|bat)$/i.test(entry.name)) {
-        return win32.join(rootDir, entry.name)
-      }
-    }
-    for (const entry of entries) {
-      if (entry.isDirectory() && /^gradle[-_]?[89]|^gradle$/i.test(entry.name)) {
-        for (const exe of ['gradle.bat', 'gradle.cmd']) {
-          const bin = win32.join(rootDir, entry.name, 'bin', exe)
-          if (await pathExists(bin)) return bin
-        }
-      }
-    }
-  }
-
   return findExecutableInPath(['gradle21.cmd', 'gradle.bat', 'gradle.cmd'], [], env)
 }
 
 async function detectMavenBin(env = process.env) {
+  const specified = await resolveCommandCandidate(env.F9_MAVEN_BIN, env)
+  if (specified) return specified
   for (const home of [env.MAVEN_HOME, env.M2_HOME].filter(Boolean)) {
     for (const exe of ['mvn.bat', 'mvn.cmd']) {
       const candidate = win32.join(home, 'bin', exe)
@@ -327,29 +309,39 @@ async function detectMavenBin(env = process.env) {
     }
   }
 
-  for (const parentDir of ['D:\\eclipse4.9', 'D:\\Develop', 'D:\\Tools', 'C:\\Program Files', 'C:\\Develop']) {
-    const entries = await readDirsSafe(parentDir)
-    for (const entry of entries) {
-      if (!entry.isDirectory() || !/^apache-maven-/i.test(entry.name)) continue
-      for (const exe of ['mvn.bat', 'mvn.cmd']) {
-        const candidate = win32.join(parentDir, entry.name, 'bin', exe)
-        if (await pathExists(candidate)) return candidate
-      }
-    }
-  }
-
   return findExecutableInPath(['mvn.bat', 'mvn.cmd'], [], env)
 }
 
-async function detectJrebelJar(env = process.env) {
-  if (env.JREBEL_JAR && await pathExists(env.JREBEL_JAR)) {
-    return env.JREBEL_JAR
+async function isFile(path) {
+  return Boolean(path && (await stat(path).catch(() => null))?.isFile())
+}
+
+export async function detectJrebelAgent({ env = process.env, javaHome = '', mavenBin = '' } = {}) {
+  const specified = cleanPathInput(env.JREBEL_JAR)
+  if (await isFile(specified)) return specified
+
+  const architecture = javaArchitecture(javaHome)
+  if (!architecture) return ''
+  for (const directory of new Set([env.JREBEL_HOME, env.REBEL_HOME].map(cleanPathInput).filter(Boolean))) {
+    const dll = findJrebelDll(directory, architecture)
+    if (dll) return dll
   }
-  const pluginEntries = await readDirsSafe('D:\\eclipse4.9\\plugins')
-  for (const entry of pluginEntries) {
-    if (!entry.isDirectory() || !entry.name.startsWith('org.zeroturnaround.eclipse.embedder_')) continue
-    const candidate = win32.join('D:\\eclipse4.9\\plugins', entry.name, 'jrebel', 'jrebel.jar')
-    if (await pathExists(candidate)) return candidate
+
+  const eclipseExe = await findExecutableInPath(['eclipse.exe', 'eclipsec.exe'], [], env)
+  const eclipseRoots = [
+    cleanPathInput(env.ECLIPSE_HOME),
+    eclipseExe && win32.dirname(eclipseExe),
+    javaHome && win32.dirname(javaHome),
+    mavenBin && win32.dirname(win32.dirname(win32.dirname(mavenBin))),
+  ].filter(Boolean)
+  for (const eclipseRoot of new Set(eclipseRoots)) {
+    const pluginsDir = win32.join(eclipseRoot, 'plugins')
+    const pluginEntries = await readDirsSafe(pluginsDir)
+    for (const entry of pluginEntries) {
+      if (!entry.isDirectory() || !entry.name.startsWith('org.zeroturnaround.eclipse.embedder_')) continue
+      const dll = findJrebelDll(win32.join(pluginsDir, entry.name, 'jrebel'), architecture)
+      if (dll) return dll
+    }
   }
   return ''
 }
@@ -359,8 +351,7 @@ function getCommonFrontendBinDirs(env = process.env) {
   const localAppData = env.LOCALAPPDATA || join(homedir(), 'AppData', 'Local')
   return [
     env.NVM_SYMLINK,
-    'C:\\Program Files\\nodejs',
-    'D:\\Develop\\nodejs',
+    env.ProgramFiles && win32.join(env.ProgramFiles, 'nodejs'),
     join(appData, 'npm'),
     join(localAppData, 'pnpm'),
   ].filter(Boolean)
@@ -373,11 +364,22 @@ export async function detectMachineEnvironment({ forceRefresh = false, env = pro
     env.Path || '',
     env.JAVA_HOME || '',
     env.JAVA21_HOME || '',
+    env.F9_JAVA_HOME || '',
     env.F10_GRADLE_BIN || '',
     env.GRADLE_HOME || '',
     env.MAVEN_HOME || '',
     env.M2_HOME || '',
+    env.F9_MAVEN_BIN || '',
     env.JREBEL_JAR || '',
+    env.JREBEL_HOME || '',
+    env.REBEL_HOME || '',
+    env.ECLIPSE_HOME || '',
+    env.ProgramW6432 || '',
+    env.ProgramFiles || '',
+    env['ProgramFiles(x86)'] || '',
+    env.NVM_SYMLINK || '',
+    env.APPDATA || '',
+    env.LOCALAPPDATA || '',
     launcherOverride || '',
   ].join('|')
 
@@ -389,15 +391,15 @@ export async function detectMachineEnvironment({ forceRefresh = false, env = pro
   const effectiveLauncher = launcherOverride || f10GradleLauncher
   const launcherJavaCandidate = effectiveLauncher ? await extractJavaHomeFromLauncher(effectiveLauncher) : ''
 
-  const [f10JavaInfo, f9JavaInfo, f9MavenBin, f9JrebelJar, pnpmBin, npmBin, yarnBin] = await Promise.all([
+  const [f10JavaInfo, f9JavaInfo, f9MavenBin, pnpmBin, npmBin, yarnBin] = await Promise.all([
     findJdkByMajor(21, [launcherJavaCandidate, env.JAVA21_HOME], env),
     findJdkByMajor(8, [env.F9_JAVA_HOME], env),
     detectMavenBin(env),
-    detectJrebelJar(env),
     findExecutableInPath(['pnpm.cmd', 'pnpm.exe'], getCommonFrontendBinDirs(env), env),
     findExecutableInPath(['npm.cmd', 'npm.exe'], getCommonFrontendBinDirs(env), env),
     findExecutableInPath(['yarn.cmd', 'yarn.exe'], getCommonFrontendBinDirs(env), env),
   ])
+  const f9JrebelJar = await detectJrebelAgent({ env, javaHome: f9JavaInfo?.path, mavenBin: f9MavenBin })
 
   let f9MavenSettings = ''
   if (f9MavenBin) {
@@ -559,7 +561,7 @@ async function resolveJavaEntry(manualValue, detectedValue, expectedMajor, detec
 
 async function resolveOptionalFileEntry(manualValue, detectedValue, label) {
   if (manualValue) {
-    const ok = await pathExists(manualValue)
+    const ok = await isFile(manualValue)
     return {
       value: ok ? manualValue : '',
       manual: manualValue,
@@ -609,7 +611,6 @@ export async function inspectEffectiveEnvironment(settings, { forceRefresh = fal
     f9Java,
     f9Maven,
     f9Settings,
-    f9Jrebel,
     fePnpm,
     feNpm,
     feYarn,
@@ -619,11 +620,15 @@ export async function inspectEffectiveEnvironment(settings, { forceRefresh = fal
     resolveJavaEntry(norm.f9.javaHome, detected.f9.javaHome, 8, detected.f9.javaVersion),
     resolveLauncherEntry(norm.f9.mavenBin, detected.f9.mavenBin, { label: 'Maven (mvn.bat)', env }),
     resolveOptionalFileEntry(norm.f9.mavenSettings, detected.f9.mavenSettings, 'Maven settings.xml'),
-    resolveOptionalFileEntry(norm.f9.jrebelJar, detected.f9.jrebelJar, 'jrebel.jar'),
     resolveLauncherEntry(norm.frontend.pnpmBin, detected.frontend.pnpmBin, { label: 'pnpm.cmd', env }),
     resolveLauncherEntry(norm.frontend.npmBin, detected.frontend.npmBin, { label: 'npm.cmd', env }),
     resolveLauncherEntry(norm.frontend.yarnBin, detected.frontend.yarnBin, { label: 'yarn.cmd', env }),
   ])
+  const f9ToolsChanged = f9Java.value !== detected.f9.javaHome || f9Maven.value !== detected.f9.mavenBin
+  const detectedJrebel = !norm.f9.jrebelJar && f9ToolsChanged
+    ? await detectJrebelAgent({ env, javaHome: f9Java.value, mavenBin: f9Maven.value })
+    : detected.f9.jrebelJar
+  const f9Jrebel = await resolveOptionalFileEntry(norm.f9.jrebelJar, detectedJrebel, 'JRebel Agent')
 
   return {
     settings: norm,

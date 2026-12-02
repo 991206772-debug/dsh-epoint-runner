@@ -4,13 +4,12 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import test from 'node:test'
-import { buildFrontendArguments, createRunner } from '../runner.js'
+import { buildFrontendArguments, buildMavenEnv, createRunner, resolveJrebelJvmOption } from '../runner.js'
 
 const f9Toolchain = {
   javaHome: 'D:\\jdk8',
   mavenBin: 'D:\\maven\\bin\\mvn.bat',
   mavenSettings: 'D:\\maven\\conf\\settings.xml',
-  jrebelJar: 'D:\\jrebel\\jrebel.jar',
 }
 
 const f9Project = {
@@ -85,7 +84,7 @@ test('runs Gradle in the F10 directory and waits for the Spring Boot startup log
   assert.deepEqual([disableAutoRun, disableExpansion, execute], ['/d', '/v:off', '/c'])
   assert.match(codePage, /\\System32\\chcp\.com$/i)
   assert.deepEqual([utf8, redirect, then], ['65001', '>nul', '&&'])
-  assert.deepEqual(gradle, ['D:\\Develop\\gradle21.cmd', '--console=plain', '--no-daemon', 'bootRun'])
+  assert.deepEqual(gradle, ['gradle.bat', '--console=plain', '--no-daemon', 'bootRun'])
   const javaOptions = commands[0].env?.JAVA_TOOL_OPTIONS || ''
   for (const property of ['file.encoding', 'stdout.encoding', 'stderr.encoding']) {
     assert.ok(javaOptions.split(/\s+/).includes('-D' + property + '=UTF-8'), property)
@@ -387,11 +386,13 @@ test('installFrontendDeps detects missingDeps, runs pnpm install in installDirec
   await runner.dispose()
 })
 
-test('runs F9 Maven tomcat7:run with aggregator prebuild (without JDWP/JRebel) and detects debug & ready', async () => {
+test('runs F9 Maven tomcat7:run with aggregator prebuild (without JDWP/JRebel) and detects debug & ready', async t => {
+  const { jdk64Dir, dll64 } = await jrebelFixture(t)
   const aiProject = {
     ...f9Project,
     maven: {
       ...f9Project.maven,
+      toolchain: { ...f9Toolchain, javaHome: jdk64Dir, jrebelJar: dll64 },
       parentAggregator: {
         directory: 'D:\\ws\\epoint-aiproject-parent',
         name: 'epoint-aiproject-parent',
@@ -438,10 +439,10 @@ test('runs F9 Maven tomcat7:run with aggregator prebuild (without JDWP/JRebel) a
   assert.equal(commands[1].cwd, aiProject.directory)
   assert.ok(commands[1].argv.includes('-Pmicro'))
   assert.ok(commands[1].argv.includes('tomcat7:run'))
-  assert.equal(commands[1].env.JAVA_HOME, 'D:\\jdk8')
+  assert.equal(commands[1].env.JAVA_HOME, jdk64Dir)
   assert.equal(commands[1].env.M2_HOME, 'D:\\maven')
   assert.match(commands[1].env.MAVEN_OPTS, /address=127\.0\.0\.1:5007/)
-  assert.match(commands[1].env.MAVEN_OPTS, /-javaagent:D:\\jrebel\\jrebel\.jar/)
+  assert.ok(commands[1].env.MAVEN_OPTS.includes(`-agentpath:${dll64}`))
 
   processes[1].output.write('Listening for transport dt_socket at address: 5007\n')
   assert.equal(runner.status(aiProject.directory).status, 'waiting-debugger')
@@ -465,7 +466,8 @@ test('runs F9 Maven tomcat7:run with aggregator prebuild (without JDWP/JRebel) a
   await runner.dispose()
 })
 
-test('F9 loose modules build sequentially in order, fail fast on prebuild error, and legacy 9.3.4 reaches running via Tomcat port listening', async () => {
+test('F9 loose modules build sequentially in order, fail fast on prebuild error, and legacy 9.3.4 reaches running via Tomcat port listening', async t => {
+  const { jdk64Dir, dll64 } = await jrebelFixture(t)
   const qhProject = {
     ...f9Project,
     directory: 'D:\\ws\\7.11\\epoint-web-qhzwdt',
@@ -479,7 +481,7 @@ test('F9 loose modules build sequentially in order, fail fast on prebuild error,
         { name: 'api', artifactId: 'api', packaging: 'jar', directory: 'D:\\ws\\7.11\\api' },
         { name: 'impl', artifactId: 'impl', packaging: 'jar', directory: 'D:\\ws\\7.11\\impl' },
       ],
-      toolchain: f9Toolchain,
+      toolchain: { ...f9Toolchain, javaHome: jdk64Dir, jrebelJar: dll64 },
     },
   }
 
@@ -539,7 +541,7 @@ test('F9 loose modules build sequentially in order, fail fast on prebuild error,
 
   // restart 支持覆盖新的 jrebel 开关并立即生效
   await runner.restart(qhProject, { jrebel: true })
-  assert.match(commands.at(-1).env.MAVEN_OPTS, /-javaagent:D:\\jrebel\\jrebel\.jar/)
+  assert.ok(commands.at(-1).env.MAVEN_OPTS.includes(`-agentpath:${dll64}`))
   assert.equal(runner.status(qhProject.directory).jrebel, true)
 
   await runner.dispose()
@@ -718,4 +720,115 @@ test('F10 uses configured gradleLauncher without injecting JAVA_HOME and guides 
   assert.equal(failed.status, 'failed')
   assert.match(failed.error, /环境配置/)
   await runner.dispose()
+})
+
+function windowsBinary(machine) {
+  const header = Buffer.alloc(70)
+  header.write('MZ')
+  header.writeUInt32LE(64, 0x3c)
+  header.write('PE\0\0', 64)
+  header.writeUInt16LE(machine, 68)
+  return header
+}
+
+async function jrebelFixture(t) {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-f10-jrebel-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const jrebelDir = join(root, 'Eclipse (x86)', 'jrebel')
+  const libDir = join(jrebelDir, 'lib')
+  const jdk64Dir = join(root, 'jdk64')
+  const jdk32Dir = join(root, 'jdk32')
+  await mkdir(libDir, { recursive: true })
+  await mkdir(join(jdk64Dir, 'bin'), { recursive: true })
+  await mkdir(join(jdk32Dir, 'bin'), { recursive: true })
+  const jarPath = join(jrebelDir, 'jrebel.jar')
+  const dll64 = join(libDir, 'jrebel64.dll')
+  const dll32 = join(jrebelDir, 'jrebel32.dll')
+  await writeFile(jarPath, '')
+  await writeFile(dll64, windowsBinary(0x8664))
+  await writeFile(dll32, windowsBinary(0x014c))
+  await writeFile(join(jdk64Dir, 'bin', 'java.exe'), windowsBinary(0x8664))
+  await writeFile(join(jdk32Dir, 'bin', 'java.exe'), windowsBinary(0x014c))
+  await writeFile(join(jdk64Dir, 'release'), 'OS_ARCH="amd64"\n')
+  await writeFile(join(jdk32Dir, 'release'), 'OS_ARCH="x86"\n')
+  return { root, jrebelDir, jdk64Dir, jdk32Dir, jarPath, dll64, dll32 }
+}
+
+test('F9 resolves a matching JRebel DLL across candidate directories and rejects incompatible files', async t => {
+  const { jdk64Dir, jdk32Dir, jarPath, dll64, dll32 } = await jrebelFixture(t)
+  assert.equal(resolveJrebelJvmOption(jarPath, jdk64Dir), `"-agentpath:${dll64}"`)
+  assert.equal(resolveJrebelJvmOption(jarPath, jdk32Dir), `"-agentpath:${dll32}"`)
+  assert.equal(resolveJrebelJvmOption(dll64, jdk64Dir), `"-agentpath:${dll64}"`)
+  assert.throws(() => resolveJrebelJvmOption(dll64, jdk32Dir), /JRebel.*(?:位数|架构)/)
+  await rm(dll32)
+  assert.throws(() => resolveJrebelJvmOption(jarPath, jdk32Dir), /jrebel32\.dll/)
+  await rm(dll64)
+  assert.throws(() => resolveJrebelJvmOption(jarPath, jdk64Dir), /jrebel64\.dll/)
+
+  const legacy = join(jdk64Dir, 'legacy', 'jrebel.jar')
+  await mkdir(join(jdk64Dir, 'legacy'))
+  await writeFile(legacy, '')
+  assert.ok(resolveJrebelJvmOption(legacy, jdk64Dir).includes('-javaagent:'))
+})
+
+test('F9 strips inherited JRebel and JDWP from Maven builds and starts with only the selected agents', async t => {
+  const { jdk64Dir, jdk32Dir, jrebelDir } = await jrebelFixture(t)
+  const customAgent = join(jrebelDir, 'custom agent.dll')
+  await writeFile(customAgent, windowsBinary(0x8664))
+  const inherited = {
+    MAVEN_OPTS: '-Xmx768m -Dmaven.repo.local="E:\\Shared Cache\\maven" -javaagent:"E:\\Old Eclipse\\jrebel.jar" -javaagent:E:\\other-agent.jar',
+    JAVA_TOOL_OPTIONS: `"-agentpath:E:\\Other Tools\\jrebel64.dll" '-agentpath:${customAgent}' -Dapp.name='local test'`,
+    _JAVA_OPTIONS: '-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=6000',
+  }
+  for (const [key, value] of Object.entries(inherited)) {
+    const previous = process.env[key]
+    t.after(() => {
+      if (previous === undefined) delete process.env[key]
+      else process.env[key] = previous
+    })
+    process.env[key] = value
+  }
+
+  const prebuild = buildMavenEnv({ javaHome: jdk32Dir, jrebelJar: customAgent, jrebel: false })
+  assert.doesNotMatch(prebuild.MAVEN_OPTS, /jrebel|jdwp/i)
+  assert.match(prebuild.MAVEN_OPTS, /-Xmx768m -Dmaven.repo.local="E:\\Shared Cache\\maven" -javaagent:E:\\other-agent\.jar/)
+  assert.equal(prebuild.JAVA_TOOL_OPTIONS, "-Dapp.name='local test'")
+  assert.equal(prebuild._JAVA_OPTIONS, '')
+
+  const startup = buildMavenEnv({ javaHome: jdk64Dir, jrebelJar: customAgent, debug: true, debugPort: 5010 })
+  assert.ok(startup.MAVEN_OPTS.includes(`"-agentpath:${customAgent}"`))
+  assert.equal((startup.MAVEN_OPTS.match(/-agentpath:/gi) || []).length, 1)
+  assert.equal(startup.JAVA_TOOL_OPTIONS, "-Dapp.name='local test'")
+  assert.match(startup.MAVEN_OPTS, /address=127\.0\.0\.1:5010/)
+  assert.equal(startup._JAVA_OPTIONS, '')
+  assert.equal(process.env.MAVEN_OPTS, inherited.MAVEN_OPTS)
+})
+
+test('F9 rechecks the auto-detected agent when the project uses a different JDK', async t => {
+  const { jrebelDir, jdk32Dir, jdk64Dir, dll64, dll32 } = await jrebelFixture(t)
+  const oldRebelHome = process.env.JREBEL_HOME
+  const oldAgentPath = process.env.JREBEL_JAR
+  process.env.JREBEL_HOME = jrebelDir
+  delete process.env.JREBEL_JAR
+  t.after(() => {
+    if (oldRebelHome === undefined) delete process.env.JREBEL_HOME
+    else process.env.JREBEL_HOME = oldRebelHome
+    if (oldAgentPath !== undefined) process.env.JREBEL_JAR = oldAgentPath
+  })
+
+  const app = {
+    ...f9Project,
+    maven: { ...f9Project.maven, toolchain: { ...f9Toolchain, javaHome: jdk64Dir, jrebelJar: dll64 } },
+  }
+  const { runner, commands } = fixture({
+    checkMavenLauncher: async () => {},
+    checkJavaHome: async () => {},
+    checkFileExists: async () => {},
+  })
+  t.after(() => runner.dispose())
+  const runtime = await runner.start(app, { jrebel: true, javaHome: jdk32Dir })
+  assert.equal(runtime.status, 'starting')
+  assert.equal(commands.length, 1)
+  assert.ok(commands[0].env.MAVEN_OPTS.includes(`-agentpath:${dll32}`))
+  assert.match(commands[0].env.MAVEN_OPTS, /-Xmx1024m/)
 })

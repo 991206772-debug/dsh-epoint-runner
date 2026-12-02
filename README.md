@@ -20,6 +20,8 @@
 2. 输入 `github:991206772-debug/dsh-epoint-runner`，点击「安装」。
 3. 安装完成后点击「立即启用」。如果应用提示重启，重启后在侧栏打开「Epoint 运行」。
 
+已安装旧版的用户，先在「插件 → 已安装」卸载旧版，再用同一个 GitHub 地址安装。新版继续从 `~/.dsh-f10-runner/` 读取项目列表和环境配置。
+
 **DSH Web 版**
 
 ```powershell
@@ -27,6 +29,10 @@ dsh plugin --profile web add github:991206772-debug/dsh-epoint-runner
 ```
 
 重启 `dsh web` 后，在侧栏打开「Epoint 运行」。
+
+首次启动前，在「环境」查看本机工具链。自动探测使用环境变量、PATH 或实际安装位置。缺少工具时，填写自己的 JDK、Maven、Gradle 或包管理器路径。F10 的 Gradle 脚本需能用 JDK 21 运行。
+
+F9 的 JRebel 可填写与实际 JDK 匹配的 DLL，或填写完整发行包中的 `jrebel.jar`。使用 Eclipse 或独立安装时，可以通过 `ECLIPSE_HOME`、`JREBEL_HOME` 或 `JREBEL_JAR` 指向实际安装位置。
 
 ## 本地开发与验证
 
