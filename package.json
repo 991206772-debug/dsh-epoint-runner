@@ -6,11 +6,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/991206772-debug/dsh-f10-runner.git"
+    "url": "https://github.com/991206772-debug/dsh-epoint-runner.git"
   },
-  "homepage": "https://github.com/991206772-debug/dsh-f10-runner#readme",
+  "homepage": "https://github.com/991206772-debug/dsh-epoint-runner#readme",
   "bugs": {
-    "url": "https://github.com/991206772-debug/dsh-f10-runner/issues"
+    "url": "https://github.com/991206772-debug/dsh-epoint-runner/issues"
   },
   "type": "module",
   "exports": {

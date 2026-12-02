@@ -14,19 +14,19 @@
 
 ## GitHub 安装
 
-仓库：`https://github.com/991206772-debug/dsh-f10-runner`
+**DSH 桌面版（Windows）**
 
-在 PowerShell 中通过 GitHub 地址直接安装到指定 DSH Profile（无需构建，零第三方 runtime 依赖）：
+1. 在侧栏打开「插件」，点击「添加插件」。
+2. 输入 `github:991206772-debug/dsh-epoint-runner`，点击「安装」。
+3. 安装完成后点击「立即启用」。如果应用提示重启，重启后在侧栏打开「Epoint 运行」。
+
+**DSH Web 版**
 
 ```powershell
-# 桌面版
-dsh plugin --profile desktop add github:991206772-debug/dsh-f10-runner
-
-# Web 版
-dsh plugin --profile web add github:991206772-debug/dsh-f10-runner
+dsh plugin --profile web add github:991206772-debug/dsh-epoint-runner
 ```
 
-安装完成后重启对应 DSH 配置即可在侧栏与会话标签中打开 **Epoint 运行**。
+重启 `dsh web` 后，在侧栏打开「Epoint 运行」。
 
 ## 本地开发与验证
 
@@ -35,10 +35,11 @@ dsh plugin --profile web add github:991206772-debug/dsh-f10-runner
 npm run check
 npm test
 
-# 2. 打包本地离线安装归档（可选）
+# 2. 生成本地安装包（可选）
 npm pack
-dsh plugin --profile desktop add .\local-dsh-f10-runner-0.1.0.tgz
 ```
+
+在 DSH 桌面版的「添加插件」对话框输入生成的 `.tgz` 文件的完整路径，即可从本地安装。
 
 ## 许可证
 
