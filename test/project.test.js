@@ -442,3 +442,80 @@ test('detects sibling vue-web package manager instead of hardcoding pnpm and app
   })
   assert.equal(pLocal.maven.toolchain.javaHome, localJdk8)
 })
+
+test('rescues F9 WAR whose tomcat7 plugin is inherited from the parent POM', async t => {
+  const workspace = await mkdtemp(join(tmpdir(), 'dsh-f9-inherit-'))
+  t.after(() => rm(workspace, { recursive: true, force: true }))
+
+  const parentDir = join(workspace, 'asp-web-parent')
+  const warDir = join(workspace, 'aspframe-like')
+
+  await mkdir(parentDir, { recursive: true })
+  await mkdir(join(warDir, 'src', 'main', 'webapp', 'WEB-INF'), { recursive: true })
+
+  await writeFile(join(parentDir, 'pom.xml'), [
+    '<project>',
+    '  <groupId>com.epoint.ztb</groupId>',
+    '  <artifactId>asp-web-parent</artifactId>',
+    '  <version>8.0.50.21</version>',
+    '  <packaging>pom</packaging>',
+    '  <properties>',
+    '    <maven.tomcat.path>/${project.artifactId}</maven.tomcat.path>',
+    '  </properties>',
+    '  <build><plugins><plugin>',
+    '    <groupId>org.apache.tomcat.maven</groupId>',
+    '    <artifactId>tomcat7-maven-plugin</artifactId>',
+    '    <version>2.2</version>',
+    '    <configuration><uriEncoding>UTF-8</uriEncoding></configuration>',
+    '  </plugin></plugins></build>',
+    '</project>',
+  ].join('\n'))
+
+  await writeFile(join(warDir, 'pom.xml'), [
+    '<project>',
+    '  <parent>',
+    '    <groupId>com.epoint.ztb</groupId>',
+    '    <artifactId>asp-web-parent</artifactId>',
+    '    <version>8.0.50.21</version>',
+    '  </parent>',
+    '  <artifactId>aspframe-like</artifactId>',
+    '  <packaging>war</packaging>',
+    '  <properties>',
+    '    <maven.tomcat.port>8090</maven.tomcat.port>',
+    '  </properties>',
+    '  <dependencies>',
+    '    <dependency><groupId>com.epoint.serviceframe</groupId><artifactId>epoint-cloud-starter</artifactId></dependency>',
+    '  </dependencies>',
+    '</project>',
+  ].join('\n'))
+  await writeFile(join(warDir, 'src', 'main', 'webapp', 'WEB-INF', 'web.xml'),
+    '<web-app><listener><listener-class>org.springframework.web.context.ContextLoaderListener</listener-class></listener></web-app>')
+
+  const [p] = await discoverProjects(workspace)
+  assert.equal(p?.framework, 'f9')
+  assert.equal(p.name, 'aspframe-like')
+  assert.equal(p.port, 8090)
+  assert.equal(p.url, 'http://localhost:8090/aspframe-like/')
+
+  // 直接添加 war 目录与刷新单工程也应按继承兜底识别
+  assert.deepEqual(await discoverProjects(warDir), [p])
+  const inspected = await inspectProject(warDir, { workspaceRoot: workspace })
+  assert.equal(inspected?.framework, 'f9')
+  assert.equal(inspected?.directory, p.directory)
+})
+
+test('still rejects WAR projects whose parent chain has no tomcat7 plugin', async t => {
+  const workspace = await mkdtemp(join(tmpdir(), 'dsh-f9-noplugin-'))
+  t.after(() => rm(workspace, { recursive: true, force: true }))
+
+  const parentDir = join(workspace, 'plain-parent')
+  const warDir = join(workspace, 'plain-war')
+  await mkdir(parentDir, { recursive: true })
+  await writeFile(join(parentDir, 'pom.xml'),
+    '<project><groupId>com.example</groupId><artifactId>plain-parent</artifactId><version>1.0.0</version><packaging>pom</packaging></project>')
+  await mkdir(join(warDir, 'src', 'main', 'webapp', 'WEB-INF'), { recursive: true })
+  await writeFile(join(warDir, 'pom.xml'),
+    '<project><parent><groupId>com.example</groupId><artifactId>plain-parent</artifactId><version>1.0.0</version></parent><artifactId>plain-war</artifactId><packaging>war</packaging><dependencies><dependency><groupId>com.epoint.frame</groupId><artifactId>frame-base</artifactId></dependency></dependencies></project>')
+
+  assert.deepEqual(await discoverProjects(workspace), [])
+})

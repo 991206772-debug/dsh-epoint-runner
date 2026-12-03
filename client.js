@@ -538,6 +538,12 @@ window.__ModuleLoader__.load({
         h('span', { className: 'f10-field-label' }, label), control)
     }
 
+    // 桌面端预加载桥：调起系统"选择文件夹"对话框；返回所选绝对路径，取消返回 null，非桌面环境为 undefined
+    function pickDirectory() {
+      const bridge = globalThis.__DSH_DIRECTORY_PICKER__
+      return bridge && typeof bridge.pick === 'function' ? bridge.pick() : undefined
+    }
+
     function stateWeight(status) {
       if (status === 'running') return 0
       if (status === 'waiting-debugger' || status === 'starting' || status === 'stopping') return 1
@@ -674,6 +680,7 @@ window.__ModuleLoader__.load({
       const [addPathInput, setAddPathInput] = useState('')
       const [modalError, setModalError] = useState('')
       const [modalBusy, setModalBusy] = useState(false)
+      const [picking, setPicking] = useState(false)
       const [cleanChecked, setCleanChecked] = useState({})
       const [envData, setEnvData] = useState(null)
       const [envDraft, setEnvDraft] = useState(null)
@@ -1593,6 +1600,28 @@ window.__ModuleLoader__.load({
           setActionError(error.message)
         } finally {
           setBusy(false)
+        }
+      }
+
+      // 点选本地文件夹：与手动填写路径互通；桥不可用时提示改为手动输入
+      async function browseFolder() {
+        if (picking || modalBusy) return
+        const pending = pickDirectory()
+        if (!pending || typeof pending.then !== 'function') {
+          setModalError('当前运行环境不支持文件夹选择，请手动填写路径')
+          return
+        }
+        setPicking(true)
+        try {
+          const picked = await pending
+          if (typeof picked === 'string' && picked.trim()) {
+            setAddPathInput(picked.trim())
+            setModalError('')
+          }
+        } catch (error) {
+          setModalError('选择文件夹失败：' + (error && error.message ? error.message : String(error)))
+        } finally {
+          setPicking(false)
         }
       }
 
@@ -3636,13 +3665,23 @@ window.__ModuleLoader__.load({
             h('h3', null, '添加项目文件夹'),
             h('button', { type: 'button', className: 'f10-btn f10-btn--sm', onClick: () => setModalMode('') }, icon('close'), '关闭')),
           h('div', { className: 'f10-modal-body' },
-            field('本地项目文件夹绝对路径', h('input', {
-              type: 'text',
-              value: addPathInput,
-              placeholder: '填写项目文件夹的完整路径',
-              onChange: event => { setAddPathInput(event.target.value); setModalError('') },
-              onKeyDown: event => { if (event.key === 'Enter') void addFolder() },
-            }), true),
+            field('本地项目文件夹绝对路径', h('div', { className: 'f10-input-group' },
+              h('input', {
+                type: 'text',
+                value: addPathInput,
+                placeholder: '填写项目文件夹的完整路径，或点击右侧选择',
+                onChange: event => { setAddPathInput(event.target.value); setModalError('') },
+                onKeyDown: event => { if (event.key === 'Enter') void addFolder() },
+              }),
+              h('button', {
+                type: 'button',
+                className: 'f10-btn',
+                disabled: picking || modalBusy,
+                title: '选择文件夹',
+                'aria-label': '选择文件夹',
+                style: { flex: '0 0 auto', width: '29px', minWidth: 0, padding: '0', fontSize: '14px', fontWeight: 400, letterSpacing: '1px' },
+                onClick: () => { void browseFolder() },
+              }, '···')), true),
             h('div', { style: { fontSize: '12px', color: 'var(--f10-faint)' } },
               '将自动扫描该目录下包含的 F10（Gradle）、F9（Maven/Tomcat7）及配套或独立的 Web 前端工程；若该路径曾被清理隐藏，将直接恢复展示。'),
             modalError ? h('div', { className: 'f10-notice f10-notice--error' }, modalError) : null),

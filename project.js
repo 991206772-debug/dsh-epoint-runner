@@ -785,11 +785,13 @@ async function inspectF10Project(directory, { workspaceRoot = '', envContext = n
   }
 }
 
-async function inspectF9Project(directory, { workspaceRoot = '', pomText = null, pom = null, envContext = null } = {}) {
+async function inspectF9Project(directory, { workspaceRoot = '', pomText = null, pom = null, envContext = null, inheritedTomcatPlugin = null } = {}) {
   const rawPom = pomText ?? await textFile(join(directory, 'pom.xml'))
   if (!rawPom) return null
   const parsedPom = pom ?? parsePomMetadata(rawPom)
-  if (!parsedPom || parsedPom.packaging !== 'war' || !parsedPom.hasTomcat7Plugin) return null
+  if (!parsedPom || parsedPom.packaging !== 'war') return null
+  // war 自身未声明 tomcat7 插件时，允许沿用 <parent> 继承链上父 pom 的插件声明
+  if (!parsedPom.hasTomcat7Plugin && !inheritedTomcatPlugin?.pom?.hasTomcat7Plugin) return null
 
   const webXmlPath = join(directory, 'src', 'main', 'webapp', 'WEB-INF', 'web.xml')
   const [webXmlRaw, jdbcText, hasAppProps, hasAppMicroProps, hasRebelXml] = await Promise.all([
@@ -808,10 +810,14 @@ async function inspectF9Project(directory, { workspaceRoot = '', pomText = null,
 
   const name = parsedPom.artifactId || basename(directory)
   const displayName = buildDisplayName(directory, name, workspaceRoot)
-  const placeholderCtx = { artifactId: name, properties: parsedPom.properties }
+  // 父 pom 属性先合并、war 自身属性覆盖（与 Maven 继承语义一致），供占位符解析使用
+  const parentProps = inheritedTomcatPlugin?.pom?.properties || {}
+  const mergedProps = { ...parentProps, ...parsedPom.properties }
+  const placeholderCtx = { artifactId: name, properties: mergedProps }
 
   const rawPluginPort = resolvePomPlaceholders(parsedPom.tomcatPluginPort, placeholderCtx)
-  const rawPropPort = resolvePomPlaceholders(parsedPom.properties['maven.tomcat.port'], placeholderCtx)
+    || resolvePomPlaceholders(inheritedTomcatPlugin?.pom?.tomcatPluginPort ?? '', placeholderCtx)
+  const rawPropPort = resolvePomPlaceholders(mergedProps['maven.tomcat.port'], placeholderCtx)
   let rawPort = '8080'
   let tomcatPortSource = 'default'
   if (rawPluginPort) {
@@ -824,7 +830,8 @@ async function inspectF9Project(directory, { workspaceRoot = '', pomText = null,
   const port = /^\d+$/.test(rawPort) && Number(rawPort) > 0 && Number(rawPort) <= 65535 ? Number(rawPort) : null
 
   const rawPluginPath = resolvePomPlaceholders(parsedPom.tomcatPluginPath, placeholderCtx)
-  const rawPropPath = resolvePomPlaceholders(parsedPom.properties['maven.tomcat.path'], placeholderCtx)
+    || resolvePomPlaceholders(inheritedTomcatPlugin?.pom?.tomcatPluginPath ?? '', placeholderCtx)
+  const rawPropPath = resolvePomPlaceholders(mergedProps['maven.tomcat.path'], placeholderCtx)
   let rawPath = '/' + name
   let tomcatPathSource = 'default'
   if (rawPluginPath) {
@@ -953,6 +960,7 @@ async function scanWorkspaceForMaven(root, envContext = null) {
           groupId: pom.groupId,
           artifactId: pom.artifactId,
           packaging: pom.packaging,
+          hasTomcat7Plugin: pom.hasTomcat7Plugin,
           isAggregator,
           hasRebelXml,
           parentCoord: pom.parentGroupId && pom.parentArtifactId ? `${pom.parentGroupId}:${pom.parentArtifactId}` : null,
@@ -1016,6 +1024,35 @@ async function scanWorkspaceForMaven(root, envContext = null) {
       if (resolvedModDir) agg.moduleArgByDir.set(resolvedModDir, modPath)
     }))
   }))
+
+  // 兜底识别：war 自身未声明 tomcat7 插件时，按 <parent> 坐标回查已扫描到的父 pom 继承
+  const recognized = new Set(projects.map(p => p.directory))
+  for (const node of byDir.values()) {
+    if (node.packaging !== 'war' || node.hasTomcat7Plugin || recognized.has(node.directory)) continue
+    const seenCoords = new Set([node.coord])
+    let coord = node.parentCoord
+    let holder = null
+    while (coord && !seenCoords.has(coord)) {
+      seenCoords.add(coord)
+      const candidate = pickClosestMavenNode(byCoord, coord, node.directory)
+      if (!candidate) break
+      if (candidate.hasTomcat7Plugin) {
+        holder = candidate
+        break
+      }
+      coord = candidate.parentCoord
+    }
+    if (!holder) continue
+    const holderPomText = await textFile(join(holder.directory, 'pom.xml'))
+    const holderPom = holderPomText ? parsePomMetadata(holderPomText) : null
+    if (!holderPom?.hasTomcat7Plugin) continue
+    const f9 = await inspectF9Project(node.directory, {
+      workspaceRoot: root,
+      envContext,
+      inheritedTomcatPlugin: { pomText: holderPomText, pom: holderPom },
+    })
+    if (f9) projects.push(f9)
+  }
 
   return { projects, frontendCandidates, byCoord, byDir, aggregators }
 }
@@ -1152,11 +1189,29 @@ export async function inspectProject(directory, options = {}) {
   const f10 = await inspectF10Project(directory, { ...options, envContext })
   if (f10) return f10
 
-  const f9 = await inspectF9Project(directory, { ...options, envContext })
+  let f9 = await inspectF9Project(directory, { ...options, envContext })
+  let f9Index = null
+  if (!f9) {
+    // war 自身未声明 tomcat7 插件时，扫描所在工作区按父 pom 继承兜底识别
+    const pomText = await textFile(join(directory, 'pom.xml'))
+    const pom = pomText ? parsePomMetadata(pomText) : null
+    if (pom && pom.packaging === 'war' && !pom.hasTomcat7Plugin) {
+      const scopeRoot = options.workspaceRoot || dirname(directory)
+      if (scopeRoot && scopeRoot !== directory) {
+        const index = await scanWorkspaceForMaven(scopeRoot, envContext).catch(() => null)
+        const realDir = await realpath(directory).catch(() => directory)
+        const rescued = index?.projects.find(p => p.framework === 'f9' && p.directory === realDir) ?? null
+        if (rescued) {
+          f9 = rescued
+          f9Index = index
+        }
+      }
+    }
+  }
   if (f9) {
     const scopeRoot = options.workspaceRoot || dirname(directory)
     if (scopeRoot && scopeRoot !== directory) {
-      const index = await scanWorkspaceForMaven(scopeRoot, envContext).catch(() => null)
+      const index = f9Index ?? await scanWorkspaceForMaven(scopeRoot, envContext).catch(() => null)
       if (index) attachMavenTopology([f9], index)
     }
     return f9
@@ -1197,6 +1252,21 @@ export async function discoverProjects(cwd, options = {}) {
       if (index) attachMavenTopology([currentF9], index)
     }
     return [currentF9]
+  }
+
+  // 直接添加 war 目录但自身未声明 tomcat7 插件时，扫描上级目录按父 pom 继承兜底识别
+  const rootPomText = await textFile(join(root, 'pom.xml'))
+  const rootPom = rootPomText ? parsePomMetadata(rootPomText) : null
+  if (rootPom && rootPom.packaging === 'war' && !rootPom.hasTomcat7Plugin) {
+    const parentRoot = dirname(root)
+    if (parentRoot && parentRoot !== root) {
+      const index = await scanWorkspaceForMaven(parentRoot, envContext).catch(() => null)
+      const rescued = index?.projects.find(p => p.framework === 'f9' && p.directory === root) ?? null
+      if (rescued) {
+        attachMavenTopology([rescued], index)
+        return [rescued]
+      }
+    }
   }
 
   const currentFe = await inspectFrontendProject(root, { workspaceRoot: '', envContext })
