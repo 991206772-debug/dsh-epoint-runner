@@ -1,8 +1,9 @@
-import { createHash } from 'node:crypto'
-import { access, copyFile, mkdir, readdir, rename, writeFile } from 'node:fs/promises'
+import { createHash, randomUUID } from 'node:crypto'
+import { access, copyFile, mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { request as httpRequest } from 'node:http'
 import { createConnection, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { basename, join, win32 } from 'node:path'
+import { basename, dirname, join, win32 } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 import { detectJrebelAgent, inspectEffectiveEnvironment } from './settings.js'
 import { javaArchitecture, resolveJrebelJvmOption } from './jrebel.js'
@@ -43,6 +44,36 @@ function applicationIsListening(port) {
     socket.once('connect', () => finish(true))
     socket.once('error', () => finish(false))
     socket.once('timeout', () => finish(false))
+  })
+}
+
+function applicationHttpReady(targetUrl, port) {
+  return new Promise(resolve => {
+    let path = '/'
+    try {
+      if (targetUrl) path = new URL(targetUrl).pathname || '/'
+    } catch {
+      path = '/'
+    }
+    const req = httpRequest({
+      host: '127.0.0.1',
+      port,
+      path,
+      method: 'HEAD',
+      timeout: 1200,
+    }, res => {
+      res.resume()
+      req.destroy()
+      resolve(true)
+    })
+    req.on('timeout', () => {
+      req.destroy()
+      resolve(false)
+    })
+    req.on('error', () => {
+      resolve(false)
+    })
+    req.end()
   })
 }
 
@@ -158,11 +189,13 @@ export function buildMavenArguments({
   goals = ['tomcat7:run'],
   profile = '',
   settings = '',
+  updateSnapshots = false,
   extraArgs = [],
 } = {}) {
   const argv = [...cmdPrefix(), mavenBin, '-B']
   if (settings) argv.push('-s', settings)
   if (profile) argv.push('-P' + profile)
+  if (updateSnapshots === true) argv.push('-U')
   if (Array.isArray(extraArgs) && extraArgs.length) argv.push(...extraArgs)
   argv.push(...goals)
   return argv
@@ -251,9 +284,90 @@ async function collectBuiltJars(buildDir) {
   return jars
 }
 
+export function createTimingsStore({ filePath = '' } = {}) {
+  let loadPromise = null
+  let entries = {}
+  let writeChain = Promise.resolve()
+
+  function keyOf(directory) {
+    return String(directory || '').trim().replace(/[\\/]+$/, '').toLowerCase()
+  }
+
+  function ensureLoaded() {
+    if (!filePath) return
+    loadPromise ??= readFile(filePath, 'utf8').then(raw => {
+      const parsed = JSON.parse(raw)
+      if (parsed && typeof parsed.projects === 'object' && parsed.projects) {
+        entries = parsed.projects
+      }
+    }).catch(() => {})
+    return loadPromise
+  }
+
+  function sanitizeStages(stages) {
+    return (Array.isArray(stages) ? stages : [])
+      .filter(s => s && s.id && s.status === 'ok')
+      .map(s => ({
+        id: s.id,
+        label: s.label,
+        durationMs: typeof s.durationMs === 'number' ? s.durationMs : 0,
+      }))
+  }
+
+  function get(directory) {
+    const key = keyOf(directory)
+    return key ? (entries[key] || null) : null
+  }
+
+  function snapshot() {
+    const out = {}
+    for (const [k, item] of Object.entries(entries)) {
+      if (item?.directory) out[item.directory] = item
+    }
+    return out
+  }
+
+  async function load() {
+    await ensureLoaded()
+    return snapshot()
+  }
+
+  async function record({ directory, framework = 'f10', name = '', durationMs, stages = [] }) {
+    if (!directory || !Number.isFinite(durationMs) || durationMs < 0) return null
+    await ensureLoaded()
+    const key = keyOf(directory)
+    if (!key) return null
+    const prev = entries[key]
+    const cleanDuration = Math.round(durationMs)
+    const next = {
+      directory,
+      framework,
+      name,
+      lastDurationMs: cleanDuration,
+      bestDurationMs: prev && Number.isFinite(prev.bestDurationMs) ? Math.min(prev.bestDurationMs, cleanDuration) : cleanDuration,
+      runCount: (prev?.runCount || 0) + 1,
+      updatedAt: new Date().toISOString(),
+      lastStages: sanitizeStages(stages),
+    }
+    entries[key] = next
+    if (filePath) {
+      const payload = JSON.stringify({ version: 1, projects: entries }, null, 2)
+      writeChain = writeChain.then(async () => {
+        await mkdir(dirname(filePath), { recursive: true })
+        await writeFile(filePath, payload, 'utf8')
+      }).catch(() => {})
+      await writeChain
+    }
+    return next
+  }
+
+  return { load, get, snapshot, record }
+}
+
 export function createRunner({
   spawnTerminal,
   getEnvironment = null,
+  timingsStore = null,
   checkLauncher,
   checkFrontendLauncher = (launcher = PNPM_LAUNCHER) => checkExecutable(launcher),
   checkMavenLauncher = mavenBin => checkExecutable(mavenBin),
@@ -261,8 +375,10 @@ export function createRunner({
   checkFileExists = filePath => access(filePath),
   portBusy = portIsBusy,
   listening = applicationIsListening,
+  httpReady = applicationHttpReady,
   stopGraceMs = 5000,
 }) {
+  const effectiveTimingsStore = timingsStore || createTimingsStore()
   const hasCustomCheckLauncher = typeof checkLauncher === 'function'
   const verifyLauncherBin = hasCustomCheckLauncher
     ? checkLauncher
@@ -287,10 +403,108 @@ export function createRunner({
     if (run.events.length > 20) run.events.shift()
   }
 
+  function buildInitialStages({ target, framework, syncLabel = '' }) {
+    const raw = target === 'frontend'
+      ? [
+          { id: 'pre', label: '环境与端口检查' },
+          { id: 'boot', label: '启动开发服务' },
+          { id: 'ready', label: '服务启动成功' },
+        ]
+      : (framework === 'f9'
+        ? [
+            { id: 'pre', label: '环境与端口检查' },
+            ...(syncLabel ? [{ id: 'sync', label: syncLabel }] : []),
+            { id: 'boot', label: '启动 Maven / Tomcat' },
+            { id: 'ready', label: '服务启动成功' },
+          ]
+        : [
+            { id: 'pre', label: '环境与端口检查' },
+            { id: 'gradle', label: 'Gradle 配置编译' },
+            { id: 'boot', label: 'Spring Boot 启动' },
+            { id: 'ready', label: '服务启动成功' },
+          ])
+    return raw.map(item => ({
+      id: item.id,
+      label: item.label,
+      status: 'pending',
+      startedAtMs: null,
+      endedAtMs: null,
+      durationMs: null,
+      ...(item.id === 'sync' ? { subSteps: [] } : {}),
+    }))
+  }
+
+  function beginStage(run, id, now = Date.now()) {
+    if (!Array.isArray(run?.stages)) return null
+    for (const s of run.stages) {
+      if (s.id !== id && s.status === 'running') {
+        s.status = 'ok'
+        s.endedAtMs = now
+        s.durationMs = s.startedAtMs ? Math.max(0, now - s.startedAtMs) : 0
+      }
+    }
+    const target = run.stages.find(s => s.id === id)
+    if (!target) return null
+    if (target.status !== 'running') {
+      target.status = 'running'
+      target.startedAtMs = now
+      target.endedAtMs = null
+      target.durationMs = null
+    }
+    return target
+  }
+
+  function finishRunStages(run, outcomeStatus = 'ok', now = Date.now()) {
+    if (!Array.isArray(run?.stages)) return
+    for (const s of run.stages) {
+      if (s.status === 'running') {
+        s.status = outcomeStatus
+        s.endedAtMs = now
+        s.durationMs = s.startedAtMs ? Math.max(0, now - s.startedAtMs) : 0
+        if (Array.isArray(s.subSteps)) {
+          for (const sub of s.subSteps) {
+            if (sub.status === 'running') {
+              sub.status = outcomeStatus
+              sub.endedAtMs = now
+              sub.durationMs = sub.startedAtMs ? Math.max(0, now - sub.startedAtMs) : 0
+            }
+          }
+        }
+      } else if (outcomeStatus === 'ok' && s.id === 'ready' && s.status === 'pending') {
+        s.status = 'ok'
+        s.startedAtMs = now
+        s.endedAtMs = now
+        s.durationMs = 0
+      }
+    }
+  }
+
+  function formatStages(run) {
+    return (run?.stages || []).map(s => ({
+      id: s.id,
+      label: s.label,
+      status: s.status,
+      startedAtMs: s.startedAtMs,
+      endedAtMs: s.endedAtMs,
+      durationMs: s.durationMs,
+      ...(Array.isArray(s.subSteps) ? {
+        subSteps: s.subSteps.map(sub => ({
+          id: sub.id,
+          label: sub.label,
+          status: sub.status,
+          startedAtMs: sub.startedAtMs,
+          endedAtMs: sub.endedAtMs,
+          durationMs: sub.durationMs,
+        })),
+      } : {}),
+    }))
+  }
+
   function append(run, text, isBackendRun = true) {
     const line = stripVTControlCharacters(text).replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trimEnd()
     if (!line) return
     run.logs.push(line.slice(0, MAX_LINE_LENGTH))
+    run.logEnd = (run.logEnd || 0) + 1
     if (run.logs.length > LOG_LIMIT) run.logs.shift()
     if (!isBackendRun || !run.active || run.status === 'stopping') return
 
@@ -302,15 +516,15 @@ export function createRunner({
       if (localMatch) {
         run.resolvedUrl = localMatch[1]
         run.startMarker = true
-        void markReady(run)
+        void markReady(run, true)
       } else if (/\bready in \d+/i.test(line) || /\bApp running at:/i.test(line)) {
         run.startMarker = true
-        void markReady(run)
+        void markReady(run, true)
       }
       return
     }
 
-    if (run.debug && run.debugPattern.test(line)) {
+    if (run.debug && run.debugPattern?.test(line)) {
       if (run.debugSuspend === false) {
         if (!run.debugPortAnnounced) {
           run.debugPortAnnounced = true
@@ -335,10 +549,10 @@ export function createRunner({
         run.tomcatLoading = true
         void markReady(run)
       }
-      if (/Starting ProtocolHandler|开始协议处理句柄/i.test(line)
+      if (/Starting ProtocolHandler|开始协议处理句柄|\bServer startup in\b/i.test(line)
         || (mainClassShort && line.includes('Started ' + mainClassShort + ' in '))) {
         run.startMarker = true
-        void markReady(run)
+        void markReady(run, true)
       }
       if (/JRebel:\s+(?:Directory|Monitoring)/i.test(line)) {
         run.hotloadReady = true
@@ -353,9 +567,12 @@ export function createRunner({
     if (run.status === 'waiting-debugger' && mainClassShort && line.includes('Starting ' + mainClassShort)) {
       run.status = 'starting'
     }
+    if (mainClassShort && line.includes('Starting ' + mainClassShort) && run.stages?.some(s => s.id === 'boot' && s.status === 'pending')) {
+      beginStage(run, 'boot')
+    }
     if (mainClassShort && line.includes('Started ' + mainClassShort + ' in ')) {
       run.startMarker = true
-      void markReady(run)
+      void markReady(run, true)
     }
     if (/ClassFile\s*监控服务已启动|ClassFile\s*\+\s*静态资源\s*监控服务/.test(line)) {
       run.hotloadReady = true
@@ -366,20 +583,73 @@ export function createRunner({
     }
   }
 
-  async function markReady(run) {
-    if (!run.active || (!run.startMarker && !run.tomcatLoading) || run.status === 'stopping' || run.status === 'running') return
-    if (await listening(run.port) && run.active && run.status !== 'stopping') {
+  function formatDurationShort(ms) {
+    const sec = Math.max(0, ms) / 1000
+    if (sec < 60) return `${sec < 10 ? sec.toFixed(1) : Math.round(sec)}s`
+    const m = Math.floor(sec / 60)
+    const s = Math.floor(sec % 60)
+    return `${m}m${String(s).padStart(2, '0')}s`
+  }
+
+  async function markReady(run, recheckIfBusy = false) {
+    if (!run.active || run.readyAtMs != null || (!run.startMarker && !run.tomcatLoading) || run.status === 'stopping') return
+    if (run.checkingReady) {
+      if (recheckIfBusy) run.recheckReady = true
+      return
+    }
+    run.checkingReady = true
+    try {
+      const ready = (run.framework === 'f9' && !run.startMarker && run.tomcatLoading)
+        ? await httpReady(run.project?.url, run.port)
+        : await listening(run.port)
+      if (!ready || !run.active || run.status === 'stopping') return
+      const now = Date.now()
       run.status = 'running'
+      run.readyAtMs = now
+      run.readyDurationMs = run.startedAtMs ? Math.max(0, now - run.startedAtMs) : null
+      finishRunStages(run, 'ok', now)
+      const durText = typeof run.readyDurationMs === 'number' ? `（耗时 ${formatDurationShort(run.readyDurationMs)}）` : ''
       const readyUrl = run.target === 'frontend' ? (run.resolvedUrl || run.url) : run.project.url
-      recordEvent(run, 'ok', `已就绪${readyUrl ? '：' + readyUrl : ''}`)
+      recordEvent(run, 'ok', `已就绪${durText}${readyUrl ? '：' + readyUrl : ''}`)
+      const timingDir = run.timingKey || run.project?.directory
+      if (timingDir && typeof run.readyDurationMs === 'number') {
+        void effectiveTimingsStore.record({
+          directory: timingDir,
+          framework: run.framework || run.project.framework || 'f10',
+          name: run.target === 'frontend' ? (run.frontendSpec?.name || run.project.name || '') : (run.project.name || ''),
+          durationMs: run.readyDurationMs,
+          stages: run.stages,
+        }).catch(() => {})
+      }
+    } finally {
+      run.checkingReady = false
+      if (run.recheckReady && run.active && run.readyAtMs == null && run.status === 'starting') {
+        run.recheckReady = false
+        void markReady(run)
+      }
     }
   }
 
-  function formatStatus(run, includeLogs = false, target = 'backend') {
+  function readLogs(run, cursor) {
+    if (cursor == null) return { logs: run.logs.slice() }
+    run.logStreamId ??= randomUUID()
+    const end = run.logEnd || 0
+    const start = end - run.logs.length
+    const [stream, position] = cursor.split(':')
+    const offset = Number(position)
+    // Keep only the overlap with the current buffer after rollover or clear.
+    const logKeep = stream === run.logStreamId && Number.isSafeInteger(offset) && offset >= start && offset <= end
+      ? offset - start : 0
+    return { logs: run.logs.slice(logKeep), logKeep, logCursor: run.logStreamId + ':' + end }
+  }
+
+  function formatStatus(run, includeLogs = false, target = 'backend', projectDirHint = '', logCursor = null) {
+    const fallbackDir = run?.timingKey || run?.project?.directory || projectDirHint
+    const lastTiming = fallbackDir ? effectiveTimingsStore.get(fallbackDir) : null
     if (!run) {
       return target === 'frontend'
-        ? { status: 'idle', active: false, port: null, url: null, installing: false, installState: null, missingDeps: false, recentEvents: [], ...(includeLogs ? { logs: [] } : {}) }
-        : { status: 'idle', active: false, hotloadReady: false, hotloadCount: 0, compiling: false, compileState: null, recentEvents: [], ...(includeLogs ? { logs: [] } : {}) }
+        ? { status: 'idle', active: false, port: null, url: null, installing: false, installState: null, missingDeps: false, lastTiming, stages: [], recentEvents: [], ...(includeLogs ? { logs: [] } : {}) }
+        : { status: 'idle', active: false, hotloadReady: false, hotloadCount: 0, compiling: false, compileState: null, lastTiming, stages: [], recentEvents: [], ...(includeLogs ? { logs: [] } : {}) }
     }
     if ((run.startMarker || run.tomcatLoading) && run.status === 'starting') void markReady(run)
     const recentEvents = (run.events || []).slice(-10).reverse()
@@ -391,13 +661,20 @@ export function createRunner({
         port: run.port,
         url: run.resolvedUrl || run.url,
         startedAt: run.startedAt,
+        startedAtMs: run.startedAtMs || null,
+        readyAtMs: run.readyAtMs || null,
+        readyDurationMs: run.readyDurationMs ?? null,
+        endedAtMs: run.endedAtMs || null,
+        stages: formatStages(run),
+        lastTiming,
+        previousTiming: run.previousTiming || null,
         exitCode: run.exitCode,
         error: run.error,
         installing: Boolean(run.installing),
         installState: run.installState || null,
         missingDeps: Boolean(run.missingDeps),
         recentEvents,
-        ...(includeLogs ? { logs: run.logs.slice() } : {}),
+        ...(includeLogs ? readLogs(run, logCursor) : {}),
       }
     }
     return {
@@ -408,8 +685,15 @@ export function createRunner({
       debugPort: run.debug ? run.debugPort : null,
       debugSuspend: run.debug ? run.debugSuspend !== false : null,
       profile: run.effectiveProfile,
-      debugAddress: run.active && run.debug ? '127.0.0.1:' + run.debugPort : null,
+      debugAddress: run.active && run.debug && run.debugPort ? '127.0.0.1:' + run.debugPort : null,
       startedAt: run.startedAt,
+      startedAtMs: run.startedAtMs || null,
+      readyAtMs: run.readyAtMs || null,
+      readyDurationMs: run.readyDurationMs ?? null,
+      endedAtMs: run.endedAtMs || null,
+      stages: formatStages(run),
+      lastTiming,
+      previousTiming: run.previousTiming || null,
       exitCode: run.exitCode,
       error: run.error,
       hotloadReady: Boolean(run.hotloadReady),
@@ -420,19 +704,20 @@ export function createRunner({
       jrebel: Boolean(run.jrebel),
       syncModules: run.syncModules !== false,
       recentEvents,
-      ...(includeLogs ? { logs: run.logs.slice() } : {}),
+      ...(includeLogs ? readLogs(run, logCursor) : {}),
     }
   }
 
-  function status(directory, includeLogs = false) {
+  function status(directory, includeLogs = false, logCursor = null) {
     const run = runs.get(directory)
-    return formatStatus(run, includeLogs, run?.target || 'backend')
+    return formatStatus(run, includeLogs, run?.target || 'backend', directory, logCursor)
   }
 
-  function statusFrontend(directory, includeLogs = false) {
+  function statusFrontend(directory, includeLogs = false, logCursor = null) {
     const direct = runs.get(directory)
-    const run = direct?.target === 'frontend' ? direct : runs.get(frontendKey(directory))
-    return formatStatus(run, includeLogs, 'frontend')
+    const key = direct?.target === 'frontend' ? directory : frontendKey(directory)
+    const run = direct?.target === 'frontend' ? direct : runs.get(key)
+    return formatStatus(run, includeLogs, 'frontend', run?.timingKey || key, logCursor)
   }
 
   function watch(run, handle) {
@@ -453,9 +738,11 @@ export function createRunner({
     const finish = (outcome, error) => {
       flush()
       run.active = false
+      run.endedAtMs = Date.now()
       run.exitCode = outcome?.exitCode
       const stopped = run.status === 'stopping' || (!error && run.exitCode === 0)
       run.status = stopped ? 'stopped' : 'failed'
+      finishRunStages(run, stopped ? 'stopped' : 'failed', run.endedAtMs)
       const exitLabel = run.target === 'frontend' ? '前端服务' : (run.framework === 'f9' ? 'Maven / Tomcat' : 'Gradle')
       if (!stopped) run.error = error ? message(error) : `${exitLabel} 已退出，退出码 ` + (run.exitCode ?? '未知')
       recordEvent(run, stopped ? 'info' : 'error', run.error || `已停止（端口 :${run.port} 已释放）`)
@@ -467,46 +754,109 @@ export function createRunner({
     )
   }
 
-  function assertPortsAvailable(requestedPorts) {
+  function collectActiveRunPorts() {
+    const activePorts = new Map()
     for (const other of runs.values()) {
       if (!other.active) continue
-      if (other.ports.some(port => requestedPorts.includes(port))) {
-        throw new Error('另一个由插件启动的服务正在使用所需端口')
+      for (const [port, label] of other.portChecks || []) {
+        if (!activePorts.has(port)) {
+          activePorts.set(port, {
+            ownerName: other.project?.displayName || other.project?.name || other.cwd || '另一个服务',
+            label,
+          })
+        }
       }
+    }
+    return activePorts
+  }
+
+  function assertPortsAvailable(checks) {
+    const activePorts = collectActiveRunPorts()
+    for (const [port, reqLabel] of checks) {
+      const hit = activePorts.get(port)
+      if (!hit) continue
+      const kindLabel = hit.label || reqLabel || ''
+      const kindText = kindLabel ? `${kindLabel}端口` : '端口'
+      const hint = kindLabel === '调试'
+        ? '（可取消勾选「开启断点调试」或在「项目配置」修改调试端口）'
+        : ''
+      throw new Error(`服务「${hit.ownerName}」正在使用所需端口 ${port}（${kindText}）${hint}`)
     }
   }
 
-  function buildF9PrebuildSteps(project, settings, mavenBin) {
+  async function allocateAvailableDebugPort(run) {
+    const startPort = run.preferredDebugPort
+    const maxPort = Math.min(65535, startPort + 49)
+    for (let candidate = startPort; candidate <= maxPort; candidate++) {
+      if (collectActiveRunPorts().has(candidate)) continue
+      run.portChecks.push([candidate, '调试'])
+      let busy = true
+      try {
+        busy = await portBusy(candidate)
+      } catch {
+        // 此端口无法验证，尝试下一个候选。
+      }
+      if (!busy && !run.controller.signal.aborted) return candidate
+      run.portChecks.pop()
+      if (run.controller.signal.aborted) return null
+    }
+    throw new Error(`无法找到空闲的调试端口（已检查 ${startPort} 至 ${maxPort}）`)
+  }
+
+  function buildF9PrebuildSteps(project, { mavenSettings: settings, mavenBin }, updateSnapshots) {
     const related = project.maven?.relatedModules || []
     if (!related.length) return []
     const agg = project.maven?.parentAggregator
-    if (agg && Array.isArray(agg.moduleArgs) && agg.moduleArgs.length) {
-      return [{
-        cwd: agg.directory,
-        label: agg.name,
-        argv: buildMavenArguments({
-          mavenBin,
-          goals: ['install', '-DskipTests'],
-          settings,
-          extraArgs: ['-pl', agg.moduleArgs.join(',')],
-        }),
-      }]
-    }
-    return related.map(mod => ({
+    const useReactor = Array.isArray(agg?.moduleArgs) && agg.moduleArgs.length > 0
+    // Install a required reactor root before Maven reads the child models.
+    const individualModules = useReactor ? related.filter(mod => mod.directory === agg.directory) : related
+    const steps = individualModules.map(mod => ({
       cwd: mod.directory,
-      label: mod.artifactId || mod.name,
+      label: useReactor && mod.packaging === 'pom' ? '安装父 POM' : (mod.artifactId || mod.name),
       argv: buildMavenArguments({
         mavenBin,
         goals: ['install', '-DskipTests'],
         settings,
+        updateSnapshots,
         extraArgs: mod.packaging === 'pom' ? ['-N'] : [],
       }),
     }))
+    if (useReactor) {
+      steps.push({
+        cwd: agg.directory,
+        label: agg.moduleArgs.length > 1 ? `编译 ${agg.moduleArgs.length} 个源码模块` : (agg.moduleArgs[0] || agg.name),
+        argv: buildMavenArguments({
+          mavenBin,
+          goals: ['install', '-DskipTests'],
+          settings,
+          updateSnapshots,
+          extraArgs: ['-pl', agg.moduleArgs.join(',')],
+        }),
+      })
+    }
+    return steps
   }
 
-  async function runMavenPrebuildSteps(run, steps, env) {
-    for (const step of steps) {
+  async function runMavenPrebuildSteps(run, steps, env, onUpdateSnapshotsApplied) {
+    const syncStage = beginStage(run, 'sync')
+    if (syncStage) {
+      syncStage.subSteps = steps.map((step, idx) => ({
+        id: `m-${idx}`,
+        label: step.label,
+        status: 'pending',
+        startedAtMs: null,
+        endedAtMs: null,
+        durationMs: null,
+      }))
+    }
+    for (let i = 0; i < steps.length; i++) {
+      const step = steps[i]
+      const sub = syncStage?.subSteps?.[i]
       if (run.controller.signal.aborted) return false
+      if (sub) {
+        sub.status = 'running'
+        sub.startedAtMs = Date.now()
+      }
       const displayStart = Math.max(4, step.argv.indexOf('&&') + 1)
       append(run, `[F9 预构建] (${step.label}) ${step.argv.slice(displayStart).join(' ')}`, false)
       const handle = await spawnTerminal({
@@ -520,6 +870,7 @@ export function createRunner({
         signal: run.controller.signal,
       })
       run.preBuildHandle = handle
+      if (step.argv.includes('-U')) onUpdateSnapshotsApplied?.()
 
       let tail = ''
       const flush = () => {
@@ -539,18 +890,50 @@ export function createRunner({
       const outcome = await handle.done
       flush()
       run.preBuildHandle = null
-      if (run.controller.signal.aborted) return false
+      const stepNow = Date.now()
+      if (run.controller.signal.aborted) {
+        if (sub) {
+          sub.status = 'stopped'
+          sub.endedAtMs = stepNow
+          sub.durationMs = sub.startedAtMs ? Math.max(0, stepNow - sub.startedAtMs) : 0
+        }
+        return false
+      }
       const exitCode = outcome?.exitCode ?? 1
       if (exitCode !== 0) {
+        if (sub) {
+          sub.status = 'failed'
+          sub.endedAtMs = stepNow
+          sub.durationMs = sub.startedAtMs ? Math.max(0, stepNow - sub.startedAtMs) : 0
+        }
         throw new Error(`模块 ${step.label} 构建失败（退出码 ${exitCode}）`)
+      }
+      if (sub) {
+        sub.status = 'ok'
+        sub.endedAtMs = stepNow
+        sub.durationMs = sub.startedAtMs ? Math.max(0, stepNow - sub.startedAtMs) : 0
       }
     }
     return true
   }
 
-  async function launch(run, prepareLaunch) {
+  async function launch(run, prepareLaunch, onUpdateSnapshotsApplied) {
     try {
+      beginStage(run, 'pre')
       await run.verifyLauncher()
+      if (run.controller.signal.aborted) return
+      if (run.debug && run.autoDebugPort) {
+        run.debugPort = await allocateAvailableDebugPort(run)
+        if (run.controller.signal.aborted) return
+        if (run.debugPort !== run.preferredDebugPort) {
+          const moved = `调试端口 ${run.preferredDebugPort} 不可用，已顺延至 :${run.debugPort}`
+          recordEvent(run, 'info', moved)
+          append(run, '[调试] ' + moved)
+        }
+      }
+      if (run.debug) {
+        run.debugPattern = new RegExp('\\bListening for transport dt_socket at address:\\s*(?:[^\\s:]+:)?' + run.debugPort + '\\b')
+      }
       for (const [port, label] of run.portChecks) {
         if (await portBusy(port)) throw new Error(label + '端口 ' + port + ' 已被占用')
       }
@@ -564,6 +947,8 @@ export function createRunner({
       const displayStart = Math.max(4, argv.indexOf('&&') + 1)
       recordEvent(run, 'info', '开始启动…')
       append(run, `${logTag(run)} 已执行 ` + argv.slice(displayStart).join(' '))
+      if (run.stages?.some(s => s.id === 'gradle')) beginStage(run, 'gradle')
+      else beginStage(run, 'boot')
       run.handle = await spawnTerminal({
         argv,
         cwd: run.cwd,
@@ -574,17 +959,24 @@ export function createRunner({
         graceMs: stopGraceMs,
         signal: run.controller.signal,
       })
+      if (argv.includes('-U')) onUpdateSnapshotsApplied?.()
       watch(run, run.handle)
     } catch (error) {
       if (run.status === 'stopping') return
       run.status = 'failed'
+      run.endedAtMs = Date.now()
+      finishRunStages(run, 'failed', run.endedAtMs)
       run.error = message(error)
       recordEvent(run, 'error', run.error)
       append(run, `${logTag(run)} ` + run.error)
     } finally {
       if (!run.handle) {
         run.active = false
-        if (run.status === 'stopping') run.status = 'stopped'
+        if (run.status === 'stopping') {
+          run.status = 'stopped'
+          run.endedAtMs = Date.now()
+          finishRunStages(run, 'stopped', run.endedAtMs)
+        }
       }
     }
   }
@@ -600,10 +992,15 @@ export function createRunner({
   function resolveF10LauncherPath(project, opts = {}, envSnap = null) {
     const explicit = typeof opts.gradleLauncher === 'string' ? opts.gradleLauncher.trim() : ''
     if (explicit) return explicit
+    const projTc = project?.f10?.toolchain || {}
+    if (projTc.gradleLauncher && projTc.gradleSource === 'project') {
+      return projTc.gradleLauncher
+    }
     const fromEnv = envSnap?.effective?.f10?.gradleLauncher || ''
+    if (fromEnv && envSnap?.resolved?.f10?.gradleLauncher?.source === 'manual') return fromEnv
+    if (projTc.gradleLauncher && ['wrapper', 'workspace'].includes(projTc.gradleSource)) return projTc.gradleLauncher
     if (fromEnv) return fromEnv
-    const fromProj = project?.f10?.toolchain?.gradleLauncher || ''
-    if (fromProj) return fromProj
+    if (projTc.gradleLauncher) return projTc.gradleLauncher
     if (!envSnap && hasCustomCheckLauncher) return LAUNCHER
     return ''
   }
@@ -701,12 +1098,13 @@ export function createRunner({
   }
 
   async function startFrontendSpec(project, spec, { port } = {}) {
+    if (closed) throw new Error('插件正在关闭')
     const prevRun = runs.get(spec.key)
     if (prevRun?.active) throw new Error('前端开发服务器已在运行')
     if (prevRun?.installing) throw new Error('正在安装前端依赖，请稍候')
 
     const targetPort = validPort(port ?? spec.port ?? DEFAULT_FRONTEND_PORT, '前端端口')
-    assertPortsAvailable([targetPort])
+    assertPortsAvailable([[targetPort, '前端']])
     const basePath = spec.basePath || '/'
     const expectedUrl = 'http://localhost:' + targetPort + basePath
 
@@ -718,7 +1116,6 @@ export function createRunner({
       port: targetPort,
       url: expectedUrl,
       resolvedUrl: null,
-      ports: [targetPort],
       portChecks: [[targetPort, '前端']],
       verifyLauncher: () => checkFrontendLauncher(spec.launcher).catch(() => {
         throw new Error(`找不到 ${spec.packageManager} 启动命令：${spec.launcher}，请在「环境配置」中维护路径或检查 PATH`)
@@ -727,7 +1124,14 @@ export function createRunner({
       active: true,
       logs: [],
       events: prevRun?.events ? prevRun.events.slice(-10) : [],
+      timingKey: spec.key,
+      previousTiming: effectiveTimingsStore.get(spec.key) ? { ...effectiveTimingsStore.get(spec.key) } : null,
       startedAt: new Date().toISOString(),
+      startedAtMs: Date.now(),
+      readyAtMs: null,
+      readyDurationMs: null,
+      endedAtMs: null,
+      stages: buildInitialStages({ target: 'frontend', framework: 'frontend' }),
       controller: new AbortController(),
       installing: false,
       installState: prevRun?.installState || null,
@@ -746,6 +1150,7 @@ export function createRunner({
   async function start(project, opts = {}) {
     if (closed) throw new Error('插件正在关闭')
     const envSnap = await readEnvSnapshot()
+    if (closed) throw new Error('插件正在关闭')
     if (project?.framework === 'frontend') {
       const spec = resolveFrontendSpec(project, envSnap)
       return startFrontendSpec(project, spec, { port: opts.port })
@@ -755,8 +1160,11 @@ export function createRunner({
       profile = '',
       debug = false,
       debugPort = envSnap?.effective?.defaults?.debugPort || DEFAULT_DEBUG_PORT,
+      autoDebugPort = false,
       debugSuspend = true,
       syncModules = true,
+      updateSnapshots = false,
+      onUpdateSnapshotsApplied,
       jrebel = false,
       gradleLauncher = '',
       javaHome = '',
@@ -771,12 +1179,13 @@ export function createRunner({
     }
     if (profile && !project.profiles.includes(profile)) throw new Error('该项目没有这个依赖配置')
 
-    const resolvedDebugPort = debug ? validPort(debugPort ?? DEFAULT_DEBUG_PORT, '调试端口') : DEFAULT_DEBUG_PORT
-    if (debug && project.port === resolvedDebugPort) {
-      throw new Error('应用端口和调试端口同为 ' + resolvedDebugPort)
+    const preferredDebugPort = debug ? validPort(debugPort ?? DEFAULT_DEBUG_PORT, '调试端口') : DEFAULT_DEBUG_PORT
+    const fixedDebugPort = debug && !autoDebugPort ? preferredDebugPort : null
+    if (fixedDebugPort === project.port) {
+      throw new Error('应用端口和调试端口同为 ' + fixedDebugPort)
     }
-    const requestedPorts = [project.port, ...(debug ? [resolvedDebugPort] : [])]
-    assertPortsAvailable(requestedPorts)
+    const portChecks = [[project.port, '应用'], ...(fixedDebugPort ? [[fixedDebugPort, '调试']] : [])]
+    assertPortsAvailable(portChecks)
 
     const prevRun = runs.get(project.directory)
     const effectiveProfile = profile || project.defaultProfile
@@ -790,6 +1199,9 @@ export function createRunner({
     const explicitAgent = (typeof jrebelJar === 'string' && jrebelJar.trim()) || envSnap?.settings?.f9?.jrebelJar
     const f10Launcher = isF9 ? '' : resolveF10LauncherPath(project, { gradleLauncher }, envSnap)
 
+    const relatedModules = project.maven?.relatedModules || []
+    const sourceModuleCount = relatedModules.filter(mod => mod.packaging !== 'pom').length
+    const syncLabel = sourceModuleCount ? `同步 ${sourceModuleCount} 个源码模块` : '同步 POM'
     const hotloadDirs = !isF9 && project.hotload?.classfileEnabled ? (project.hotload.classDirs || []) : []
     const run = {
       target: 'backend',
@@ -797,8 +1209,7 @@ export function createRunner({
       project,
       cwd: project.directory,
       port: project.port,
-      ports: requestedPorts,
-      portChecks: [[project.port, '应用'], ...(debug ? [[resolvedDebugPort, '调试']] : [])],
+      portChecks,
       verifyLauncher: isF9
         ? async () => {
             const detected = project.maven?.toolchain
@@ -820,10 +1231,11 @@ export function createRunner({
       logs: [],
       events: prevRun?.events ? prevRun.events.slice(-10) : [],
       debug,
-      debugPort: resolvedDebugPort,
+      debugPort: fixedDebugPort,
+      preferredDebugPort,
+      autoDebugPort: Boolean(autoDebugPort),
       debugSuspend: debug ? debugSuspend !== false : true,
       debugPortAnnounced: false,
-      debugPattern: new RegExp('\\bListening for transport dt_socket at address:\\s*(?:[^\\s:]+:)?' + resolvedDebugPort + '\\b'),
       selectedProfile: profile,
       effectiveProfile,
       mainClass: resolvedMainClass,
@@ -832,7 +1244,17 @@ export function createRunner({
       gradleLauncher: f10Launcher,
       toolchainOverrides: isF9 ? { javaHome, mavenBin, mavenSettings, jrebelJar } : (gradleLauncher ? { gradleLauncher } : null),
       tomcatLoading: false,
+      previousTiming: effectiveTimingsStore.get(project.directory) ? { ...effectiveTimingsStore.get(project.directory) } : null,
       startedAt: new Date().toISOString(),
+      startedAtMs: Date.now(),
+      readyAtMs: null,
+      readyDurationMs: null,
+      endedAtMs: null,
+      stages: buildInitialStages({
+        target: 'backend',
+        framework: isF9 ? 'f9' : 'f10',
+        syncLabel: isF9 && syncModules !== false && relatedModules.length > 0 ? syncLabel : '',
+      }),
       controller: new AbortController(),
       preBuildHandle: null,
       hotloadReady: false,
@@ -856,16 +1278,16 @@ export function createRunner({
           jrebelJar: toolchain.jrebelJar,
           jrebel: run.jrebel,
         })
-        if (run.syncModules && (project.maven?.relatedModules?.length > 0)) {
-          recordEvent(run, 'info', `正在同步 ${project.maven.relatedModules.length} 个源码模块…`)
-          const steps = buildF9PrebuildSteps(project, toolchain.mavenSettings, toolchain.mavenBin)
+        if (run.syncModules && relatedModules.length > 0) {
+          recordEvent(run, 'info', `正在${syncLabel}…`)
+          const steps = buildF9PrebuildSteps(project, toolchain, updateSnapshots)
           const preEnv = buildMavenEnv({
             javaHome: toolchain.javaHome,
             mavenBin: toolchain.mavenBin,
             jrebelJar: toolchain.jrebelJar,
             jrebel: false,
           })
-          const ok = await runMavenPrebuildSteps(run, steps, preEnv)
+          const ok = await runMavenPrebuildSteps(run, steps, preEnv, onUpdateSnapshotsApplied)
           if (!ok || run.controller.signal.aborted) return null
         }
         return {
@@ -874,10 +1296,11 @@ export function createRunner({
             goals: ['tomcat7:run'],
             profile: run.selectedProfile,
             settings: toolchain.mavenSettings,
+            updateSnapshots,
           }),
           env: startupEnv,
         }
-      })
+      }, onUpdateSnapshotsApplied)
     } else {
       run.launch = launch(run, async () => {
         const initPath = await ensureBootRunInitScript({
@@ -925,7 +1348,6 @@ export function createRunner({
         port: spec.port || DEFAULT_FRONTEND_PORT,
         url: spec.url || null,
         resolvedUrl: null,
-        ports: [],
         status: 'idle',
         active: false,
         logs: [],
@@ -1012,7 +1434,7 @@ export function createRunner({
     return formatStatus(run, true, 'frontend')
   }
 
-  async function runCompileStep(run, cwd, argv, label, env = javaUtf8Env(), logPrefix = '[F10 热编译]') {
+  async function runCompileStep(run, cwd, argv, label, env = javaUtf8Env(), logPrefix = '[F10 热编译]', onUpdateSnapshotsApplied) {
     const controller = new AbortController()
     run.compileController = controller
     const displayStart = Math.max(4, argv.indexOf('&&') + 1)
@@ -1028,6 +1450,7 @@ export function createRunner({
       signal: controller.signal,
     })
     run.compileHandle = handle
+    if (argv.includes('-U')) onUpdateSnapshotsApplied?.()
 
     let tail = ''
     const flush = () => {
@@ -1051,7 +1474,10 @@ export function createRunner({
     return outcome?.exitCode ?? 1
   }
 
-  async function hotCompile(project, { mode = 'classes', gradleLauncher = '', javaHome = '', mavenBin = '', mavenSettings = '' } = {}) {
+  async function hotCompile(project, {
+    mode = 'classes', gradleLauncher = '', javaHome = '', mavenBin = '', mavenSettings = '', updateSnapshots = false,
+    onUpdateSnapshotsApplied,
+  } = {}) {
     if (closed) throw new Error('插件正在关闭')
     const envSnap = await readEnvSnapshot()
     const isF9 = project.framework === 'f9'
@@ -1063,7 +1489,6 @@ export function createRunner({
         project,
         cwd: project.directory,
         port: project.port,
-        ports: [],
         status: 'idle',
         active: false,
         logs: [],
@@ -1119,7 +1544,7 @@ export function createRunner({
         const steps = []
 
         if (isSyncMode) {
-          steps.push(...buildF9PrebuildSteps(project, toolchain.mavenSettings, toolchain.mavenBin))
+          steps.push(...buildF9PrebuildSteps(project, toolchain, updateSnapshots))
         } else if (related.length > 0) {
           if (agg && Array.isArray(agg.moduleArgs) && agg.moduleArgs.length) {
             steps.push({
@@ -1156,11 +1581,12 @@ export function createRunner({
             goals: ['compile'],
             profile: run.selectedProfile || '',
             settings: toolchain.mavenSettings,
+            updateSnapshots: isSyncMode && updateSnapshots,
           }),
         })
 
         for (const step of steps) {
-          const exitCode = await runCompileStep(run, step.cwd, step.argv, step.label, env, logPrefix)
+          const exitCode = await runCompileStep(run, step.cwd, step.argv, step.label, env, logPrefix, onUpdateSnapshotsApplied)
           if (exitCode !== 0) {
             throw new Error(`${step.label} ${isSyncMode ? '同步' : '编译'}失败（退出码 ${exitCode}）`)
           }
@@ -1376,12 +1802,19 @@ export function createRunner({
     for (const key of ['gradleLauncher', 'javaHome', 'mavenBin', 'mavenSettings', 'jrebelJar']) {
       if (typeof overrides[key] === 'string' && overrides[key]) toolchainOverrides[key] = overrides[key]
     }
+    const nextAutoDebug = typeof overrides.autoDebugPort === 'boolean' ? overrides.autoDebugPort : Boolean(run.autoDebugPort)
+    const nextDebugPort = typeof overrides.debugPort === 'number'
+      ? overrides.debugPort
+      : (nextAutoDebug ? run.preferredDebugPort : (run.debugPort ?? run.preferredDebugPort))
     const opts = {
-      profile: run.selectedProfile,
+      profile: overrides.profile ?? run.selectedProfile,
       debug: typeof overrides.debug === 'boolean' ? overrides.debug : run.debug,
-      debugPort: typeof overrides.debugPort === 'number' ? overrides.debugPort : run.debugPort,
+      debugPort: nextDebugPort,
+      autoDebugPort: nextAutoDebug,
       debugSuspend: typeof overrides.debugSuspend === 'boolean' ? overrides.debugSuspend : run.debugSuspend,
       syncModules: typeof overrides.syncModules === 'boolean' ? overrides.syncModules : run.syncModules,
+      updateSnapshots: overrides.updateSnapshots === true,
+      onUpdateSnapshotsApplied: overrides.onUpdateSnapshotsApplied,
       jrebel: typeof overrides.jrebel === 'boolean' ? overrides.jrebel : run.jrebel,
       ...toolchainOverrides,
     }
@@ -1423,9 +1856,16 @@ export function createRunner({
         url: run.target === 'frontend' ? (run.resolvedUrl || run.url) : run.project.url,
         debug: Boolean(run.debug),
         debugPort: run.debug ? run.debugPort : null,
-        debugAddress: run.active && run.debug ? '127.0.0.1:' + run.debugPort : null,
+        debugAddress: run.active && run.debug && run.debugPort ? '127.0.0.1:' + run.debugPort : null,
         profile: run.target === 'backend' ? run.effectiveProfile : null,
         startedAt: run.startedAt,
+        startedAtMs: run.startedAtMs || null,
+        readyAtMs: run.readyAtMs || null,
+        readyDurationMs: run.readyDurationMs ?? null,
+        endedAtMs: run.endedAtMs || null,
+        stages: formatStages(run),
+        lastTiming: (run.timingKey || run.project?.directory) ? effectiveTimingsStore.get(run.timingKey || run.project.directory) : null,
+        previousTiming: run.previousTiming || null,
         exitCode: run.exitCode,
         error: run.error,
         compiling: Boolean(run.compiling),
@@ -1438,6 +1878,7 @@ export function createRunner({
 
   return {
     status,
+    portInUse: portBusy,
     statusFrontend,
     start,
     startFrontend,

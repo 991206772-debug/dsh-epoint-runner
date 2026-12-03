@@ -142,7 +142,7 @@ test('config GET/POST, check-db and clear-logs work within workspace scope', asy
   assert.equal(blockedInstall.status, 403)
 })
 
-test('discovers F9 project via API, updates pom.xml port/path via /config, and enforces sync-modules action auth', async t => {
+test('discovers F9 via API, updates pom.xml, and accepts authorized one-time dependency refresh', async t => {
   const ws = await mkdtemp(join(tmpdir(), 'dsh-f9-api-'))
   t.after(() => rm(ws, { recursive: true, force: true }))
   const warDir = join(ws, 'epoint-web-v9.5.0-sp3')
@@ -160,12 +160,18 @@ test('discovers F9 project via API, updates pom.xml port/path via /config, and e
 
   const workspace = { id: 'f9-ws', title: 'F9 开发', path: ws }
   const routes = new Map()
+  const commands = []
   apply({
     effect: callback => callback(),
     connection: { fetch: { register: route => routes.set(route.path, { methods: new Set(route.methods), fetch: route.fetch }) } },
-    sessions: { get: () => undefined },
+    sessions: { get: id => id === 'web-only' ? { header: { cwd: warDir } } : undefined },
     workspaceRegistry: { list: () => [workspace], get: id => (id === 'f9-ws' ? workspace : undefined) },
-    subprocess: { spawnTerminal() { assert.fail('This request must not spawn a process') } },
+    subprocess: { async spawnTerminal({ argv }) {
+      commands.push(argv)
+      const output = new PassThrough()
+      output.end()
+      return { output, done: Promise.resolve({ exitCode: 0 }) }
+    } },
   }, { storePath: join(ws, 'folders.json') })
   const call = (path, method, init) => {
     const pathname = new URL(path, 'http://localhost').pathname
@@ -197,6 +203,55 @@ test('discovers F9 project via API, updates pom.xml port/path via /config, and e
     body: JSON.stringify({ action: 'sync-modules', workspace: 'f9-ws', project: projectPath }),
   })
   assert.equal(blockedSync.status, 403)
+  assert.equal(commands.length, 0)
+
+  const javaHome = join(ws, 'test JDK')
+  const mavenBin = join(ws, 'test Maven', 'bin', 'mvn.cmd')
+  await mkdir(join(javaHome, 'bin'), { recursive: true })
+  await mkdir(join(ws, 'test Maven', 'bin'), { recursive: true })
+  await writeFile(join(javaHome, 'bin', 'java.exe'), '')
+  await writeFile(mavenBin, '')
+  const start = await call('/api/f10-runner/action', 'POST', {
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({
+      action: 'start', workspace: 'f9-ws', project: projectPath, profile: '', mavenBin,
+      javaHome: join(ws, 'missing JDK'), updateSnapshots: true,
+    }),
+  })
+  assert.equal(start.status, 200)
+  const rejected = await start.json()
+  assert.equal(rejected.runtime.status, 'failed')
+  assert.equal(rejected.updateSnapshotsApplied, false)
+  assert.equal(commands.length, 0)
+  for (const updateSnapshots of [true, undefined, 'true']) {
+    const sync = await call('/api/f10-runner/action', 'POST', {
+      headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+      body: JSON.stringify({ action: 'sync-modules', workspace: 'f9-ws', project: projectPath, javaHome, mavenBin, updateSnapshots }),
+    })
+    assert.equal(sync.status, 200)
+    assert.equal((await sync.json()).updateSnapshotsApplied, updateSnapshots === true ? true : undefined)
+  }
+  assert.deepEqual(commands.map(argv => argv.includes('-U')), [true, false, false])
+
+  await writeFile(join(ws, 'pom.xml'), '<project><groupId>com.epoint.frame</groupId><artifactId>epoint-frame-dependency</artifactId><version>9.5.0-sp3</version><packaging>pom</packaging></project>')
+  const direct = await (await call('/api/f10-runner/state?session=web-only', 'GET')).json()
+  assert.deepEqual(direct.projects[0].maven.relatedModules.map(mod => mod.artifactId), ['epoint-frame-dependency'])
+  const beforeSync = commands.length
+  const sync = await call('/api/f10-runner/action', 'POST', {
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({ session: 'web-only', action: 'sync-modules', project: projectPath, javaHome, mavenBin }),
+  })
+  assert.equal((await sync.json()).runtime.compileState.status, 'ok')
+  assert.deepEqual(commands.slice(beforeSync).map(argv => argv.find(arg => ['compile', 'install'].includes(arg))), ['install', 'compile'])
+
+  const statePath = '/api/f10-runner/state?session=web-only'
+  const full = (await (await call(statePath, 'GET')).json()).runtime
+  const first = (await (await call(statePath + '&logCursor=', 'GET')).json()).runtime
+  assert.ok(full.logs.length)
+  assert.deepEqual(first.logs, full.logs)
+  const next = (await (await call(statePath + '&logCursor=' + encodeURIComponent(first.logCursor), 'GET')).json()).runtime
+  assert.deepEqual(next.logs, [])
+  assert.equal(next.logKeep, full.logs.length)
 })
 
 test('folders API add/remove/restore, stop-folder, and frontend config work cleanly', async t => {
@@ -543,4 +598,143 @@ test('envSummary missingItems includes affected app names when a required tool i
   const yarnMissing = stateBody.envSummary.missingItems.find(m => m.key === 'frontend.yarnBin')
   assert.ok(yarnMissing)
   assert.ok(yarnMissing.apps.some(name => name.includes('legacy-yarn-web')))
+})
+
+test('settings/scan endpoint guards action header, returns shallow scan candidates, and project wrapper avoids false missing alarm', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-scan-api-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+
+  const ws = join(root, 'ws')
+  const f10Dir = join(ws, 'epoint-web')
+  const customToolDir = join(root, 'CustomTools')
+  const customJdk21 = join(customToolDir, 'Java', 'jdk-21.0.11_10')
+  const customLauncher = join(customToolDir, 'gradle21.cmd')
+
+  await Promise.all([
+    mkdir(join(f10Dir, 'src', 'main', 'resources'), { recursive: true }),
+    mkdir(join(customJdk21, 'bin'), { recursive: true }),
+  ])
+  await Promise.all([
+    writeFile(join(f10Dir, 'build.gradle.kts'), 'epointWebPackaging {\n  packageProfile.set("local-dev")\n}\n'),
+    writeFile(join(f10Dir, 'settings.gradle.kts'), 'rootProject.name = "epoint-web"\n'),
+    writeFile(join(customJdk21, 'bin', 'java.exe'), ''),
+    writeFile(join(customJdk21, 'release'), 'JAVA_VERSION="21.0.11"\n'),
+    writeFile(customLauncher, '@echo off\r\nset "JAVA_HOME=%~dp0Java\\jdk-21.0.11_10"\r\n'),
+  ])
+
+  const workspace = { id: 'f10-ws', title: 'F10 工作区', path: ws }
+  const routes = new Map()
+  apply({
+    effect: callback => callback(),
+    connection: { fetch: { register: route => routes.set(route.path, { methods: new Set(route.methods), fetch: route.fetch }) } },
+    sessions: { get: () => undefined },
+    workspaceRegistry: { list: () => [workspace], get: id => (id === 'f10-ws' ? workspace : undefined) },
+    subprocess: { spawnTerminal() { assert.fail('must not spawn process') } },
+  }, { storePath: join(ws, 'folders.json'), env: { PATH: '' }, scanRoots: [root] })
+
+  const stateRes = await routes.get('/api/f10-runner/state').fetch(new Request('http://localhost/api/f10-runner/state?workspace=f10-ws'))
+  const stateBody = await stateRes.json()
+  assert.ok(stateBody.envSummary.missingItems.some(m => m.key === 'f10.gradleLauncher'))
+
+  const forbidden = await routes.get('/api/f10-runner/settings/scan').fetch(
+    new Request('http://localhost/api/f10-runner/settings/scan', { method: 'POST', body: '{}' }),
+  )
+  assert.equal(forbidden.status, 403)
+
+  const scanRes = await routes.get('/api/f10-runner/settings/scan').fetch(
+    new Request('http://localhost/api/f10-runner/settings/scan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+      body: '{}',
+    }),
+  )
+  assert.equal(scanRes.status, 200)
+  const scanBody = await scanRes.json()
+  assert.equal(scanBody.f10Gradle[0]?.path, customLauncher)
+  assert.equal(scanBody.f10Gradle[0]?.deducedJavaHome, customJdk21)
+})
+
+test('system monitor HTTP endpoints report metrics, scan external port conflicts, and enforce action header on kill-port', async t => {
+  const ws = await mkdtemp(join(tmpdir(), 'dsh-f10-sysmon-'))
+  t.after(() => rm(ws, { recursive: true, force: true }))
+  const appDir = join(ws, 'epoint-web')
+  await mkdir(join(appDir, 'src', 'main', 'resources'), { recursive: true })
+  await writeFile(join(appDir, 'build.gradle.kts'), 'epointWebPackaging {\n  packageProfile.set("local-dev")\n}\n')
+  await writeFile(join(appDir, 'src', 'main', 'resources', 'application.properties'), 'server.port=8380\nserver.servlet.context-path=/epoint-web\n')
+
+  let occupied = true
+  let cpuStep = 0
+  const routes = new Map()
+  apply({
+    effect: callback => callback(),
+    connection: { fetch: { register: route => routes.set(route.path, { methods: new Set(route.methods), fetch: route.fetch }) } },
+    sessions: { get: () => undefined },
+    workspaceRegistry: { list: () => [{ id: 'ws-mon', title: 'Monitor', path: ws }], get: id => (id === 'ws-mon' ? { id: 'ws-mon', title: 'Monitor', path: ws } : undefined) },
+    subprocess: { spawnTerminal() { assert.fail('must not spawn terminal') } },
+  }, {
+    storePath: join(ws, 'folders.json'),
+    monitorOptions: {
+      platform: 'win32',
+      metricsWindowMs: 0,
+      osModule: {
+        cpus: () => (cpuStep++ === 0
+          ? [{ times: { user: 100, nice: 0, sys: 0, irq: 0, idle: 900 } }]
+          : [{ times: { user: 200, nice: 0, sys: 0, irq: 0, idle: 900 } }]),
+        totalmem: () => 8 * 1024 * 1024 * 1024,
+        freemem: () => 6 * 1024 * 1024 * 1024,
+      },
+      async execFileFn(cmd) {
+        if (cmd === 'netstat.exe') {
+          return { stdout: occupied ? '  TCP    0.0.0.0:8380    0.0.0.0:0    LISTENING    18420\r\n' : '' }
+        }
+        if (cmd === 'tasklist.exe') {
+          return { stdout: '"java.exe","18420","Console","1","150,000 K"\r\n' }
+        }
+        if (cmd === 'taskkill.exe') {
+          occupied = false
+          return { stdout: 'SUCCESS\r\n' }
+        }
+        throw new Error('unexpected ' + cmd)
+      },
+    },
+  })
+
+  const stateRes = await routes.get('/api/f10-runner/state').fetch(new Request('http://localhost/api/f10-runner/state?workspace=ws-mon'))
+  const stateJson = await stateRes.json()
+  assert.equal(stateJson.systemMetrics.memPercent, 25)
+  assert.ok(typeof stateJson.systemMetrics.cpuPercent === 'number')
+
+  const metricsRes = await routes.get('/api/f10-runner/system/metrics').fetch(new Request('http://localhost/api/f10-runner/system/metrics?force=1'))
+  assert.equal(metricsRes.status, 200)
+  assert.equal((await metricsRes.json()).memPercent, 25)
+
+  const portsRes = await routes.get('/api/f10-runner/system/ports').fetch(new Request('http://localhost/api/f10-runner/system/ports?workspace=ws-mon'))
+  assert.equal(portsRes.status, 200)
+  const portsJson = await portsRes.json()
+  assert.equal(portsJson.summary.conflictCount, 1)
+  const c8380 = portsJson.ports.find(p => p.port === 8380)
+  assert.equal(c8380.state, 'conflict')
+  assert.equal(c8380.conflictPid, 18420)
+
+  const unauthKill = await routes.get('/api/f10-runner/system/kill-port').fetch(new Request('http://localhost/api/f10-runner/system/kill-port', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pid: 18420, port: 8380 }),
+  }))
+  assert.equal(unauthKill.status, 403)
+
+  const okKill = await routes.get('/api/f10-runner/system/kill-port').fetch(new Request('http://localhost/api/f10-runner/system/kill-port', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({ pid: 18420, port: 8380 }),
+  }))
+  assert.equal(okKill.status, 200)
+  const okKillJson = await okKill.json()
+  assert.equal(okKillJson.killed, true)
+  assert.equal(okKillJson.processName, 'java.exe')
+
+  const portsAfter = await (await routes.get('/api/f10-runner/system/ports').fetch(
+    new Request('http://localhost/api/f10-runner/system/ports?workspace=ws-mon&refresh=1'),
+  )).json()
+  assert.equal(portsAfter.summary.conflictCount, 0)
 })

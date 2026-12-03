@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import test from 'node:test'
-import { buildFrontendArguments, buildMavenEnv, createRunner, resolveJrebelJvmOption } from '../runner.js'
+import { buildFrontendArguments, buildMavenEnv, createRunner, createTimingsStore, resolveJrebelJvmOption } from '../runner.js'
 
 const f9Toolchain = {
   javaHome: 'D:\\jdk8',
@@ -97,6 +97,65 @@ test('runs Gradle in the F10 directory and waits for the Spring Boot startup log
   assert.equal((await runner.stop(project.directory)).status, 'stopped')
   assert.equal(processes[0].signals, 1)
   assert.equal(processes[0].forced, 0)
+})
+
+test('concurrent readiness checks retry a closed port and record each startup once', async t => {
+  const store = createTimingsStore()
+  const probes = []
+  const { runner, processes } = fixture({
+    timingsStore: store,
+    listening: () => new Promise(resolve => probes.push(resolve)),
+  })
+  t.after(() => runner.dispose())
+  await runner.start(project)
+  processes[0].output.write('Started FrameEsfApplication in 1 second\n')
+  for (let i = 0; i < 4; i++) runner.status(project.directory)
+  assert.equal(probes.length, 1)
+  probes[0](false)
+  await tick()
+  assert.equal(runner.status(project.directory).status, 'starting')
+  runner.status(project.directory)
+  assert.equal(probes.length, 2)
+  probes[1](true)
+  await tick()
+  assert.equal(runner.status(project.directory).status, 'running')
+  assert.equal(store.get(project.directory).runCount, 1)
+})
+
+test('log cursors resume across buffer rollover, clear, restart and separate frontend output', async t => {
+  const app = { ...project, frontend: { directory: join(project.directory, 'ui'), name: 'ui', port: 5173 } }
+  const { runner, processes } = fixture({ checkFrontendLauncher: async () => {} })
+  t.after(() => runner.dispose())
+  await runner.start(app)
+  await runner.startFrontend(app)
+  const read = cursor => runner.status(app.directory, true, cursor)
+  const source = processes[0].output
+  source.write(Array.from({ length: 2000 }, (_, i) => 'old-' + i + '\n').join(''))
+  const full = read('')
+  assert.equal(full.logs.length, 2000)
+  assert.equal(full.logKeep, 0)
+  assert.deepEqual(read(full.logCursor).logs, [])
+  source.write('new line\n')
+  const next = read(full.logCursor)
+  assert.equal(next.logKeep, 1999)
+  assert.deepEqual(next.logs, ['new line'])
+  const frontend = runner.statusFrontend(app.directory, true, next.logCursor)
+  assert.equal(frontend.logKeep, 0)
+  assert.ok(frontend.logs.length)
+  assert.deepEqual(runner.statusFrontend(app.directory, true, frontend.logCursor).logs, [])
+  runner.clearLogs(app.directory)
+  assert.equal(read(next.logCursor).logKeep, 0)
+  source.write('after clear\n')
+  assert.deepEqual(read(next.logCursor).logs, ['after clear'])
+  source.write(Array.from({ length: 2000 }, (_, i) => 'later-' + i + '\n').join(''))
+  const expired = read(next.logCursor)
+  assert.equal(expired.logKeep, 0)
+  assert.deepEqual(expired.logs, read().logs)
+  await runner.restart(app)
+  const restarted = read(expired.logCursor)
+  assert.equal(restarted.logKeep, 0)
+  assert.deepEqual(restarted.logs, read().logs)
+  assert.notEqual(restarted.logCursor, expired.logCursor)
 })
 
 test('launches debug on the app JVM, and restart preserves the selected dependency profile', async () => {
@@ -396,11 +455,13 @@ test('runs F9 Maven tomcat7:run with aggregator prebuild (without JDWP/JRebel) a
       parentAggregator: {
         directory: 'D:\\ws\\epoint-aiproject-parent',
         name: 'epoint-aiproject-parent',
-        moduleArgs: ['epoint-aiproject-common', 'epoint-aiproject-api'],
+        moduleArgs: ['epoint-aiproject-common', 'epoint-aiproject-api', 'epoint-aiproject-service'],
       },
       relatedModules: [
+        { artifactId: 'epoint-aiproject-parent', packaging: 'pom', directory: 'D:\\ws\\epoint-aiproject-parent' },
         { name: 'epoint-aiproject-common', artifactId: 'epoint-aiproject-common', packaging: 'jar', directory: 'D:\\ws\\epoint-aiproject-parent\\epoint-aiproject-common' },
         { name: 'epoint-aiproject-api', artifactId: 'epoint-aiproject-api', packaging: 'jar', directory: 'D:\\ws\\epoint-aiproject-parent\\epoint-aiproject-api' },
+        { name: 'epoint-aiproject-service', artifactId: 'epoint-aiproject-service', packaging: 'jar', directory: 'D:\\ws\\epoint-aiproject-parent\\epoint-aiproject-service' },
       ],
     },
   }
@@ -409,6 +470,7 @@ test('runs F9 Maven tomcat7:run with aggregator prebuild (without JDWP/JRebel) a
     checkMavenLauncher: async () => {},
     checkJavaHome: async () => {},
     checkFileExists: async () => {},
+    httpReady: async () => true,
     async spawnTerminal(spec) {
       const output = new PassThrough()
       let exit
@@ -429,27 +491,38 @@ test('runs F9 Maven tomcat7:run with aggregator prebuild (without JDWP/JRebel) a
   })
 
   await runner.start(aiProject, { profile: 'micro', debug: true, debugPort: 5007, jrebel: true })
-  assert.equal(commands.length, 2)
-  assert.equal(commands[0].cwd, 'D:\\ws\\epoint-aiproject-parent')
-  assert.ok(commands[0].argv.includes('-pl'))
-  assert.ok(commands[0].argv.includes('epoint-aiproject-common,epoint-aiproject-api'))
-  assert.doesNotMatch(commands[0].env.MAVEN_OPTS || '', /jdwp|javaagent/)
-  assert.equal(commands[0].env.JAVA_TOOL_OPTIONS, undefined)
+  assert.equal(commands.length, 3)
+  const [parentInstall, modulesInstall, startup] = commands
+  assert.equal(parentInstall.cwd, 'D:\\ws\\epoint-aiproject-parent')
+  assert.deepEqual(parentInstall.argv.slice(-3), ['-N', 'install', '-DskipTests'])
+  assert.equal(modulesInstall.cwd, parentInstall.cwd)
+  assert.ok(modulesInstall.argv.includes('-pl'))
+  assert.ok(modulesInstall.argv.includes('epoint-aiproject-common,epoint-aiproject-api,epoint-aiproject-service'))
+  const prebuilt = runner.status(aiProject.directory)
+  const syncStage = prebuilt.stages.find(stage => stage.id === 'sync')
+  assert.equal(syncStage.label, '同步 3 个源码模块')
+  assert.equal(syncStage.subSteps.length, 2)
+  assert.ok(prebuilt.recentEvents.some(event => event.text === '正在同步 3 个源码模块…'))
+  for (const build of [parentInstall, modulesInstall]) {
+    assert.doesNotMatch(build.env.MAVEN_OPTS || '', /jdwp|javaagent|agentpath/)
+    assert.equal(build.env.JAVA_TOOL_OPTIONS, undefined)
+  }
 
-  assert.equal(commands[1].cwd, aiProject.directory)
-  assert.ok(commands[1].argv.includes('-Pmicro'))
-  assert.ok(commands[1].argv.includes('tomcat7:run'))
-  assert.equal(commands[1].env.JAVA_HOME, jdk64Dir)
-  assert.equal(commands[1].env.M2_HOME, 'D:\\maven')
-  assert.match(commands[1].env.MAVEN_OPTS, /address=127\.0\.0\.1:5007/)
-  assert.ok(commands[1].env.MAVEN_OPTS.includes(`-agentpath:${dll64}`))
+  assert.equal(startup.cwd, aiProject.directory)
+  assert.ok(startup.argv.includes('-Pmicro'))
+  assert.ok(startup.argv.includes('tomcat7:run'))
+  assert.equal(startup.env.JAVA_HOME, jdk64Dir)
+  assert.equal(startup.env.M2_HOME, 'D:\\maven')
+  assert.match(startup.env.MAVEN_OPTS, /address=127\.0\.0\.1:5007/)
+  assert.ok(startup.env.MAVEN_OPTS.includes(`-agentpath:${dll64}`))
 
-  processes[1].output.write('Listening for transport dt_socket at address: 5007\n')
+  const { output } = processes[2]
+  output.write('Listening for transport dt_socket at address: 5007\n')
   assert.equal(runner.status(aiProject.directory).status, 'waiting-debugger')
-  processes[1].output.write('[INFO] Scanning for projects...\n')
+  output.write('[INFO] Scanning for projects...\n')
   assert.equal(runner.status(aiProject.directory).status, 'starting')
-  processes[1].output.write('JRebel: Directory \'D:\\ws\\classes\' will be monitored for changes.\n')
-  processes[1].output.write('Started FrameWebServiceApplication in 5.2 seconds\n')
+  output.write('JRebel: Directory \'D:\\ws\\classes\' will be monitored for changes.\n')
+  output.write('Started FrameWebServiceApplication in 5.2 seconds\n')
   await tick()
   assert.equal(runner.status(aiProject.directory).status, 'running')
   assert.equal(runner.status(aiProject.directory).hotloadReady, true)
@@ -457,11 +530,18 @@ test('runs F9 Maven tomcat7:run with aggregator prebuild (without JDWP/JRebel) a
   // 开启 JRebel 时 hotCompile(classes) 仅执行 compile 而不触发 install
   const compileRes = await runner.hotCompile(aiProject, { mode: 'classes' })
   assert.equal(compileRes.compileState.status, 'ok')
-  assert.equal(commands.length, 4)
-  assert.ok(commands[2].argv.includes('compile'))
-  assert.ok(commands[3].argv.includes('compile'))
-  assert.equal(commands[2].argv.includes('install'), false)
-  assert.equal(commands[3].argv.includes('install'), false)
+  assert.equal(commands.length, 5)
+  for (const compile of commands.slice(3)) {
+    assert.ok(compile.argv.includes('compile'))
+    assert.equal(compile.argv.includes('install'), false)
+  }
+
+  await runner.hotCompile(aiProject, { mode: 'sync', updateSnapshots: true })
+  assert.deepEqual(commands.slice(5, 8).map(command => command.argv.includes('-U')), [true, true, true])
+  await runner.restart(aiProject, { updateSnapshots: true })
+  assert.deepEqual(commands.slice(8, 11).map(command => command.argv.includes('-U')), [true, true, true])
+  await runner.restart(aiProject)
+  assert.deepEqual(commands.slice(11).map(command => command.argv.includes('-U')), [false, false, false])
 
   await runner.dispose()
 })
@@ -491,6 +571,7 @@ test('F9 loose modules build sequentially in order, fail fast on prebuild error,
     checkMavenLauncher: async () => {},
     checkJavaHome: async () => {},
     checkFileExists: async () => {},
+    httpReady: async () => true,
     async spawnTerminal(spec) {
       const output = new PassThrough()
       let exit
@@ -604,6 +685,7 @@ test('supports non-blocking debug (debugSuspend: false) for F10 and F9 and toggl
     checkMavenLauncher: async () => {},
     checkJavaHome: async () => {},
     checkFileExists: async () => {},
+    httpReady: async () => true,
   })
 
   // F10 开启非阻塞调试（suspend=n）：即便是 5005 默认端口也通过 init-script 注入 suspend=n
@@ -831,4 +913,353 @@ test('F9 rechecks the auto-detected agent when the project uses a different JDK'
   assert.equal(commands.length, 1)
   assert.ok(commands[0].env.MAVEN_OPTS.includes(`-agentpath:${dll32}`))
   assert.match(commands[0].env.MAVEN_OPTS, /-Xmx1024m/)
+})
+
+test('autoDebugPort allocates distinct free debug ports for concurrent projects and skips busy host ports', async t => {
+  const { runner, commands } = fixture({
+    portBusy: async port => port === 5006,
+    checkLauncher: async () => {},
+    checkMavenLauncher: async () => {},
+    checkJavaHome: async () => {},
+    checkFileExists: async () => {},
+  })
+  t.after(() => runner.dispose())
+
+  const appA = {
+    ...project,
+    directory: 'D:\\workspace\\953\\epoint-web',
+    displayName: '953 / epoint-web',
+    port: 8380,
+    url: 'http://localhost:8380/epoint-web/',
+  }
+  const appB = {
+    ...f9Project,
+    directory: 'D:\\workspace\\aiproject\\epoint-web',
+    displayName: 'aiproject / epoint-web',
+    port: 8080,
+    url: 'http://localhost:8080/epoint-web/',
+    maven: { ...f9Project.maven, relatedModules: [] },
+  }
+
+  const [rtA, rtB] = await Promise.all([
+    runner.start(appA, { debug: true, debugPort: 5005, autoDebugPort: true }),
+    runner.start(appB, { debug: true, debugPort: 5005, autoDebugPort: true }),
+  ])
+  assert.equal(rtA.status, 'starting')
+  assert.equal(rtB.status, 'starting')
+  assert.equal(rtA.debugPort, 5005)
+  assert.equal(rtB.debugPort, 5007)
+  assert.ok(rtB.logs.some(line => line.includes('5007')))
+  assert.match(commands[1].env.MAVEN_OPTS, /address=127\.0\.0\.1:5007/)
+
+  // 停掉 A 后重启 B，可优先回收空闲的 5005
+  await runner.stop(appA.directory)
+  const restartedB = await runner.restart(appB)
+  assert.equal(restartedB.debugPort, 5005)
+})
+
+test('a pending automatic debug start reserves both application and debug ports', async t => {
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  let probing = false
+  const { runner, commands } = fixture({
+    checkMavenLauncher: async () => {},
+    checkJavaHome: async () => {},
+    checkFileExists: async () => {},
+    portBusy: async port => {
+      if (port === 5005 && !probing) {
+        probing = true
+        entered.resolve()
+        await release.promise
+      }
+      return false
+    },
+  })
+  const starting = runner.start(f9Project, { debug: true, debugPort: 5005, autoDebugPort: true })
+  t.after(async () => {
+    release.resolve()
+    await starting.catch(() => {})
+    await runner.dispose()
+  })
+  await entered.promise
+
+  const sameAppPort = { ...f9Project, directory: f9Project.directory + '-other' }
+  const sameDebugPort = { ...project, directory: project.directory + '-other' }
+  const attempts = await Promise.allSettled([
+    runner.start(sameAppPort),
+    runner.start(sameDebugPort, { debug: true, debugPort: 5005 }),
+  ])
+  release.resolve()
+  const runtime = await starting
+
+  assert.deepEqual(attempts.map(outcome => outcome.status), ['rejected', 'rejected'])
+  assert.match(attempts[0].reason.message, /8080（应用端口）/)
+  assert.match(attempts[1].reason.message, /5005（调试端口）/)
+  assert.equal(runtime.debugPort, 5005)
+  assert.equal(commands.length, 1)
+})
+
+test('disposing the runner during automatic debug allocation cancels the pending launch', async t => {
+  const entered = Promise.withResolvers()
+  const release = Promise.withResolvers()
+  const { runner, commands } = fixture({
+    portBusy: async port => {
+      if (port === 5005) {
+        entered.resolve()
+        await release.promise
+      }
+      return false
+    },
+  })
+  t.after(() => runner.dispose())
+
+  const starting = runner.start(project, { debug: true, autoDebugPort: true })
+  await entered.promise
+  const pending = runner.status(project.directory)
+  const closing = runner.dispose()
+  release.resolve()
+  await closing
+
+  assert.equal(pending.debugPort, null)
+  assert.equal(pending.debugAddress, null)
+  assert.equal((await starting).status, 'stopped')
+  assert.equal(commands.length, 0)
+})
+
+test('explicit port conflicts report owning service name, port kind, and port number', async t => {
+  const { runner } = fixture({
+    checkLauncher: async () => {},
+    checkMavenLauncher: async () => {},
+    checkJavaHome: async () => {},
+    checkFileExists: async () => {},
+  })
+  t.after(() => runner.dispose())
+
+  const appA = {
+    ...project,
+    directory: 'D:\\workspace\\953\\epoint-web',
+    displayName: '953 / epoint-web',
+    port: 8380,
+    url: 'http://localhost:8380/epoint-web/',
+  }
+  const appB = {
+    ...f9Project,
+    directory: 'D:\\workspace\\aiproject\\epoint-web',
+    displayName: 'aiproject / epoint-web',
+    port: 8080,
+    url: 'http://localhost:8080/epoint-web/',
+    maven: { ...f9Project.maven, relatedModules: [] },
+  }
+
+  await runner.start(appA, { debug: true, debugPort: 5005 })
+  await assert.rejects(
+    runner.start(appB, { debug: true, debugPort: 5005, autoDebugPort: false }),
+    /953 \/ epoint-web.*正在使用所需端口 5005（调试端口）/,
+  )
+  await assert.rejects(
+    runner.start({ ...appB, port: 8380, url: 'http://localhost:8380/epoint-web/' }, { debug: false }),
+    /953 \/ epoint-web.*正在使用所需端口 8380（应用端口）/,
+  )
+})
+
+test('F10 launch uses the global manual script and honors workspace discovery before PATH fallback', async t => {
+  const manual = 'E:\\configured tools\\gradle.cmd'
+  const detected = 'E:\\workspace tools\\gradle.bat'
+  let globalLauncher = manual
+  let globalSource = 'manual'
+  const { runner, commands } = fixture({
+    getEnvironment: async () => ({
+      resolved: { f10: { gradleLauncher: { source: globalSource } } },
+      effective: { f10: { gradleLauncher: globalLauncher } },
+    }),
+  })
+  t.after(() => runner.dispose())
+
+  await runner.start({ ...project, f10: { toolchain: { gradleLauncher: 'gradlew.bat', gradleSource: 'wrapper' } } })
+  assert.ok(commands[0].argv.includes(manual))
+  await runner.stop(project.directory)
+
+  globalLauncher = 'gradle.bat'
+  globalSource = 'auto'
+  await runner.start({ ...project, f10: { toolchain: { gradleLauncher: detected, gradleSource: 'workspace' } } })
+  assert.ok(commands[1].argv.includes(detected))
+})
+
+test('tracks structured startup stages, per-module F9 subSteps, failure locking, and persists timingsStore', async t => {
+  const storeDir = await mkdtemp(join(tmpdir(), 'dsh-timings-'))
+  t.after(() => rm(storeDir, { recursive: true, force: true }))
+  const timingsPath = join(storeDir, 'timings.json')
+  const store = createTimingsStore({ filePath: timingsPath })
+
+  const modProject = {
+    ...f9Project,
+    directory: join(storeDir, 'f9-web'),
+    maven: {
+      hasSpringBoot: true,
+      parentAggregator: null,
+      relatedModules: [
+        { name: 'api', artifactId: 'mod-api', packaging: 'jar', directory: join(storeDir, 'api') },
+        { name: 'svc', artifactId: 'mod-svc', packaging: 'jar', directory: join(storeDir, 'svc') },
+      ],
+      toolchain: f9Toolchain,
+    },
+  }
+
+  let prebuildExit = 0
+  const { runner, processes } = fixture({
+    timingsStore: store,
+    checkMavenLauncher: async () => {},
+    checkJavaHome: async () => {},
+    checkFileExists: async () => {},
+    async spawnTerminal(spec) {
+      const output = new PassThrough()
+      let exit
+      const done = new Promise(resolve => { exit = resolve })
+      const child = {
+        output, done, signals: 0, forced: 0,
+        exit(code) { output.end(); exit({ exitCode: code }) },
+        async signalForeground() { child.signals++; child.exit(130) },
+        async terminate() { child.forced++; child.exit(1) },
+      }
+      processes.push(child)
+      if (spec.argv.includes('install')) {
+        setTimeout(() => child.exit(prebuildExit), 15)
+      }
+      return child
+    },
+  })
+  t.after(() => runner.dispose())
+
+  // F9 启动含 2 个模块同步 + 容器就绪 -> 应完整记录阶段与持久化耗时
+  await runner.start(modProject, { syncModules: true })
+  const stBooting = runner.status(modProject.directory)
+  assert.equal(stBooting.stages.find(s => s.id === 'pre')?.status, 'ok')
+  const syncStage = stBooting.stages.find(s => s.id === 'sync')
+  assert.equal(syncStage?.status, 'ok')
+  assert.equal(syncStage?.subSteps?.length, 2)
+  assert.equal(syncStage.subSteps[0].label, 'mod-api')
+  assert.equal(syncStage.subSteps[1].status, 'ok')
+  assert.equal(stBooting.stages.find(s => s.id === 'boot')?.status, 'running')
+
+  processes.at(-1).output.write('Started FrameWebApplication in 1.1 seconds\n')
+  await tick()
+  await new Promise(resolve => setTimeout(resolve, 40))
+
+  const stReady = runner.status(modProject.directory)
+  assert.equal(stReady.status, 'running')
+  assert.equal(typeof stReady.readyDurationMs, 'number')
+  assert.equal(stReady.stages.every(s => s.status === 'ok'), true)
+  assert.ok(stReady.lastTiming?.runCount === 1)
+  assert.equal(stReady.lastTiming?.lastDurationMs, stReady.readyDurationMs)
+
+  // 从新建的 store 实例读取硬盘持久化的 timings.json
+  const reloadedStore = createTimingsStore({ filePath: timingsPath })
+  const [loaded, concurrentlyLoaded] = await Promise.all([reloadedStore.load(), reloadedStore.load()])
+  assert.deepEqual(concurrentlyLoaded, loaded)
+  assert.equal(loaded[modProject.directory]?.lastDurationMs, stReady.readyDurationMs)
+  assert.ok(loaded[modProject.directory]?.lastStages?.length >= 3)
+
+  await runner.stop(modProject.directory)
+
+  // F10 阶段与模块失败阶段验证
+  const f10Dir = join(storeDir, 'f10-app')
+  const f10App = { ...project, directory: f10Dir }
+  await runner.start(f10App)
+  assert.equal(runner.status(f10Dir).stages.find(s => s.id === 'gradle')?.status, 'running')
+  processes.at(-1).output.write('Starting FrameEsfApplication using Java 21\n')
+  await tick()
+  assert.equal(runner.status(f10Dir).stages.find(s => s.id === 'gradle')?.status, 'ok')
+  assert.equal(runner.status(f10Dir).stages.find(s => s.id === 'boot')?.status, 'running')
+  processes.at(-1).output.write('Started FrameEsfApplication in 0.8 seconds\n')
+  await tick()
+  await new Promise(resolve => setTimeout(resolve, 30))
+  assert.equal(runner.status(f10Dir).status, 'running')
+  assert.equal(runner.status(f10Dir).stages.find(s => s.id === 'ready')?.status, 'ok')
+  await runner.stop(f10Dir)
+
+  // 预构建模块失败时锁定 failed 阶段
+  prebuildExit = 1
+  const failStatus = await runner.start(modProject, { syncModules: true })
+  assert.equal(failStatus.status, 'failed')
+  const failedSync = failStatus.stages.find(s => s.id === 'sync')
+  assert.equal(failedSync?.status, 'failed')
+  assert.equal(failedSync?.subSteps?.[0]?.status, 'failed')
+})
+
+test('F9 does not mark running on early TCP bind before HTTP/ProtocolHandler ready and keeps previousTiming snapshot', async t => {
+  const store = createTimingsStore()
+  let httpOk = false
+  const { runner, processes } = fixture({
+    timingsStore: store,
+    checkMavenLauncher: async () => {},
+    checkJavaHome: async () => {},
+    checkFileExists: async () => {},
+    listening: async () => true,
+    httpReady: async () => httpOk,
+    async spawnTerminal(spec) {
+      const output = new PassThrough()
+      let exit
+      const done = new Promise(resolve => { exit = resolve })
+      const child = {
+        output, done, signals: 0, forced: 0,
+        exit(code) { output.end(); exit({ exitCode: code }) },
+        async signalForeground() { child.signals++; child.exit(130) },
+        async terminate() { child.forced++; child.exit(1) },
+      }
+      processes.push(child)
+      if (spec.argv.includes('install')) {
+        setImmediate(() => child.exit(0))
+      }
+      return child
+    },
+  })
+  t.after(() => runner.dispose())
+
+  const reactorProj = {
+    ...f9Project,
+    directory: 'D:\\ws\\aicode\\epoint-web',
+    maven: {
+      hasSpringBoot: false,
+      parentAggregator: { name: 'epoint-aicode-parent', directory: 'D:\\ws\\aicode', moduleArgs: ['aicode-api', 'aicode-action'] },
+      relatedModules: [
+        { name: 'epoint-aicode-parent', artifactId: 'epoint-aicode-parent', packaging: 'pom', directory: 'D:\\ws\\aicode' },
+        { name: 'aicode-api', artifactId: 'aicode-api', packaging: 'jar', directory: 'D:\\ws\\aicode\\aicode-api' },
+        { name: 'aicode-action', artifactId: 'aicode-action', packaging: 'jar', directory: 'D:\\ws\\aicode\\aicode-action' },
+      ],
+      toolchain: f9Toolchain,
+    },
+  }
+
+  await runner.start(reactorProj, { syncModules: true })
+  const st1 = runner.status(reactorProj.directory)
+  assert.deepEqual(st1.stages.find(s => s.id === 'sync')?.subSteps?.map(s => s.label), ['安装父 POM', '编译 2 个源码模块'])
+  assert.equal(st1.stages.find(s => s.id === 'ready')?.label, '服务启动成功')
+
+  // Tomcat 一开始打印 Running war on 并绑定端口，但应用初始化未完成（httpReady=false）时必须保持 starting
+  processes.at(-1).output.write('[INFO] Running war on http://localhost:8080/epoint-web\n')
+  await tick()
+  assert.equal(runner.status(reactorProj.directory).status, 'starting')
+  assert.equal(runner.status(reactorProj.directory).readyDurationMs, null)
+
+  // 收到 Starting ProtocolHandler 且端口监听后才真正停表
+  processes.at(-1).output.write('INFO: Starting ProtocolHandler ["http-bio-8080"]\n')
+  await tick()
+  await new Promise(resolve => setTimeout(resolve, 25))
+  const firstReady = runner.status(reactorProj.directory)
+  assert.equal(firstReady.status, 'running')
+  assert.equal(firstReady.previousTiming, null)
+  const firstDuration = firstReady.readyDurationMs
+  assert.equal(typeof firstDuration, 'number')
+
+  // 第二次启动并就绪后，previousTiming 应保持第一次的记录，而不是被本次覆盖
+  await runner.stop(reactorProj.directory)
+  httpOk = true
+  await new Promise(resolve => setTimeout(resolve, 15))
+  await runner.start(reactorProj, { syncModules: true })
+  processes.at(-1).output.write('[INFO] Running war on http://localhost:8080/epoint-web\n')
+  await tick()
+  await new Promise(resolve => setTimeout(resolve, 25))
+  const secondReady = runner.status(reactorProj.directory)
+  assert.equal(secondReady.status, 'running')
+  assert.equal(secondReady.previousTiming?.lastDurationMs, firstDuration)
 })

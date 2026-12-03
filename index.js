@@ -1,6 +1,6 @@
 import { mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { basename, dirname, isAbsolute, join } from 'node:path'
+import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path'
 import {
   getConfigFilesForFramework,
   readConfigFile,
@@ -10,8 +10,10 @@ import {
   writeConfigFile,
 } from './config.js'
 import { computeFolderGroups, discoverProjects, inspectProject } from './project.js'
-import { createRunner } from './runner.js'
-import { createSettingsStore } from './settings.js'
+import { createRunner, createTimingsStore } from './runner.js'
+import { registerRunnerTools } from './runtime-tools.js'
+import { createSystemMonitor } from './monitor.js'
+import { createSettingsStore, scanShallowToolCandidates } from './settings.js'
 import {
   createDebuggerManager,
   findSourceForLocation,
@@ -52,11 +54,15 @@ export function apply(ctx, options = {}) {
   const projectCache = new Map()
   const storeFile = options.storePath || process.env.DSH_F10_RUNNER_STORE || join(homedir(), '.dsh-f10-runner', 'folders.json')
   const settingsFile = options.settingsPath || process.env.DSH_F10_RUNNER_SETTINGS || join(dirname(storeFile), 'settings.json')
+  const timingsFile = options.timingsPath || process.env.DSH_F10_RUNNER_TIMINGS || join(dirname(storeFile), 'timings.json')
   const settingsStore = createSettingsStore({ filePath: settingsFile, env: options.env || process.env })
+  const timingsStore = createTimingsStore({ filePath: timingsFile })
+  const systemMonitor = createSystemMonitor(options.monitorOptions)
   const getEnvironment = () => settingsStore.inspect()
   const runner = createRunner({
     spawnTerminal: spec => ctx.subprocess.spawnTerminal(spec),
     getEnvironment,
+    timingsStore,
   })
   const debuggerManager = createDebuggerManager({ getEnvironment })
   let folderStoreCache = null
@@ -130,10 +136,10 @@ export function apply(ctx, options = {}) {
     for (const p of projects) {
       const appLabel = p.displayName || p.name
       if (p.framework === 'f10') {
-        if (!res.f10?.gradleLauncher?.valid) {
+        if (!p.f10?.toolchain?.gradleLauncher && !res.f10?.gradleLauncher?.valid) {
           pushMissing('f10.gradleLauncher', 'F10 Gradle 启动脚本', res.f10?.gradleLauncher?.message || '未探测到 Gradle 启动脚本', appLabel)
         }
-        if (!res.f10?.javaHome?.valid) {
+        if (!p.f10?.toolchain?.javaHome && !res.f10?.javaHome?.valid) {
           pushMissing('f10.javaHome', 'F10 JDK 21 (调试用)', res.f10?.javaHome?.message || '未探测到 JDK 21 目录', appLabel)
         }
         if (p.frontend) {
@@ -423,6 +429,77 @@ export function apply(ctx, options = {}) {
     return { project }
   }
 
+  async function resolveRuntimeProject(session, directory, refresh) {
+    const cwd = ctx.sessions.get(session)?.header?.cwd
+    if (!cwd || !isAbsolute(directory)) throw new Error('请在当前 DSH 会话中指定本地工程绝对目录。')
+    const [workspace, target] = await Promise.all([realpath(cwd), realpath(directory)])
+    const within = (root, item) => {
+      const rel = relative(root, item)
+      return rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel)
+    }
+    if (!within(workspace, target)) throw new Error('工程目录超出当前 DSH 工作区。')
+
+    const scope = await resolveScopedProjects(session, null, false)
+    if (scope.error) throw new Error(scope.error)
+    const exact = scope.projects.find(app => normDirKey(app.directory) === normDirKey(target))
+    const candidates = scope.projects.filter(app => app.framework !== 'frontend' && within(target, app.directory))
+    const selected = exact || (candidates.length === 1 ? candidates[0] : null)
+    if (!selected) throw new Error(candidates.length ? '目录下有多个应用，请指定应用目录。' : '工作区中未找到这个应用。')
+    if (!within(workspace, await realpath(selected.directory))) throw new Error('应用的实际位置超出当前 DSH 工作区。')
+    if (!refresh) return selected
+    const project = await inspectProjectWithEnv(selected.directory, { workspaceRoot: selected.workspaceRoot })
+    if (!project) throw new Error('读取应用启动配置失败。')
+    return project
+  }
+
+  const installTools = toolCtx => registerRunnerTools(toolCtx, {
+    runner,
+    resolveProject: resolveRuntimeProject,
+    async allowRestart(project) {
+      const dirs = [...new Set([project.directory, project.workspaceRoot].filter(Boolean))]
+      for (const directory of dirs) {
+        const local = await readFile(join(directory, '.devflow', 'local.json'), 'utf8')
+          .then(raw => JSON.parse(raw.replace(/^\uFEFF/, '')))
+          .catch(error => {
+            if (error?.code === 'ENOENT') return null
+            throw new Error('无法读取项目的本机验收配置。')
+          })
+        if (local?.e2e) return local.e2e.allowAutoRestart === true
+      }
+      const configHome = process.env.DEVFLOW_CONFIG_HOME?.trim()
+      if (configHome) {
+        for (const directory of dirs) {
+          for (const rel of [['.devflow', 'config.json'], ['devflow.json']]) {
+            const cfg = await readFile(join(directory, ...rel), 'utf8')
+              .then(raw => JSON.parse(raw.replace(/^\uFEFF/, '')))
+              .catch(() => null)
+            const projectId = typeof cfg?.projectId === 'string' ? cfg.projectId.trim() : ''
+            if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(projectId)) continue
+            const local = await readFile(join(configHome, 'projects', `${projectId}.json`), 'utf8')
+              .then(raw => JSON.parse(raw.replace(/^\uFEFF/, '')))
+              .catch(error => {
+                if (error?.code === 'ENOENT') return null
+                throw new Error('无法读取项目的本机验收配置。')
+              })
+            if (local?.e2e) return local.e2e.allowAutoRestart === true
+          }
+        }
+      }
+      return false
+    },
+    async checkDb(project) {
+      const config = await readStructuredConfig(project)
+      const result = await testJdbcConnection(config.jdbc?.url || '')
+      return { ok: result.ok, type: result.type, latencyMs: result.latencyMs }
+    },
+    isDebugging(project) {
+      const dbg = debuggerManager.summary(project.directory)
+      return Boolean(dbg?.connected || dbg?.attaching || dbg?.paused)
+    },
+  })
+  if (typeof ctx.inject === 'function') ctx.inject(['tools'], installTools)
+  else if (ctx.tools?.register) installTools(ctx)
+
   function route(path, methods, fetch) {
     ctx.effect(() => ctx.connection.fetch.register({
       path: API + path,
@@ -464,6 +541,18 @@ export function apply(ctx, options = {}) {
     return json({ error: '不支持的请求方法' }, 405)
   })
 
+  route('/settings/scan', 'POST', async request => {
+    if (request.headers.get('X-F10-Action') !== '1') return json({ error: '无效的操作请求' }, 403)
+    const scope = await resolveScopedProjects(null, null, false).catch(() => ({ workspaces: [] }))
+    const workspaceRoots = (scope?.workspaces || []).map(w => w.path).filter(Boolean)
+    const result = await scanShallowToolCandidates({
+      roots: Array.isArray(options.scanRoots) ? options.scanRoots : null,
+      workspaceRoots,
+      env: options.env || process.env,
+    })
+    return json(result)
+  })
+
   route('/state', 'GET', async request => {
     const query = new URL(request.url, 'http://localhost').searchParams
     const session = query.get('session')
@@ -473,6 +562,7 @@ export function apply(ctx, options = {}) {
     const [scope, envContext] = await Promise.all([
       resolveScopedProjects(session, workspace, forceRefresh),
       settingsStore.inspect({ forceRefresh }),
+      timingsStore.load(),
     ])
     if (scope.error) return json({ error: scope.error }, scope.status)
 
@@ -491,11 +581,12 @@ export function apply(ctx, options = {}) {
           ? runner.statusFrontend(project.directory) : null,
       })),
       selected: selected?.directory ?? null,
-      runtime: selected ? runner.status(selected.directory, true) : null,
+      runtime: selected ? runner.status(selected.directory, true, query.get('logCursor')) : null,
       debugSummary: selected && !selectedIsFe ? debuggerManager.summary(selected.directory) : null,
       frontendRuntime: selected && !selectedIsFe && selected.frontend
-        ? runner.statusFrontend(selected.directory, true) : null,
+        ? runner.statusFrontend(selected.directory, true, query.get('frontendLogCursor')) : null,
       activeRuns: runner.list().filter(item => item.active),
+      systemMetrics: systemMonitor.sampleMetrics(),
       envSummary: buildEnvSummary(envContext, scope.projects),
       configFilesMap: {
         f10: getConfigFilesForFramework('f10'),
@@ -547,6 +638,9 @@ export function apply(ctx, options = {}) {
 
     if (process.platform !== 'win32') return json({ error: '当前启动脚本适用于 Windows' }, 400)
     const project = (await inspectProjectWithEnv(found.project.directory, { workspaceRoot: found.project.workspaceRoot })) ?? found.project
+    const updateSnapshots = body.updateSnapshots === true
+    let updateSnapshotsApplied = false
+    const onUpdateSnapshotsApplied = () => { updateSnapshotsApplied = true }
 
     if (isFirstClassFrontend) {
       if (body.action === 'start') {
@@ -582,8 +676,11 @@ export function apply(ctx, options = {}) {
         profile: body.profile,
         debug: wantDebug,
         debugPort: body.debugPort,
+        autoDebugPort: Boolean(body.autoDebugPort),
         debugSuspend: wantSuspend,
         syncModules: body.syncModules,
+        updateSnapshots,
+        onUpdateSnapshotsApplied,
         jrebel: Boolean(body.jrebel),
         gradleLauncher: body.gradleLauncher,
         javaHome: body.javaHome,
@@ -599,8 +696,13 @@ export function apply(ctx, options = {}) {
       if (typeof body.debug === 'boolean') overrides.debug = body.debug
       if (typeof body.debugSuspend === 'boolean') overrides.debugSuspend = body.debugSuspend
       if (typeof body.debugPort === 'number' && Number.isFinite(body.debugPort)) overrides.debugPort = body.debugPort
+      if (typeof body.autoDebugPort === 'boolean') overrides.autoDebugPort = body.autoDebugPort
       if (typeof body.jrebel === 'boolean') overrides.jrebel = body.jrebel
       if (typeof body.syncModules === 'boolean') overrides.syncModules = body.syncModules
+      if (updateSnapshots) {
+        overrides.updateSnapshots = true
+        overrides.onUpdateSnapshotsApplied = onUpdateSnapshotsApplied
+      }
       for (const key of ['gradleLauncher', 'javaHome', 'mavenBin', 'mavenSettings', 'jrebelJar']) {
         if (typeof body[key] === 'string' && body[key]) overrides[key] = body[key]
       }
@@ -620,6 +722,8 @@ export function apply(ctx, options = {}) {
         javaHome: body.javaHome,
         mavenBin: body.mavenBin,
         mavenSettings: body.mavenSettings,
+        updateSnapshots,
+        onUpdateSnapshotsApplied,
       })
     } else if (body.action === 'hot-deploy-jar') {
       await runner.hotCompile(project, { mode: 'jar', gradleLauncher: body.gradleLauncher })
@@ -632,6 +736,7 @@ export function apply(ctx, options = {}) {
       : project
     return json({
       project: body.action === 'install' ? latestProject : undefined,
+      updateSnapshotsApplied: updateSnapshots ? updateSnapshotsApplied : undefined,
       runtime: runner.status(latestProject.directory, true),
       frontendRuntime: !isFirstClassFrontend && latestProject.frontend
         ? runner.statusFrontend(latestProject.directory, true) : null,
@@ -902,6 +1007,9 @@ export function apply(ctx, options = {}) {
     if (typeof body?.javaHome === 'string' && body.javaHome) toolchainOverrides.javaHome = body.javaHome
     if (typeof body?.gradleLauncher === 'string' && body.gradleLauncher) toolchainOverrides.gradleLauncher = body.gradleLauncher
 
+    if ((body?.action === 'attach' || body?.action === 'thread-dump') && runtime.active && runtime.debug && !runtime.debugPort) {
+      return json({ error: '调试端口正在分配，请稍后再试' }, 400)
+    }
     if (body?.action === 'attach') {
       if (!runtime.active) return json({ error: '请先启动后端服务，再连接内置调试器' }, 400)
       if (!runtime.debug) return json({ error: '当前运行未开启断点调试端口，请点击「以调试模式重启」' }, 400)
@@ -941,6 +1049,22 @@ export function apply(ctx, options = {}) {
       const res = await debuggerManager.evalExpr(project.directory, body.expr)
       return json({ expr: res.expr, result: res.result, debug: res.state })
     }
+    if (body?.action === 'inspect') {
+      const res = await debuggerManager.inspectExpr(project.directory, body.expr)
+      return json({
+        expr: res.expr,
+        value: res.value,
+        summary: res.summary,
+        fields: res.fields,
+        truncated: res.truncated,
+        error: res.error,
+        debug: res.state,
+      })
+    }
+    if (body?.action === 'select-frame') {
+      const state = await debuggerManager.selectFrame(project.directory, body.frameIndex)
+      return json({ debug: state })
+    }
     if (body?.action === 'thread-dump') {
       const res = await debuggerManager.threadDump(project, {
         port: body.port || runtime.debugPort || defaultDbgPort,
@@ -952,5 +1076,45 @@ export function apply(ctx, options = {}) {
       return json({ debug: debuggerManager.clearConsole(project.directory) })
     }
     return json({ error: '不支持的调试操作' }, 400)
+  })
+
+  route('/system/metrics', 'GET', async request => {
+    const force = new URL(request.url, 'http://localhost').searchParams.get('force') === '1'
+    return json(systemMonitor.sampleMetrics({ force }))
+  })
+
+  route('/system/ports', 'GET', async request => {
+    const query = new URL(request.url, 'http://localhost').searchParams
+    const scope = await resolveScopedProjects(query.get('session'), query.get('workspace'), false)
+    if (scope.error) return json({ error: scope.error }, scope.status)
+    const force = query.get('refresh') === '1'
+    const envContext = await settingsStore.inspect()
+    const defaultDbgPort = envContext.effective?.defaults?.debugPort || 5005
+    const extraPorts = scope.projects
+      .filter(p => p.framework !== 'frontend' && !runner.status(p.directory).active)
+      .map(p => ({
+        port: defaultDbgPort,
+        role: 'debug',
+        projectDirectory: p.directory,
+        projectName: p.name || p.displayName || '',
+        framework: p.framework || 'f10',
+      }))
+    return json(await systemMonitor.scanPorts({
+      projects: scope.projects,
+      activeRuns: runner.list(),
+      extraPorts,
+      force,
+    }))
+  })
+
+  route('/system/kill-port', 'POST', async request => {
+    if (request.headers.get('X-F10-Action') !== '1') return json({ error: '无效的操作请求' }, 403)
+    const body = await request.json()
+    const res = await systemMonitor.killPortProcess({
+      pid: body?.pid,
+      port: body?.port,
+      activeRuns: runner.list(),
+    })
+    return json(res)
   })
 }

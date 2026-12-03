@@ -1,7 +1,8 @@
-import { execFile, spawn, spawnSync } from 'node:child_process'
+import { execFile, spawn } from 'node:child_process'
 import { access, readdir, readFile, realpath } from 'node:fs/promises'
 import { basename, isAbsolute, join, relative, sep, win32 } from 'node:path'
 import { promisify } from 'node:util'
+import { parseNetstatListening } from './monitor.js'
 import {
   extractJavaHomeFromLauncher,
   inspectEffectiveEnvironment,
@@ -114,7 +115,7 @@ export async function collectSourceRoots(project) {
 
   if (project.framework === 'f9') {
     for (const mod of project.maven?.relatedModules || []) {
-      if (mod?.directory) await addJavaRoot(mod.directory, mod.name || mod.artifactId || basename(mod.directory))
+      if (mod?.directory && !mod.isAggregator) await addJavaRoot(mod.directory, mod.name || mod.artifactId || basename(mod.directory))
     }
   } else {
     for (const build of project.hotload?.includedBuilds || []) {
@@ -340,22 +341,25 @@ export async function findSourceForLocation(project, fqcn, fileHint = '') {
   return null
 }
 
-function defaultRunExec(command, args, options = {}) {
-  const result = spawnSync(command, args, {
-    encoding: 'utf8',
-    timeout: options.timeout ?? 10_000,
-    windowsHide: true,
-    env: options.env ?? process.env,
-  })
-  return {
-    status: result.status,
-    stdout: result.stdout || '',
-    stderr: result.stderr || '',
-    error: result.error,
+async function runDumpCommand(command, args, options) {
+  try {
+    const { stdout, stderr } = await execFileAsync(command, args, { ...options, windowsHide: true })
+    return { status: 0, stdout, stderr }
+  } catch (error) {
+    if (typeof error.code !== 'number') return { error }
+    return { status: error.code, stdout: error.stdout, stderr: error.stderr }
   }
 }
 
-export async function captureThreadDump(project, { port, toolchainOverrides = {}, envContext = null, execSyncFn = defaultRunExec } = {}) {
+function describeDumpCommandError(command, error) {
+  let reason = error.message
+  if (error.code === 'ENOENT') reason = '找不到可执行文件'
+  else if (error.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') reason = '输出超过缓冲区上限'
+  else if (error.killed || error.code === 'ETIMEDOUT') reason = '运行超时'
+  return new Error('执行 ' + command + ' 失败：' + reason, { cause: error })
+}
+
+export async function captureThreadDump(project, { port, toolchainOverrides = {}, envContext = null, execSyncFn, runCommand = execSyncFn || runDumpCommand } = {}) {
   const tools = await resolveDebugTools(project, toolchainOverrides, envContext)
   if (!tools.jstackExe) {
     throw new Error('未找到对应 JDK 的 jstack.exe，请在「环境配置」中检查 JDK 目录')
@@ -365,29 +369,31 @@ export async function captureThreadDump(project, { port, toolchainOverrides = {}
     throw new Error('请先提供有效的应用监听端口')
   }
 
-  const psCmd = `Get-NetTCPConnection -LocalPort ${targetPort} -State Listen -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty OwningProcess`
-  const pidResult = execSyncFn('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', psCmd], { timeout: 6000 })
-  const pidText = String(pidResult.stdout || '').trim()
-  if (!/^\d+$/.test(pidText) || pidText === '0') {
+  const pidResult = await runCommand('netstat.exe', ['-ano'], { timeout: 6000, maxBuffer: 2 * 1024 * 1024 })
+  if (pidResult.error) throw describeDumpCommandError('netstat.exe', pidResult.error)
+  if (pidResult.status !== 0) throw new Error('查询监听端口失败，netstat 退出码 ' + pidResult.status)
+  const pid = parseNetstatListening(pidResult.stdout).get(targetPort)?.[0]?.pid
+  if (!pid) {
     throw new Error(`未找到监听端口 ${targetPort} 的运行中 Java 进程`)
   }
 
-  const jstackRes = execSyncFn(tools.jstackExe, ['-l', pidText], {
+  const jstackRes = await runCommand(tools.jstackExe, ['-l', String(pid)], {
     timeout: 10_000,
+    maxBuffer: 8 * 1024 * 1024,
     env: {
       ...process.env,
       JAVA_TOOL_OPTIONS: '-Duser.language=en -Duser.country=US -Dfile.encoding=UTF-8',
     },
   })
   if (jstackRes.error) {
-    throw new Error('执行 jstack 失败：' + jstackRes.error.message)
+    throw describeDumpCommandError('jstack.exe', jstackRes.error)
   }
   const output = (jstackRes.stdout || jstackRes.stderr || '').trim()
   if (jstackRes.status !== 0 && !output) {
     throw new Error(`jstack 退出码 ${jstackRes.status}`)
   }
   return {
-    pid: Number(pidText),
+    pid,
     port: targetPort,
     capturedAt: new Date().toISOString(),
     output: output.split(/\r?\n/).slice(0, 1200).join('\n'),
@@ -467,6 +473,53 @@ export function parseLocalsOutput(text) {
   return { locals, warning }
 }
 
+export function parseDumpOutput(text, expr = '') {
+  const cleanExpr = String(expr || '').trim()
+  const raw = String(text || '').replace(/\r\n/g, '\n').trim()
+  if (!raw) {
+    return { expr: cleanExpr, value: '', summary: '(无输出)', fields: [], truncated: false, error: '' }
+  }
+  const firstLine = raw.split('\n')[0].trim()
+  if (/^(?:Name unknown|Unable to|Invalid|Cannot\b|ParseException|Not found)/i.test(firstLine)
+    || /\bParseException\b/i.test(firstLine)) {
+    return { expr: cleanExpr, value: '', summary: '', fields: [], truncated: false, error: firstLine }
+  }
+
+  let body = raw
+  const eqIdx = raw.indexOf('=')
+  const nlIdx = raw.indexOf('\n')
+  if (eqIdx > 0 && (nlIdx < 0 || eqIdx < nlIdx)) {
+    const lhs = raw.slice(0, eqIdx).trim()
+    if (!cleanExpr || lhs === cleanExpr || /^[A-Za-z_$\w.[\]()]+$/.test(lhs)) {
+      body = raw.slice(eqIdx + 1).trim()
+    }
+  }
+
+  if (body.startsWith('{') && body.endsWith('}')) {
+    const innerLines = body.slice(1, -1).split('\n')
+    const fields = []
+    let truncated = false
+    for (const line of innerLines) {
+      const trimmed = line.trim()
+      if (!trimmed) continue
+      const colonIdx = trimmed.indexOf(':')
+      if (colonIdx > 0) {
+        const name = trimmed.slice(0, colonIdx).trim()
+        const value = trimmed.slice(colonIdx + 1).trim()
+        if (fields.length >= 60) {
+          truncated = true
+          break
+        }
+        fields.push({ name, value })
+      }
+    }
+    const summary = fields.length > 0 ? `对象 · ${fields.length}${truncated ? '+' : ''} 个字段` : body
+    return { expr: cleanExpr, value: body, summary, fields, truncated, error: '' }
+  }
+
+  return { expr: cleanExpr, value: body, summary: body, fields: [], truncated: false, error: '' }
+}
+
 function breakpointId(className, line) {
   return `${className}:${line}`
 }
@@ -515,7 +568,7 @@ async function resolveBreakpointClass(project, bp, javapExe, execFileFn) {
 export function createDebuggerManager({
   spawnProcess = (cmd, args, opts) => spawn(cmd, args, opts),
   execFileFn = execFileAsync,
-  execSyncFn = defaultRunExec,
+  execSyncFn,
   getEnvironment = null,
 } = {}) {
   const sessions = new Map()
@@ -533,6 +586,7 @@ export function createDebuggerManager({
         debugPort: null,
         thread: '',
         location: null,
+        activeFrameIndex: 0,
         frames: [],
         locals: [],
         localsWarning: '',
@@ -570,6 +624,7 @@ export function createDebuggerManager({
         debugPort: null,
         thread: '',
         location: null,
+        activeFrameIndex: 0,
         frames: [],
         locals: [],
         localsWarning: '',
@@ -586,6 +641,7 @@ export function createDebuggerManager({
       debugPort: session.debugPort,
       thread: session.thread,
       location: session.location,
+      activeFrameIndex: session.activeFrameIndex || 0,
       frames: session.frames,
       locals: session.locals,
       localsWarning: session.localsWarning,
@@ -680,6 +736,7 @@ export function createDebuggerManager({
   async function refreshPausedContext(session) {
     if (!session.connected || !session.paused) return
     try {
+      session.activeFrameIndex = 0
       const whereOut = await sendCommand(session, 'where')
       session.frames = parseWhereOutput(whereOut)
       if (!session.location?.sourceFile && session.project) {
@@ -723,6 +780,7 @@ export function createDebuggerManager({
       session.paused = false
       session.pendingPause = null
       session.location = null
+      session.activeFrameIndex = 0
       session.frames = []
       session.locals = []
     } else if (hasPrompt && session.pendingPause) {
@@ -790,6 +848,7 @@ export function createDebuggerManager({
     session.error = ''
     session.thread = ''
     session.location = null
+    session.activeFrameIndex = 0
     session.frames = []
     session.locals = []
     session.localsWarning = ''
@@ -929,6 +988,7 @@ export function createDebuggerManager({
     session.pendingPause = null
     session.thread = ''
     session.location = null
+    session.activeFrameIndex = 0
     session.frames = []
     session.locals = []
     session.localsWarning = ''
@@ -1011,9 +1071,11 @@ export function createDebuggerManager({
     if (!cmd) throw new Error('不支持的单步指令')
 
     session.paused = false
+    session.activeFrameIndex = 0
     if (kind === 'cont') {
       session.thread = ''
       session.location = null
+      session.activeFrameIndex = 0
       session.frames = []
       session.locals = []
       session.localsWarning = ''
@@ -1031,15 +1093,20 @@ export function createDebuggerManager({
     return formatState(session)
   }
 
-  async function evalExpr(directory, expr) {
-    const session = sessions.get(directory)
-    if (!session?.connected) throw new Error('调试器尚未连接')
-    if (!session.paused) throw new Error('请先在断点命中暂停后再求值')
+  function normalizeInspectExpr(expr) {
     const cleanExpr = String(expr || '').trim()
     if (!cleanExpr || /[\r\n;]/.test(cleanExpr) || /^[!]/.test(cleanExpr)) {
       throw new Error('表达式格式无效')
     }
     if (cleanExpr.length > 300) throw new Error('表达式过长')
+    return cleanExpr
+  }
+
+  async function evalExpr(directory, expr) {
+    const session = sessions.get(directory)
+    if (!session?.connected) throw new Error('调试器尚未连接')
+    if (!session.paused) throw new Error('请先在断点命中暂停后再求值')
+    const cleanExpr = normalizeInspectExpr(expr)
 
     const out = await sendCommand(session, `print ${cleanExpr}`)
     const cleaned = out.trim()
@@ -1050,11 +1117,50 @@ export function createDebuggerManager({
     }
   }
 
+  async function inspectExpr(directory, expr) {
+    const session = sessions.get(directory)
+    if (!session?.connected) throw new Error('调试器尚未连接')
+    if (!session.paused) throw new Error('请先在断点命中暂停后再检视')
+    const cleanExpr = normalizeInspectExpr(expr)
+
+    const out = await sendCommand(session, `dump ${cleanExpr}`)
+    let parsed = parseDumpOutput(out, cleanExpr)
+    if (parsed.error && /dump|primitive|array|method|Cannot|Unable/i.test(parsed.error)) {
+      const printOut = await sendCommand(session, `print ${cleanExpr}`)
+      const printParsed = parseDumpOutput(printOut, cleanExpr)
+      if (!printParsed.error) parsed = printParsed
+    }
+    return {
+      ...parsed,
+      state: formatState(session),
+    }
+  }
+
+  async function selectFrame(directory, frameIndex) {
+    const session = sessions.get(directory)
+    if (!session?.connected) throw new Error('调试器尚未连接')
+    if (!session.paused) throw new Error('当前没有暂停在断点上')
+    const idx = Number(frameIndex)
+    if (!Number.isInteger(idx) || idx < 0 || idx >= session.frames.length) {
+      throw new Error('栈帧索引无效')
+    }
+    const cur = session.activeFrameIndex || 0
+    const delta = idx - cur
+    if (delta > 0) await sendCommand(session, `up ${delta}`)
+    else if (delta < 0) await sendCommand(session, `down ${-delta}`)
+    session.activeFrameIndex = idx
+    const localsOut = await sendCommand(session, 'locals')
+    const parsedLocals = parseLocalsOutput(localsOut)
+    session.locals = parsedLocals.locals
+    session.localsWarning = parsedLocals.warning
+    return formatState(session)
+  }
+
   async function threadDump(project, { port, toolchainOverrides = {} } = {}) {
     const session = getOrCreate(project.directory)
     session.project = project
     const envContext = typeof getEnvironment === 'function' ? await getEnvironment() : null
-    const dump = await captureThreadDump(project, { port, toolchainOverrides, envContext, execSyncFn })
+    const dump = await captureThreadDump(project, { port, toolchainOverrides, envContext, runCommand: execSyncFn })
     session.lastThreadDump = dump
     return { dump, state: formatState(session) }
   }
@@ -1075,6 +1181,8 @@ export function createDebuggerManager({
     clearBreakpoints,
     step,
     evalExpr,
+    inspectExpr,
+    selectFrame,
     threadDump,
     clearConsole,
     async dispose() {

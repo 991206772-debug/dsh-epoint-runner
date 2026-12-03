@@ -1,8 +1,11 @@
 import { access, readdir, readFile, realpath } from 'node:fs/promises'
-import { basename, dirname, isAbsolute, join, relative, resolve, sep, win32 } from 'node:path'
+import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep, win32 } from 'node:path'
 import { parseProperties, readViteBackendUrl, summarizeJdbcUrl } from './config.js'
 import {
+  collectProjectToolHints,
   detectJrebelAgent,
+  extractJavaHomeFromLauncher,
+  findJdkByMajor,
   inspectEffectiveEnvironment,
   inspectJavaHome,
   pathExists as fileOrDirExists,
@@ -214,17 +217,103 @@ async function readDevflowLocalJson(projectDir, workspaceRoot) {
   return null
 }
 
-export async function detectF10Toolchain(envContext = null) {
-  const resolvedEnv = envContext?.effective ? envContext : await inspectEffectiveEnvironment(envContext || {})
+export async function detectF10Toolchain(projectDirOrEnv = null, workspaceRoot = '', envContext = null) {
+  const hasProjectDir = typeof projectDirOrEnv === 'string' && projectDirOrEnv.length > 0
+  const projectDir = hasProjectDir ? projectDirOrEnv : ''
+  const rawEnvCtx = hasProjectDir ? envContext : projectDirOrEnv
+
+  const hintDirs = projectDir
+    ? [...new Set([projectDir, dirname(projectDir), workspaceRoot].filter(Boolean))]
+    : []
+
+  const [localJson, projHints, resolvedEnv] = await Promise.all([
+    projectDir ? readDevflowLocalJson(projectDir, workspaceRoot) : Promise.resolve(null),
+    projectDir ? collectProjectToolHints(hintDirs) : Promise.resolve({ wrapperLaunchers: [], workspaceLaunchers: [], jdkDirs: [] }),
+    rawEnvCtx?.effective ? Promise.resolve(rawEnvCtx) : inspectEffectiveEnvironment(rawEnvCtx || {}),
+  ])
+
   const f10Res = resolvedEnv.resolved?.f10 || {}
+  const globalGradle = resolvedEnv.effective?.f10?.gradleLauncher || ''
+  const globalGradleSource = f10Res.gradleLauncher?.source || 'none'
+  const globalGradleStatus = f10Res.gradleLauncher?.status || 'missing'
+
+  let gradleLauncher = ''
+  let gradleSource = 'none'
+  let gradleStatus = 'missing'
+
+  const localLauncher = typeof localJson?.gradleLauncher === 'string' ? localJson.gradleLauncher.trim() : ''
+  if (localLauncher && await fileOrDirExists(localLauncher)) {
+    gradleLauncher = localLauncher
+    gradleSource = 'project'
+    gradleStatus = 'project'
+  } else if (globalGradleSource === 'manual' && globalGradle) {
+    gradleLauncher = globalGradle
+    gradleSource = 'manual'
+    gradleStatus = globalGradleStatus
+  } else if (projHints.wrapperLaunchers.length > 0) {
+    gradleLauncher = projHints.wrapperLaunchers[0]
+    gradleSource = 'wrapper'
+    gradleStatus = 'auto'
+  } else if (projHints.workspaceLaunchers.length > 0) {
+    gradleLauncher = projHints.workspaceLaunchers[0]
+    gradleSource = 'workspace'
+    gradleStatus = 'auto'
+  } else if (globalGradle) {
+    gradleLauncher = globalGradle
+    gradleSource = globalGradleSource
+    gradleStatus = globalGradleStatus
+  }
+
+  const globalJava = resolvedEnv.effective?.f10?.javaHome || ''
+  const globalJavaVersion = f10Res.javaHome?.version || ''
+  const globalJavaSource = f10Res.javaHome?.source || 'none'
+  const globalJavaStatus = f10Res.javaHome?.status || 'missing'
+
+  let javaHome = ''
+  let javaVersion = ''
+  let javaSource = 'none'
+  let javaStatus = 'missing'
+
+  const localJava = await inspectJavaHome(localJson?.javaHome, { runVersionProbe: false })
+  if (localJava.valid && (localJava.major === null || localJava.major === 21)) {
+    javaHome = localJava.path
+    javaVersion = localJava.version || ''
+    javaSource = 'project'
+    javaStatus = 'project'
+  } else if (globalJavaSource === 'manual' && globalJava) {
+    javaHome = globalJava
+    javaVersion = globalJavaVersion
+    javaSource = 'manual'
+    javaStatus = globalJavaStatus
+  } else {
+    const launcherCandidate = gradleLauncher && gradleLauncher !== globalGradle
+      ? await extractJavaHomeFromLauncher(gradleLauncher)
+      : ''
+    const projJavaCandidates = [launcherCandidate, ...projHints.jdkDirs].filter(Boolean)
+    const projJdk21 = projJavaCandidates.length
+      ? await findJdkByMajor(21, projJavaCandidates, process.env, { onlyCandidates: true })
+      : null
+    if (projJdk21?.valid) {
+      javaHome = projJdk21.path
+      javaVersion = projJdk21.version || ''
+      javaSource = launcherCandidate && projJdk21.path.toLowerCase() === launcherCandidate.toLowerCase() ? 'launcher' : 'workspace'
+      javaStatus = 'auto'
+    } else if (globalJava) {
+      javaHome = globalJava
+      javaVersion = globalJavaVersion
+      javaSource = globalJavaSource
+      javaStatus = globalJavaStatus
+    }
+  }
+
   return {
-    gradleLauncher: resolvedEnv.effective?.f10?.gradleLauncher || '',
-    gradleStatus: f10Res.gradleLauncher?.status || 'missing',
-    gradleSource: f10Res.gradleLauncher?.source || 'none',
-    javaHome: resolvedEnv.effective?.f10?.javaHome || '',
-    javaVersion: f10Res.javaHome?.version || '',
-    javaStatus: f10Res.javaHome?.status || 'missing',
-    javaSource: f10Res.javaHome?.source || 'none',
+    gradleLauncher,
+    gradleStatus,
+    gradleSource,
+    javaHome,
+    javaVersion,
+    javaStatus,
+    javaSource,
   }
 }
 
@@ -252,7 +341,7 @@ export async function detectF9Toolchain(projectDir, workspaceRoot = '', envConte
     const maybeConf = win32.join(win32.dirname(win32.dirname(mavenBin)), 'conf', 'settings.xml')
     if (await fileOrDirExists(maybeConf)) detectedSettings = maybeConf
   }
-  if (!detectedSettings) detectedSettings = f9Eff.mavenSettings || ''
+  if (!detectedSettings) detectedSettings = resolvedEnv.detected?.f9?.mavenSettings || ''
 
   const sameTools = javaHome === f9Eff.javaHome && mavenBin === f9Eff.mavenBin
   const jrebelJar = (f9Cfg.jrebelJar || sameTools
@@ -661,7 +750,7 @@ export function isContainerWorkspace(projects, scopeRoot) {
     const ownTop = parts[0] || ''
 
     const sharedDirs = [
-      ...(item.maven?.relatedModules || []).map(m => m.directory),
+      ...(item.maven?.relatedModules || []).filter(m => !m.isAggregator).map(m => m.directory),
       ...(item.hotload?.includedBuilds || []).map(b => b.directory),
     ]
     for (const modDir of sharedDirs) {
@@ -737,7 +826,7 @@ async function inspectF10Project(directory, { workspaceRoot = '', envContext = n
     textFile(join(directory, 'src', 'main', 'resources', 'jdbc.properties')),
     textFile(join(directory, 'gradle.properties')),
     textFile(join(directory, 'src', 'main', 'resources', 'epointframe.properties')),
-    detectF10Toolchain(envContext),
+    detectF10Toolchain(directory, workspaceRoot, envContext),
   ])
 
   const name = settings.match(/^\s*rootProject\.name\s*=\s*"([^"]+)"/m)?.[1] ?? basename(directory)
@@ -906,14 +995,9 @@ async function scanWorkspaceForMaven(root, envContext = null) {
   const aggregators = []
   const projects = []
   const frontendCandidates = []
-  const visited = new Set([root])
-  const queue = []
-
-  const topEntries = await readdir(root, { withFileTypes: true }).catch(() => [])
-  for (const entry of topEntries) {
-    if (!entry.isDirectory() || entry.name.startsWith('.') || SKIP_SCAN_DIRS.has(entry.name)) continue
-    queue.push({ candidate: join(root, entry.name), depth: 1 })
-  }
+  const visited = new Set()
+  // An F9 project directly under a drive can fall back to that drive as its scan root.
+  const queue = relative(root, parse(root).root) === '' ? [] : [{ candidate: root, depth: 0 }]
 
   let visitedCount = 0
   async function processTask({ candidate, depth }) {
@@ -924,12 +1008,12 @@ async function scanWorkspaceForMaven(root, envContext = null) {
       return
     }
     const rel = relative(root, dir)
-    if (!rel || rel.startsWith('..' + sep) || isAbsolute(rel) || rel === '..') return
+    if (rel.startsWith('..' + sep) || isAbsolute(rel) || rel === '..') return
     if (visited.has(dir) || visitedCount >= MAX_VISITED_DIRS) return
     visited.add(dir)
-    visitedCount++
+    if (rel) visitedCount++
 
-    const f10 = await inspectF10Project(dir, { workspaceRoot: root, envContext })
+    const f10 = rel && await inspectF10Project(dir, { workspaceRoot: root, envContext })
     if (f10) {
       projects.push(f10)
       return
@@ -938,15 +1022,15 @@ async function scanWorkspaceForMaven(root, envContext = null) {
     const pomText = await textFile(join(dir, 'pom.xml'))
     if (pomText) {
       const pom = parsePomMetadata(pomText)
-      if (pom) {
-        const f9 = await inspectF9Project(dir, { workspaceRoot: root, pomText, pom, envContext })
+      if (pom && (rel || pom.packaging === 'pom')) {
+        const f9 = rel && await inspectF9Project(dir, { workspaceRoot: root, pomText, pom, envContext })
         if (f9) {
           projects.push(f9)
           return
         }
         const coord = pom.groupId && pom.artifactId ? `${pom.groupId}:${pom.artifactId}` : ''
         const isAggregator = pom.packaging === 'pom' && pom.modules.length > 0
-        const hasRebelXml = await pathExists(join(dir, 'src', 'main', 'resources', 'rebel.xml'))
+        const hasRebelXml = !isAggregator && await pathExists(join(dir, 'src', 'main', 'resources', 'rebel.xml'))
         const node = {
           directory: dir,
           coord,
@@ -972,7 +1056,7 @@ async function scanWorkspaceForMaven(root, envContext = null) {
       }
     }
 
-    const fe = await inspectFrontendProject(dir, { workspaceRoot: root, envContext })
+    const fe = rel && await inspectFrontendProject(dir, { workspaceRoot: root, envContext })
     if (fe) {
       frontendCandidates.push(fe)
       return
@@ -1064,7 +1148,7 @@ function attachMavenTopology(f9Projects, { byCoord, aggregators }) {
       for (const depCoord of node.dependencyCoords) seedQueue.push(depCoord)
     }
 
-    const moduleNodes = [...reachable.values()].filter(node => !node.isAggregator)
+    const moduleNodes = [...reachable.values()]
     if (!moduleNodes.length) {
       war.maven.relatedModules = []
       war.maven.parentAggregator = null
@@ -1123,11 +1207,12 @@ function attachMavenTopology(f9Projects, { byCoord, aggregators }) {
     const orderedModules = orderedCoords.map(coord => reachable.get(coord))
     let parentAggregator = null
     for (const agg of aggregators) {
-      if (orderedModules.every(mod => agg.moduleArgByDir?.has(mod.directory))) {
+      const reactorModules = orderedModules[0] === agg ? orderedModules.slice(1) : orderedModules
+      if (reactorModules.length && reactorModules.every(mod => !mod.isAggregator && agg.moduleArgByDir?.has(mod.directory))) {
         parentAggregator = {
           directory: agg.directory,
           name: basename(agg.directory),
-          moduleArgs: orderedModules.map(mod => agg.moduleArgByDir.get(mod.directory)),
+          moduleArgs: reactorModules.map(mod => agg.moduleArgByDir.get(mod.directory)),
         }
         break
       }
@@ -1139,6 +1224,7 @@ function attachMavenTopology(f9Projects, { byCoord, aggregators }) {
       groupId: mod.groupId,
       artifactId: mod.artifactId,
       packaging: mod.packaging,
+      isAggregator: mod.isAggregator,
       directory: mod.directory,
       hasRebelXml: mod.hasRebelXml,
     }))
@@ -1154,8 +1240,9 @@ export async function inspectProject(directory, options = {}) {
 
   const f9 = await inspectF9Project(directory, { ...options, envContext })
   if (f9) {
-    const scopeRoot = options.workspaceRoot || dirname(directory)
-    if (scopeRoot && scopeRoot !== directory) {
+    const scopeRoot = options.workspaceRoot && relative(directory, options.workspaceRoot) !== ''
+      ? options.workspaceRoot : dirname(directory)
+    if (relative(directory, scopeRoot) !== '') {
       const index = await scanWorkspaceForMaven(scopeRoot, envContext).catch(() => null)
       if (index) attachMavenTopology([f9], index)
     }

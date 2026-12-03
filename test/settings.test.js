@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
+import childProcess from 'node:child_process'
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
@@ -9,6 +11,7 @@ import {
   extractJavaHomeFromLauncher,
   inspectEffectiveEnvironment,
   inspectJavaHome,
+  scanShallowToolCandidates,
   validateSettingsBeforeSave,
 } from '../settings.js'
 
@@ -95,6 +98,10 @@ test('extractJavaHomeFromLauncher resolves %~dp0 and settingsStore persists manu
   const launcherPath = join(root, 'custom-gradle21.cmd')
   const mvnDir = join(root, 'apache-maven-3.9.6')
   const settingsPath = join(root, 'settings.json')
+  const installSettings = join(mvnDir, 'conf', 'settings.xml')
+  const userHome = join(root, 'user')
+  const userSettings = join(userHome, '.m2', 'settings.xml')
+  const env = { PATH: join(mvnDir, 'bin'), JAVA_HOME: '', MAVEN_HOME: '', USERPROFILE: userHome }
 
   await mkdir(join(jdk21Dir, 'bin'), { recursive: true })
   await mkdir(join(mvnDir, 'bin'), { recursive: true })
@@ -103,14 +110,16 @@ test('extractJavaHomeFromLauncher resolves %~dp0 and settingsStore persists manu
   await writeFile(join(jdk21Dir, 'release'), 'JAVA_VERSION="21.0.9"\n')
   await writeFile(launcherPath, '@echo off\r\nset "JAVA_HOME=%~dp0Java\\jdk-21.0.9"\r\n')
   await writeFile(join(mvnDir, 'bin', 'mvn.cmd'), '@echo off\r\n')
-  await writeFile(join(mvnDir, 'conf', 'settings.xml'), '<settings/>\r\n')
+  await writeFile(installSettings, '<settings/>\r\n')
+  await mkdir(join(userHome, '.m2'), { recursive: true })
+  await writeFile(userSettings, '<settings/>\r\n')
 
   const extracted = await extractJavaHomeFromLauncher(launcherPath)
   assert.equal(extracted, jdk21Dir)
 
   const store = createSettingsStore({
     filePath: settingsPath,
-    env: { PATH: '', JAVA_HOME: '', MAVEN_HOME: '' },
+    env,
   })
 
   await store.save({
@@ -121,7 +130,7 @@ test('extractJavaHomeFromLauncher resolves %~dp0 and settingsStore persists manu
 
   const freshStore = createSettingsStore({
     filePath: settingsPath,
-    env: { PATH: '', JAVA_HOME: '', MAVEN_HOME: '' },
+    env,
   })
   const view = await freshStore.inspect({ forceRefresh: true })
   assert.equal(view.resolved.f10.gradleLauncher.status, 'manual')
@@ -130,6 +139,11 @@ test('extractJavaHomeFromLauncher resolves %~dp0 and settingsStore persists manu
   assert.equal(view.resolved.f10.javaHome.status, 'auto')
   assert.equal(view.effective.f10.javaHome, jdk21Dir)
   assert.equal(view.effective.f9.mavenBin, join(mvnDir, 'bin', 'mvn.cmd'))
+  assert.equal(view.detected.f9.mavenSettings, installSettings)
+  assert.equal(view.resolved.f9.mavenSettings.status, 'optional-empty')
+  assert.equal(view.resolved.f9.mavenSettings.detected, '')
+  assert.equal(view.effective.f9.mavenSettings, '')
+  assert.equal((await inspectEffectiveEnvironment({ f9: { mavenSettings: userSettings } }, { env })).effective.f9.mavenSettings, userSettings)
   assert.equal(view.effective.defaults.debugPort, 5010)
 
   // 保存无效路径应被拦截
@@ -143,4 +157,145 @@ test('extractJavaHomeFromLauncher resolves %~dp0 and settingsStore persists manu
   const afterReset = await store.inspect({ forceRefresh: true })
   assert.equal(afterReset.settings.f10.gradleLauncher, '')
   assert.equal(afterReset.effective.defaults.debugPort, 5005)
+})
+
+test('detectMachineEnvironment probes Gradle/IDE/registry hints without polluting global JDK 8 env', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-settings-hints-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+
+  const fakeHome = join(root, 'home')
+  const appData = join(fakeHome, 'AppData', 'Roaming')
+  const jdk8Dir = join(root, 'jdk1.8.0_60')
+  const jdk21ViaProps = join(root, 'portable-jdk21-props')
+  const jdk21ViaReg = join(root, 'reg-jdk21')
+  const gradleViaVscode = join(root, 'ide-gradle-9')
+
+  await Promise.all([
+    mkdir(join(fakeHome, '.gradle'), { recursive: true }),
+    mkdir(join(appData, 'Code', 'User'), { recursive: true }),
+    mkdir(join(jdk8Dir, 'bin'), { recursive: true }),
+    mkdir(join(jdk21ViaProps, 'bin'), { recursive: true }),
+    mkdir(join(jdk21ViaReg, 'bin'), { recursive: true }),
+    mkdir(join(gradleViaVscode, 'bin'), { recursive: true }),
+  ])
+  await Promise.all([
+    writeFile(join(jdk8Dir, 'bin', 'java.exe'), ''),
+    writeFile(join(jdk8Dir, 'release'), 'JAVA_VERSION="1.8.0_60"\n'),
+    writeFile(join(jdk21ViaProps, 'bin', 'java.exe'), ''),
+    writeFile(join(jdk21ViaProps, 'release'), 'JAVA_VERSION="21.0.8"\n'),
+    writeFile(join(jdk21ViaReg, 'bin', 'java.exe'), ''),
+    writeFile(join(jdk21ViaReg, 'release'), 'JAVA_VERSION="21.0.11"\n'),
+    writeFile(join(gradleViaVscode, 'bin', 'gradle.bat'), '@echo off\r\n'),
+    writeFile(
+      join(fakeHome, '.gradle', 'gradle.properties'),
+      `org.gradle.java.home=${jdk21ViaProps.replace(/\\/g, '\\\\').replace(/^([a-zA-Z]):/, '$1\\:')}\r\n`,
+    ),
+    writeFile(
+      join(appData, 'Code', 'User', 'settings.json'),
+      JSON.stringify({ 'java.import.gradle.home': gradleViaVscode }),
+    ),
+  ])
+
+  const foundFromHints = await detectMachineEnvironment({
+    forceRefresh: true,
+    env: { USERPROFILE: fakeHome, APPDATA: appData, JAVA_HOME: jdk8Dir, PATH: '' },
+  })
+  assert.equal(foundFromHints.f10.gradleLauncher, join(gradleViaVscode, 'bin', 'gradle.bat'))
+  assert.equal(foundFromHints.f10.javaHome, jdk21ViaProps)
+  assert.equal(foundFromHints.f9.javaHome, jdk8Dir)
+
+  // 当仅通过 Windows JDK 注册表能查到 JDK 21 且全局仍为 JDK 8 时，reg query stub 也可补齐
+  const foundFromReg = await detectMachineEnvironment({
+    forceRefresh: true,
+    env: { USERPROFILE: join(root, 'empty-home'), APPDATA: join(root, 'empty-appdata'), JAVA_HOME: jdk8Dir, PATH: '' },
+    execFileFn: async (cmd, args) => {
+      if (cmd === 'reg' && args.includes('HKLM\\SOFTWARE\\Eclipse Adoptium\\JDK')) {
+        return { stdout: `\r\n    Path    REG_SZ    ${jdk21ViaReg}\r\n`, stderr: '' }
+      }
+      return { stdout: '', stderr: '' }
+    },
+  })
+  assert.equal(foundFromReg.f10.javaHome, jdk21ViaReg)
+  assert.equal(foundFromReg.f9.javaHome, jdk8Dir)
+})
+
+test('automatic JDK discovery leaves version execution to manual configuration', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-jdk-metadata-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const javaHome = join(root, 'jdk-21')
+  await mkdir(join(javaHome, 'bin'), { recursive: true })
+  await writeFile(join(javaHome, 'bin', 'java.exe'), '')
+
+  const originalExecFile = childProcess.execFile
+  const probe = t.mock.fn((_file, _args, _options, callback) => {
+    callback(null, { stderr: 'java version "21.0.11"', stdout: '' })
+  })
+  childProcess.execFile = probe
+  syncBuiltinESMExports()
+  t.after(() => {
+    childProcess.execFile = originalExecFile
+    syncBuiltinESMExports()
+  })
+  const { inspectEffectiveEnvironment: inspect } = await import('../settings.js?test-version-probe')
+  const env = { JAVA21_HOME: javaHome, PATH: '' }
+
+  const auto = await inspect({}, { env, forceRefresh: true })
+  assert.equal(auto.effective.f10.javaHome, '')
+  assert.equal(probe.mock.callCount(), 0)
+
+  const manual = await inspect({ f10: { javaHome } }, { env })
+  assert.equal(manual.effective.f10.javaHome, javaHome)
+  assert.equal(manual.resolved.f10.javaHome.major, 21)
+  assert.equal(probe.mock.callCount(), 1)
+})
+
+test('scanShallowToolCandidates finds green tool folders shallowly and skips system/deep directories', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-shallow-scan-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+
+  const customDev = join(root, 'MyDevTools')
+  const jdk21Dir = join(customDev, 'Java', 'jdk-21.0.11_10')
+  const gradleHome = join(customDev, 'gradle-9.5.1')
+  const launcher = join(customDev, 'gradle21.cmd')
+  const rootLauncher = join(root, 'gradle21.cmd')
+  const eclipseDir = join(root, 'MyEclipse')
+  const jdk8Dir = join(eclipseDir, 'jdk1.8.0_60')
+  const mvnDir = join(eclipseDir, 'apache-maven-3.2.5')
+  const skippedWin = join(root, 'Windows')
+  const skippedDeep = join(root, 'SomeBigCodebase', 'a', 'b', 'c', 'jdk-21.0.1')
+
+  await Promise.all([
+    mkdir(join(jdk21Dir, 'bin'), { recursive: true }),
+    mkdir(join(gradleHome, 'bin'), { recursive: true }),
+    mkdir(join(jdk8Dir, 'bin'), { recursive: true }),
+    mkdir(join(mvnDir, 'bin'), { recursive: true }),
+    mkdir(skippedWin, { recursive: true }),
+    mkdir(join(skippedDeep, 'bin'), { recursive: true }),
+  ])
+  await Promise.all([
+    writeFile(join(jdk21Dir, 'bin', 'java.exe'), ''),
+    writeFile(join(jdk21Dir, 'bin', 'jdb.exe'), ''),
+    writeFile(join(jdk21Dir, 'release'), 'JAVA_VERSION="21.0.11"\n'),
+    writeFile(join(gradleHome, 'bin', 'gradle.bat'), '@echo off\r\n'),
+    writeFile(launcher, '@echo off\r\nset "JAVA_HOME=%~dp0Java\\jdk-21.0.11_10"\r\n'),
+    writeFile(rootLauncher, '@echo off\r\n'),
+    writeFile(join(jdk8Dir, 'bin', 'java.exe'), ''),
+    writeFile(join(jdk8Dir, 'release'), 'JAVA_VERSION="1.8.0_60"\n'),
+    writeFile(join(mvnDir, 'bin', 'mvn.bat'), '@echo off\r\n'),
+    writeFile(join(skippedWin, 'gradle21.cmd'), '@echo off\r\n'),
+    writeFile(join(skippedDeep, 'bin', 'java.exe'), ''),
+    writeFile(join(skippedDeep, 'release'), 'JAVA_VERSION="21.0.1"\n'),
+  ])
+
+  const scanned = await scanShallowToolCandidates({ roots: [root], env: { PATH: '' } })
+  assert.equal(scanned.f10Gradle[0]?.path, launcher)
+  assert.equal(scanned.f10Gradle[0]?.deducedJavaHome, jdk21Dir)
+  assert.ok(scanned.f10Gradle.some(item => item.path === rootLauncher))
+  assert.ok(scanned.f10Gradle.some(item => item.path === join(gradleHome, 'bin', 'gradle.bat')))
+  assert.ok(scanned.f10Java21.some(item => item.path === jdk21Dir && item.hasJdb))
+  assert.ok(scanned.f9Java8.some(item => item.path === jdk8Dir))
+  assert.ok(scanned.f9Maven.some(item => item.path === join(mvnDir, 'bin', 'mvn.bat')))
+  // 跳过系统目录和超过深度限制的深层代码目录
+  assert.ok(!scanned.f10Gradle.some(item => item.path.startsWith(skippedWin)))
+  assert.ok(!scanned.f10Java21.some(item => item.path === skippedDeep))
 })

@@ -23,8 +23,10 @@
     "config.js",
     "project.js",
     "runner.js",
+    "runtime-tools.js",
     "jrebel.js",
     "debugger.js",
+    "monitor.js",
     "settings.js",
     "client.js",
     "cordis.patch.yml",
@@ -32,7 +34,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "check": "node --check index.js && node --check config.js && node --check project.js && node --check runner.js && node --check jrebel.js && node --check debugger.js && node --check settings.js && node --check client.js",
+    "check": "node --check index.js && node --check config.js && node --check project.js && node --check runner.js && node --check runtime-tools.js && node --check jrebel.js && node --check debugger.js && node --check monitor.js && node --check settings.js && node --check client.js",
     "test": "node --test"
   },
   "engines": {

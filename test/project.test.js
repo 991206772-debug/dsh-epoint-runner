@@ -1,9 +1,37 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import fs, { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { computeFolderGroups, discoverProjects, inspectFrontendProject, inspectProject } from '../project.js'
+import { computeFolderGroups, discoverProjects, inspectFrontendProject, inspectProject, isContainerWorkspace } from '../project.js'
+
+test('recognizes a direct F9 project without opening its filesystem root for discovery', async t => {
+  const root = process.platform === 'win32' ? 'X:\\' : '/'
+  const web = join(root, 'epoint-web')
+  const pom = '<project><groupId>example</groupId><artifactId>epoint-web</artifactId><version>1</version>'
+    + '<packaging>war</packaging><build><plugins><plugin><artifactId>tomcat7-maven-plugin</artifactId></plugin></plugins></build></project>'
+  const absent = Object.assign(new Error('fixture path missing'), { code: 'ENOENT' })
+  const readFileMock = t.mock.method(fs, 'readFile', async path => {
+    if (path === join(web, 'pom.xml')) return pom
+    throw absent
+  })
+  const accessMock = t.mock.method(fs, 'access', async () => { throw absent })
+  const realpathMock = t.mock.method(fs, 'realpath', async path => path)
+  const readdirMock = t.mock.method(fs, 'readdir', async () => [])
+  syncBuiltinESMExports()
+  try {
+    const envContext = { effective: { f9: {} } }
+    const [discovered] = await discoverProjects(web, { envContext })
+    const inspected = await inspectProject(web, { workspaceRoot: web, envContext })
+    assert.equal(discovered.framework, 'f9')
+    assert.equal(inspected.framework, 'f9')
+    assert.ok(readdirMock.mock.calls.every(call => call.arguments[0] !== root))
+  } finally {
+    for (const fn of [readFileMock, accessMock, realpathMock, readdirMock]) fn.mock.restore()
+    syncBuiltinESMExports()
+  }
+})
 
 async function fixture(t) {
   const workspace = await mkdtemp(join(tmpdir(), 'dsh-f10-test-'))
@@ -191,11 +219,33 @@ test('discovers F9 9.5+ WAR with aggregator parent POM and normal/micro profiles
     'epoint-aiproject-service',
   ])
   assert.deepEqual(p.maven.relatedModules.map(m => m.artifactId), [
+    'epoint-aiproject-parent',
     'epoint-aiproject-common',
     'epoint-aiproject-api',
     'epoint-aiproject-service',
   ])
   assert.doesNotMatch(JSON.stringify(p), /f9-secret/)
+})
+
+test('includes a workspace root parent even when it is the only F9 build prerequisite', async t => {
+  const workspace = await mkdtemp(join(tmpdir(), 'dsh-f9-root-parent-'))
+  t.after(() => rm(workspace, { recursive: true, force: true }))
+  const web = join(workspace, 'web')
+  await mkdir(web)
+  await writeFile(join(workspace, 'pom.xml'), `<project><groupId>example</groupId><artifactId>parent</artifactId>
+    <version>1</version><packaging>pom</packaging><modules><module>web</module></modules></project>`)
+  await writeFile(join(web, 'pom.xml'), `<project><parent><groupId>example</groupId><artifactId>parent</artifactId>
+    <version>1</version><relativePath/></parent><artifactId>epoint-web</artifactId><packaging>war</packaging>
+    <properties><maven.tomcat.port>8080</maven.tomcat.port></properties>
+    <build><plugins><plugin><artifactId>tomcat7-maven-plugin</artifactId></plugin></plugins></build></project>`)
+
+  const [project] = await discoverProjects(workspace)
+  assert.equal(project?.framework, 'f9')
+  assert.deepEqual(project.maven.relatedModules.map(mod => [mod.artifactId, mod.packaging]), [['parent', 'pom']])
+
+  const container = join(workspace, '..')
+  const siblingProject = { ...project, directory: join(container, 'sibling', 'web') }
+  assert.equal(isContainerWorkspace([project, siblingProject], container).isContainerRoot, true)
 })
 
 test('discovers F9 9.3.4 legacy WAR with plugin port, nested folders, and topological loose jars', async t => {
@@ -441,4 +491,70 @@ test('detects sibling vue-web package manager instead of hardcoding pnpm and app
     },
   })
   assert.equal(pLocal.maven.toolchain.javaHome, localJdk8)
+})
+
+test('detects F10 Gradle wrapper and project-level gradle.properties org.gradle.java.home prior to global defaults', async t => {
+  const ws = await mkdtemp(join(tmpdir(), 'dsh-f10-local-hints-'))
+  t.after(() => rm(ws, { recursive: true, force: true }))
+
+  const f10Dir = join(ws, 'epoint-web')
+  const jdk21Dir = join(ws, 'jdk-21.0.11')
+  const wrapperBat = join(f10Dir, 'gradlew.bat')
+  await mkdir(join(f10Dir, 'src', 'main', 'resources'), { recursive: true })
+  await mkdir(join(jdk21Dir, 'bin'), { recursive: true })
+  await writeFile(join(jdk21Dir, 'bin', 'java.exe'), '')
+  await writeFile(join(jdk21Dir, 'release'), 'JAVA_VERSION="21.0.11"\n')
+  await writeFile(join(f10Dir, 'build.gradle.kts'), 'epointWebPackaging {\n  packageProfile.set("local-dev")\n}\n')
+  await writeFile(join(f10Dir, 'settings.gradle.kts'), 'rootProject.name = "epoint-web"\n')
+  await writeFile(wrapperBat, '@echo off\r\n')
+  await writeFile(join(f10Dir, 'gradle.properties'), `org.gradle.java.home=${jdk21Dir.replace(/\\/g, '/')}\r\n`)
+
+  const [proj] = await discoverProjects(ws, {
+    envContext: {
+      settings: { f10: { gradleLauncher: '', javaHome: '' } },
+      resolved: { f10: { gradleLauncher: { status: 'missing', source: 'none' }, javaHome: { status: 'missing', source: 'none' } } },
+      effective: { f10: { gradleLauncher: '', javaHome: '' }, frontend: {} },
+    },
+  })
+  assert.equal(proj.framework, 'f10')
+  assert.equal(proj.f10.toolchain.gradleLauncher, wrapperBat)
+  assert.equal(proj.f10.toolchain.gradleSource, 'wrapper')
+  assert.equal(proj.f10.toolchain.javaHome, jdk21Dir)
+})
+
+test('F10 project discovery requires version metadata for a suggested JDK', async t => {
+  const { workspace, root } = await fixture(t)
+  const suggestedJdk = join(workspace, 'jdk-21')
+  await mkdir(join(suggestedJdk, 'bin'), { recursive: true })
+  await writeFile(join(suggestedJdk, 'bin', 'java.exe'), '')
+  await writeFile(join(root, 'gradle.properties'), `org.gradle.java.home=${suggestedJdk.replace(/\\/g, '/')}\n`)
+
+  const [proj] = await discoverProjects(workspace, {
+    envContext: { effective: { f10: {}, frontend: {} } },
+  })
+  assert.equal(proj.f10.toolchain.javaHome, '')
+})
+
+test('F10 discovery prefers explicit Gradle settings over a wrapper', async t => {
+  const { workspace, root } = await fixture(t)
+  const manualLauncher = join(workspace, 'configured Gradle.cmd')
+  const projectLauncher = join(workspace, 'project Gradle.cmd')
+  await Promise.all([
+    writeFile(join(root, 'gradlew.bat'), '@echo off'),
+    writeFile(manualLauncher, '@echo off'),
+    writeFile(projectLauncher, '@echo off'),
+  ])
+  const envContext = {
+    resolved: { f10: { gradleLauncher: { source: 'manual', status: 'manual' } } },
+    effective: { f10: { gradleLauncher: manualLauncher }, frontend: {} },
+  }
+  const [globalProject] = await discoverProjects(workspace, { envContext })
+  assert.equal(globalProject.f10.toolchain.gradleLauncher, manualLauncher)
+  assert.equal(globalProject.f10.toolchain.gradleSource, 'manual')
+
+  await mkdir(join(root, '.devflow'))
+  await writeFile(join(root, '.devflow', 'local.json'), JSON.stringify({ gradleLauncher: projectLauncher }))
+  const [overriddenProject] = await discoverProjects(workspace, { envContext })
+  assert.equal(overriddenProject.f10.toolchain.gradleLauncher, projectLauncher)
+  assert.equal(overriddenProject.f10.toolchain.gradleSource, 'project')
 })
