@@ -16,6 +16,7 @@ export const DEFAULT_DEBUG_PORT = 5005
 export const DEFAULT_FRONTEND_PORT = 5173
 const LOG_LIMIT = 2000
 const MAX_LINE_LENGTH = 4096
+const MIB = 1024 ** 2
 const UTF8_JAVA_TOOL_OPTIONS = '-Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8'
 
 function javaUtf8Env() {
@@ -217,6 +218,70 @@ function isManagedJvmAgent(argument, configuredAgent, javaEnvironment = false) {
   return agent === configuredAgent || /^(?:lib)?jrebel(?:32|64)?\.(?:jar|dll|so|dylib)$/.test(win32.basename(agent))
 }
 
+function jvmSizeBytes(value) {
+  const match = /^(\d+)([kmgt]?)$/i.exec(value)
+  const units = { '': 1, k: 1024, m: MIB, g: 1024 ** 3, t: 1024 ** 4 }
+  return match ? Number(match[1]) * units[match[2].toLowerCase()] : NaN
+}
+
+function normalizeJvmMemoryOptions(value = '') {
+  const error = 'JVM 内存参数只接受 -Xms、-Xmx 和 -XX:MetaspaceSize=，内存大小须为正整数'
+  if (typeof value !== 'string') throw new Error(error)
+  const args = value.trim().split(/\s+/).filter(Boolean)
+  const sizes = new Map()
+  for (const argument of args) {
+    const match = /^(-Xms|-Xmx|-XX:MetaspaceSize=)(\d+[kKmMgG]?)$/.exec(argument)
+    if (!match) throw new Error(error)
+    const [, option, amount] = match
+    const bytes = jvmSizeBytes(amount)
+    if (bytes <= 0 || !Number.isSafeInteger(bytes)) throw new Error(error)
+    if ((option === '-Xms' && bytes <= MIB) || (option === '-Xmx' && bytes <= 2 * MIB)) {
+      throw new Error('JVM 内存参数过小。启动时的堆须大于 1 MB，堆上限须大于 2 MB')
+    }
+    if (option !== '-XX:MetaspaceSize=' && bytes % 1024) throw new Error('JVM 堆大小请使用整数 KB、MB 或 GB')
+    if (sizes.has(option)) throw new Error('JVM 内存参数重复填写了 ' + option)
+    sizes.set(option, bytes)
+  }
+  if (sizes.get('-Xms') > sizes.get('-Xmx')) throw new Error('启动时的堆（-Xms）不能大于堆上限（-Xmx）')
+  return args.join(' ')
+}
+
+function jvmMemoryKey(argument) {
+  const option = argument.replace(/^(['"])(.*)\1$/, '$2')
+  if (/^(?:-Xms|-XX:(?:InitialHeapSize|MinHeapSize)=)/.test(option)) return '-Xms'
+  if (/^(?:-Xmx|-XX:MaxHeapSize=)/.test(option)) return '-Xmx'
+  if (option.startsWith('-XX:MetaspaceSize=')) return '-XX:MetaspaceSize='
+  if (option.startsWith('-XX:MaxMetaspaceSize=')) return '-XX:MaxMetaspaceSize='
+  return ''
+}
+
+function mavenJvmOptions(env) {
+  // HotSpot 8 reads JAVA_TOOL_OPTIONS before the JVM arguments and _JAVA_OPTIONS after them.
+  return [
+    ...jvmArguments(env.JAVA_TOOL_OPTIONS ?? process.env.JAVA_TOOL_OPTIONS, true),
+    ...jvmArguments(env.MAVEN_OPTS),
+    ...jvmArguments(env._JAVA_OPTIONS ?? process.env._JAVA_OPTIONS, true),
+  ]
+}
+
+function readJvmMemorySizes(args) {
+  const sizes = {}
+  for (const argument of args) {
+    const key = jvmMemoryKey(argument)
+    if (!key) continue
+    const amount = /(\d+[kmgt]?)(?:['"])?$/i.exec(argument)?.[1]
+    const bytes = amount ? jvmSizeBytes(amount) : NaN
+    if (Number.isSafeInteger(bytes)) sizes[key] = bytes / MIB
+  }
+  return sizes
+}
+
+export function validateJvmMemoryOptions(value, javaHome) {
+  const normalized = normalizeJvmMemoryOptions(value)
+  if (normalized) buildMavenEnv({ javaHome, jvmMemoryOptions: normalized })
+  return normalized
+}
+
 export function buildMavenEnv({
   javaHome = '',
   mavenBin = '',
@@ -225,6 +290,8 @@ export function buildMavenEnv({
   debugSuspend = true,
   jrebelJar = '',
   jrebel = Boolean(jrebelJar),
+  jvmMemoryOptions = '',
+  observeGc = false,
 } = {}) {
   const env = {}
   if (javaHome) {
@@ -242,21 +309,83 @@ export function buildMavenEnv({
 
   const arch32 = javaArchitecture(javaHome) === 'x86'
   const configuredAgent = jrebelJar ? win32.normalize(jrebelJar.trim()).toLowerCase() : ''
-  const opts = jvmArguments(process.env.MAVEN_OPTS).filter(argument => !isManagedJvmAgent(argument, configuredAgent))
+  const memoryOptions = normalizeJvmMemoryOptions(jvmMemoryOptions).split(' ').filter(Boolean)
+  const overriddenMemory = new Set(memoryOptions.map(jvmMemoryKey))
+  const keepArgument = (argument, javaEnvironment = false) =>
+    !isManagedJvmAgent(argument, configuredAgent, javaEnvironment) && !overriddenMemory.has(jvmMemoryKey(argument))
+  const opts = jvmArguments(process.env.MAVEN_OPTS).filter(argument => keepArgument(argument))
+  opts.push(...memoryOptions)
   const existingOpts = opts.join(' ')
   for (const key of ['JAVA_TOOL_OPTIONS', 'JDK_JAVA_OPTIONS', '_JAVA_OPTIONS']) {
     const inherited = jvmArguments(process.env[key], true)
-    const filtered = inherited.filter(argument => !isManagedJvmAgent(argument, configuredAgent, true))
+    const filtered = inherited.filter(argument => keepArgument(argument, true))
     if (filtered.length !== inherited.length) env[key] = filtered.join(' ')
   }
   if (!/-Dfile\.encoding=/i.test(existingOpts)) opts.push('-Dfile.encoding=UTF-8')
-  if (!/-Xmx\d+/i.test(existingOpts)) opts.push('-Xms512m', arch32 ? '-Xmx1024m' : '-Xmx2048m')
+  if (!/-Xmx\d+/i.test(existingOpts)) {
+    if (!overriddenMemory.has('-Xms')) opts.push('-Xms512m')
+    opts.push(arch32 ? '-Xmx1024m' : '-Xmx2048m')
+  }
   if (debug) {
     opts.push(`-agentlib:jdwp=transport=dt_socket,server=y,suspend=${debugSuspend ? 'y' : 'n'},address=127.0.0.1:${debugPort}`)
   }
   if (jrebel && jrebelJar) opts.push(resolveJrebelJvmOption(jrebelJar, javaHome))
   env.MAVEN_OPTS = opts.join(' ')
+  if (memoryOptions.length || observeGc) {
+    const effectiveOptions = mavenJvmOptions(env)
+    if (memoryOptions.length) {
+      const { '-Xms': initialMb, '-Xmx': maxMb } = readJvmMemorySizes(effectiveOptions)
+      if (initialMb > maxMb) {
+        throw new Error('启动时的堆为 ' + initialMb + ' MB，不能大于堆上限 ' + maxMb + ' MB。请同时检查这两项')
+      }
+      if (arch32 && (maxMb >= 4096 || initialMb >= 4096)) {
+        throw new Error('32 位 JDK 无法使用 4096 MB 或更大的堆，请降低堆大小或选用 64 位 JDK')
+      }
+    }
+    const loggingConfigured = effectiveOptions.some(argument => {
+      const option = argument.replace(/^(['"])(.*)\1$/, '$2')
+      return /^-Xlog(?:gc)?:/.test(option)
+        || ['-verbose:gc', '-XX:+PrintGC', '-XX:-PrintGC', '-XX:+PrintGCDetails'].includes(option)
+    })
+    if (observeGc && !loggingConfigured) env.MAVEN_OPTS += ' -verbose:gc'
+  }
   return env
+}
+
+function observeF9Memory(run, line) {
+  const memory = run.jvmMemory
+  if (!memory) return
+  if (/\bOutOfMemoryError:\s*(?:Java heap space|GC overhead limit exceeded)\b/.test(line)) memory.heapOom = true
+  if (run.readyAtMs != null) return
+  const cause = /\[Full GC \((Metadata GC Threshold|Allocation Failure|Ergonomics)\)/.exec(line)?.[1]
+  if (!cause) return
+  const seconds = /,\s*(\d+(?:\.\d+)?)\s+secs\]\s*(?:\[Times:.*\])?$/.exec(line)?.[1]
+  if (!seconds) return
+  const sample = cause === 'Metadata GC Threshold' ? memory.metaspace : memory.heap
+  sample.fullGcCount++
+  sample.pauseMs += Math.round(Number(seconds) * 1000)
+}
+
+function f9MemoryAdvice(run) {
+  const memory = run.jvmMemory
+  if (!memory || (!memory.heapOom && run.readyAtMs == null && run.status !== 'failed')) return
+  const { '-Xms': initialMb, '-Xmx': maxMb, '-XX:MetaspaceSize=': metaspaceMb = 0,
+    '-XX:MaxMetaspaceSize=': maxMetaspaceMb = Infinity } = memory.sizes
+  const notable = ({ fullGcCount, pauseMs }) => fullGcCount >= 3 && pauseMs >= 5000
+  if (memory.heapOom || notable(memory.heap)) {
+    const options = {}
+    if (maxMb > 0 && maxMb < 4096) options.maxMb = 4096
+    if (!memory.heapOom && initialMb < 2048 && (options.maxMb || maxMb >= 2048)) options.initialMb = 2048
+    if (Object.keys(options).length) {
+      return {
+        reason: memory.heapOom ? 'heap-oom' : 'heap-gc',
+        ...memory.heap, options, minFreeMb: options.maxMb ? 6144 : 4096,
+      }
+    }
+  }
+  if (!memory.heapOom && notable(memory.metaspace) && metaspaceMb < 512 && maxMetaspaceMb >= 512) {
+    return { reason: 'metaspace-gc', ...memory.metaspace, options: { metaspaceMb: 512 }, minFreeMb: 2048 }
+  }
 }
 
 function frontendKey(directory) {
@@ -541,6 +670,7 @@ export function createRunner({
 
     const mainClassShort = (run.mainClass || run.project.mainClass || '').split('.').at(-1)
     if (run.framework === 'f9') {
+      observeF9Memory(run, line)
       if (run.status === 'waiting-debugger'
         && (/\bScanning for projects\b/.test(line) || /\bRunning war on\b/i.test(line)
           || (mainClassShort && line.includes('Starting ' + mainClassShort)))) {
@@ -687,6 +817,7 @@ export function createRunner({
         ...(includeLogs ? readLogs(run, logCursor) : {}),
       }
     }
+    const jvmMemoryAdvice = f9MemoryAdvice(run)
     return {
       framework: run.framework || 'f10',
       status: run.status,
@@ -711,6 +842,7 @@ export function createRunner({
       lastHotloadAt: run.lastHotloadAt || null,
       compiling: Boolean(run.compiling),
       compileState: run.compileState || null,
+      ...(jvmMemoryAdvice ? { jvmMemoryAdvice } : {}),
       jrebel: Boolean(run.jrebel),
       ...(run.javaChanges ? { javaChangesPending: run.javaChanges.pending } : {}),
       ...(run.jrebelModules?.length ? {
@@ -1332,6 +1464,7 @@ export function createRunner({
     const toolchain = isF9
       ? resolveF9ToolchainOptions(project, { javaHome, mavenBin, mavenSettings, jrebelJar }, envSnap)
       : null
+    const jvmMemoryOptions = isF9 ? validateJvmMemoryOptions(opts.jvmMemoryOptions, toolchain.javaHome) : ''
     const explicitAgent = (typeof jrebelJar === 'string' && jrebelJar.trim()) || envSnap?.settings?.f9?.jrebelJar
     const f10Launcher = isF9 ? '' : resolveF10LauncherPath(project, { gradleLauncher }, envSnap)
 
@@ -1379,7 +1512,8 @@ export function createRunner({
       moduleSyncMode,
       jrebel: Boolean(isF9 && jrebel),
       gradleLauncher: f10Launcher,
-      toolchainOverrides: isF9 ? { javaHome, mavenBin, mavenSettings, jrebelJar } : (gradleLauncher ? { gradleLauncher } : null),
+      toolchainOverrides: isF9 ? { javaHome, mavenBin, mavenSettings, jrebelJar, jvmMemoryOptions }
+        : (gradleLauncher ? { gradleLauncher } : null),
       tomcatLoading: false,
       previousTiming: effectiveTimingsStore.get(project.directory) ? { ...effectiveTimingsStore.get(project.directory) } : null,
       startedAt: new Date().toISOString(),
@@ -1406,6 +1540,7 @@ export function createRunner({
 
     if (isF9) {
       run.launch = launch(run, async () => {
+        const observeGc = ['x64', 'arm64'].includes(javaArchitecture(toolchain.javaHome))
         const startupEnv = buildMavenEnv({
           javaHome: toolchain.javaHome,
           mavenBin: toolchain.mavenBin,
@@ -1414,6 +1549,8 @@ export function createRunner({
           debugSuspend: run.debugSuspend,
           jrebelJar: toolchain.jrebelJar,
           jrebel: run.jrebel,
+          jvmMemoryOptions,
+          observeGc,
         })
         const preEnv = buildMavenEnv({
           javaHome: toolchain.javaHome,
@@ -1428,6 +1565,14 @@ export function createRunner({
           if (!ok || run.controller.signal.aborted) return null
         }
         const extraArgs = run.jrebel ? await prepareF9Jrebel(run, toolchain, preEnv) : []
+        if (observeGc) {
+          run.jvmMemory = {
+            sizes: readJvmMemorySizes(mavenJvmOptions(startupEnv)),
+            heap: { fullGcCount: 0, pauseMs: 0 },
+            metaspace: { fullGcCount: 0, pauseMs: 0 },
+          }
+        }
+        if (jvmMemoryOptions) append(run, '[F9] 已配置启动 JVM 内存参数 ' + jvmMemoryOptions, false)
         return {
           argv: buildMavenArguments({
             mavenBin: toolchain.mavenBin,
@@ -2009,6 +2154,19 @@ export function createRunner({
       onUpdateSnapshotsApplied: overrides.onUpdateSnapshotsApplied,
       jrebel: typeof overrides.jrebel === 'boolean' ? overrides.jrebel : run.jrebel,
       ...toolchainOverrides,
+    }
+    if (project.framework === 'f9') {
+      const value = overrides.jvmMemoryOptions !== undefined ? overrides.jvmMemoryOptions : opts.jvmMemoryOptions
+      if (value !== undefined && value !== '') {
+        const toolchain = resolveF9ToolchainOptions(project, opts, await readEnvSnapshot())
+        opts.jvmMemoryOptions = validateJvmMemoryOptions(value, toolchain.javaHome)
+      } else {
+        opts.jvmMemoryOptions = ''
+      }
+    }
+    if (overrides.beforeStop) await overrides.beforeStop()
+    if (runs.get(project.directory) !== run || !run.active || run.status === 'stopping') {
+      throw new Error('项目运行状态已变化，请刷新后重试')
     }
     await stop(project.directory)
     return start(project, opts)

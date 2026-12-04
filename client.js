@@ -8,6 +8,11 @@ window.__ModuleLoader__.load({
     const PREFS_KEY = 'f10_runner_prefs_v1'
     const UPDATE_POLL_MS = 15 * 60 * 1000
     const UPDATE_SNOOZE_MS = 24 * 60 * 60 * 1000
+    const JVM_MEMORY_FIELDS = [
+      { key: 'initialMb', id: 'heap-initial', flag: '-Xms', label: '启动时的堆（MB）', min: 2 },
+      { key: 'maxMb', id: 'heap-max', flag: '-Xmx', label: '堆上限（MB）', min: 3 },
+      { key: 'metaspaceMb', id: 'metaspace', flag: '-XX:MetaspaceSize=', label: '类加载回收阈值（MB）', min: 1 },
+    ]
     let nextMonitorId = 0
     let lastWorkspaceView = null
 
@@ -571,8 +576,37 @@ window.__ModuleLoader__.load({
         javaHome: proj.javaHome ?? defaults.javaHome ?? '',
         mavenBin: proj.mavenBin ?? defaults.mavenBin ?? '',
         mavenSettings: proj.mavenSettings ?? defaults.mavenSettings ?? '',
+        jvmMemoryOptions: typeof proj.jvmMemoryOptions === 'string' ? proj.jvmMemoryOptions : '',
         jrebelJar,
       }
+    }
+
+    function readF9MemoryForm(options = '') {
+      const raw = options.trim()
+      const values = {}
+      let mode = raw ? 'custom' : 'inherit'
+      for (const argument of raw.match(/\S+/g) || []) {
+        const field = JVM_MEMORY_FIELDS.find(item => argument.startsWith(item.flag))
+        const size = field && /^(\d+)([kmg]?)$/i.exec(argument.slice(field.flag.length))
+        const units = { '': 1 / (1024 ** 2), k: 1 / 1024, m: 1, g: 1024 }
+        const mb = size ? Number(size[1]) * units[size[2].toLowerCase()] : NaN
+        if (!Number.isSafeInteger(mb) || mb <= 0 || values[field.key] !== undefined) {
+          mode = 'advanced'
+          break
+        }
+        values[field.key] = String(mb)
+      }
+      const form = { mode, values, raw }
+      return { ...form, saved: writeF9MemoryForm(form) }
+    }
+
+    function writeF9MemoryForm({ mode, values, raw }) {
+      if (mode === 'inherit') return ''
+      if (mode === 'advanced') return raw.trim()
+      return JVM_MEMORY_FIELDS
+        .filter(field => values[field.key])
+        .map(field => field.flag + values[field.key] + 'm')
+        .join(' ')
     }
 
     function resolveEffectiveUrl(app, runtime, customVisitPath) {
@@ -699,8 +733,8 @@ window.__ModuleLoader__.load({
       return nodes.length ? nodes : ' '
     }
 
-    function field(label, control, fullWidth = false) {
-      return h('label', { className: 'f10-field' + (fullWidth ? ' f10-field--full' : '') },
+    function field(label, control, fullWidth = false, key) {
+      return h('label', { key, className: 'f10-field' + (fullWidth ? ' f10-field--full' : '') },
         h('span', { className: 'f10-field-label' }, label), control)
     }
 
@@ -817,6 +851,9 @@ window.__ModuleLoader__.load({
       const [javaHomeInput, setJavaHomeInput] = useState('')
       const [mavenBinInput, setMavenBinInput] = useState('')
       const [mavenSettingsInput, setMavenSettingsInput] = useState('')
+      const [jvmMemoryForm, setJvmMemoryForm] = useState(() => readF9MemoryForm())
+      const jvmMemoryModeRef = useRef(null)
+      const focusJvmMemoryRef = useRef('')
       const [jrebelJarInput, setJrebelJarInput] = useState('')
 
       const [debugState, setDebugState] = useState(null)
@@ -1109,6 +1146,7 @@ window.__ModuleLoader__.load({
           setJavaHomeInput(f9Prefs.javaHome)
           setMavenBinInput(f9Prefs.mavenBin)
           setMavenSettingsInput(f9Prefs.mavenSettings)
+          setJvmMemoryForm({ ...readF9MemoryForm(f9Prefs.jvmMemoryOptions), directory: project.directory })
           setJrebelJarInput(f9Prefs.jrebelJar)
         }
         const serverFiles = data?.configFilesMap?.[project.framework]
@@ -1116,6 +1154,13 @@ window.__ModuleLoader__.load({
           setRawFileId(project.framework === 'frontend' ? (project.web?.viteConfigFile || serverFiles[0].id) : serverFiles[0].id)
         }
       }, [project?.directory, project?.framework, project?.port, project?.web?.viteConfigFile, globalDefaultDebugPort])
+
+      useEffect(() => {
+        if (activeTab !== 'config' || !project || configProject !== project.directory
+          || focusJvmMemoryRef.current !== project.directory || !jvmMemoryModeRef.current) return
+        focusJvmMemoryRef.current = ''
+        jvmMemoryModeRef.current.focus()
+      }, [activeTab, project?.directory, configProject, configDraft])
 
       useEffect(() => {
         if (sessionId) return
@@ -1463,6 +1508,11 @@ window.__ModuleLoader__.load({
           setConfigData(cfg)
           setConfigDraft(JSON.parse(JSON.stringify(cfg)))
           setConfigDirty(false)
+          if (force && targetProject.framework === 'f9') {
+            const savedMemory = readF9Prefs(targetProject.directory).jvmMemoryOptions
+            setJvmMemoryForm(current => current.directory === targetProject.directory
+              ? { ...readF9MemoryForm(savedMemory), directory: targetProject.directory } : current)
+          }
           setDbCheckState(null)
           const sibFe = findSiblingFrontendWithVar(targetProject)
           setSyncFrontendProxy(Boolean(targetProject.frontend?.proxyMismatch || sibFe?.web?.proxyMismatch))
@@ -2271,6 +2321,7 @@ window.__ModuleLoader__.load({
         }
         if (target === 'backend' && targetProject.framework === 'f9'
           && (action === 'start' || action === 'debug' || action === 'restart' || action === 'hot-compile' || action === 'sync-modules')) {
+          const savedF9Prefs = readF9Prefs(targetProject.directory, targetProject)
           const f9Opts = useForm
             ? {
                 syncModules: syncModulesInput,
@@ -2281,7 +2332,7 @@ window.__ModuleLoader__.load({
                 mavenSettings: mavenSettingsInput.trim(),
                 jrebelJar: jrebelJarInput.trim(),
               }
-            : readF9Prefs(targetProject.directory, targetProject)
+            : savedF9Prefs
           payload.syncModules = f9Opts.syncModules
           if (action !== 'hot-compile') payload.moduleSyncMode = f9Opts.moduleSyncMode
           payload.jrebel = f9Opts.jrebel
@@ -2289,6 +2340,9 @@ window.__ModuleLoader__.load({
           if (f9Opts.mavenBin) payload.mavenBin = f9Opts.mavenBin
           if (f9Opts.mavenSettings) payload.mavenSettings = f9Opts.mavenSettings
           if (f9Opts.jrebelJar) payload.jrebelJar = f9Opts.jrebelJar
+          if (action === 'start' || action === 'debug' || action === 'restart') {
+            payload.jvmMemoryOptions = savedF9Prefs.jvmMemoryOptions
+          }
           if (action !== 'hot-compile' && updateSnapshotsFor === targetProject.directory) {
             if (pendingSnapshotUpdates.current.has(targetProject.directory)) {
               return { payload: null, refreshRequested: false, locked: true }
@@ -2810,7 +2864,7 @@ window.__ModuleLoader__.load({
       }
 
       async function saveConfig() {
-        if (!project || !configDraft || configSaving) return
+        if (!project || !configDraft || configProject !== project.directory || configSaving) return
         setConfigSaving(true)
         setConfigNotice(null)
         try {
@@ -2832,19 +2886,9 @@ window.__ModuleLoader__.load({
           } else {
             if (Number.isInteger(parsedFe) && parsedFe >= 1 && parsedFe <= 65535) prefPatch.frontendPort = parsedFe
           }
-          saveProjectPref(project.directory, prefPatch)
-
-          if (project.framework === 'f9') {
-            saveF9Prefs(project.directory, {
-              syncModules: syncModulesInput,
-              jrebel: jrebelInput,
-              javaHome: javaHomeInput.trim(),
-              mavenBin: mavenBinInput.trim(),
-              mavenSettings: mavenSettingsInput.trim(),
-              jrebelJar: jrebelJarInput.trim(),
-            }, false)
-          }
-
+          const isF9 = project.framework === 'f9'
+          const jvmMemoryOptions = writeF9MemoryForm(jvmMemoryForm)
+          const memoryChanged = isF9 && jvmMemoryOptions !== jvmMemoryForm.saved
           const sibFe = project.framework !== 'frontend' ? findSiblingFrontendWithVar(project) : null
           const res = await json('/config', {
             method: 'POST',
@@ -2854,17 +2898,29 @@ window.__ModuleLoader__.load({
               workspace,
               project: project.directory,
               ...configDraft,
+              ...(isF9 ? { jvmMemoryOptions, javaHome: javaHomeInput.trim() } : {}),
               syncFrontendProxy: project.framework !== 'frontend' ? syncFrontendProxy : false,
               ...(sibFe ? { frontendDirectory: sibFe.directory } : {}),
             }),
           })
+          saveProjectPref(project.directory, prefPatch)
+          if (isF9) {
+            saveF9Prefs(project.directory, {
+              syncModules: syncModulesInput, javaHome: javaHomeInput.trim(),
+              mavenBin: mavenBinInput.trim(), mavenSettings: mavenSettingsInput.trim(),
+              jrebelJar: jrebelJarInput.trim(), jvmMemoryOptions,
+            }, false)
+            setJvmMemoryForm(current => current.directory === project.directory
+              ? { ...current, saved: jvmMemoryOptions } : current)
+          }
           setConfigData(res.config)
           setConfigDraft(JSON.parse(JSON.stringify(res.config)))
           setConfigDirty(false)
           setRawProject('')
           setConfigNotice({
             type: 'ok',
-            text: appActive
+            text: memoryChanged ? (appActive ? '内存配置已保存，重启当前应用后生效。' : '内存配置已保存，下次启动时生效。')
+              : appActive
               ? '配置已保存（端口/路径等工程配置修改需重启服务生效；自定义访问入口已立即生效）。'
               : '配置已保存。',
           })
@@ -2874,6 +2930,27 @@ window.__ModuleLoader__.load({
         } finally {
           setConfigSaving(false)
         }
+      }
+
+      function changeJvmMemoryMode(mode) {
+        const parsed = readF9MemoryForm(writeF9MemoryForm(jvmMemoryForm))
+        if (mode === 'custom' && parsed.mode === 'advanced') {
+          setConfigNotice({ type: 'error', text: '高级参数无法换算为整数 MB，请修改参数后再切换。' })
+          return
+        }
+        setConfigNotice(null)
+        setJvmMemoryForm({ ...parsed, mode, saved: jvmMemoryForm.saved, directory: jvmMemoryForm.directory })
+      }
+
+      function fillJvmMemoryAdvice(fields, options) {
+        setJvmMemoryForm(current => {
+          const args = (writeF9MemoryForm(current).match(/\S+/g) || [])
+            .filter(argument => !fields.some(field => argument.startsWith(field.flag)))
+          args.push(...fields.map(field => field.flag + options[field.key] + 'm'))
+          return { ...readF9MemoryForm(args.join(' ')), saved: current.saved, directory: current.directory }
+        })
+        focusJvmMemoryRef.current = project.directory
+        setActiveTab('config')
       }
 
       async function saveRawConfig() {
@@ -3631,6 +3708,13 @@ window.__ModuleLoader__.load({
       } else {
         const isF9 = project.framework === 'f9'
         const isFe = project.framework === 'frontend'
+        const jvmMemoryDirty = isF9 && writeF9MemoryForm(jvmMemoryForm) !== jvmMemoryForm.saved
+        const memoryAdvice = isF9 ? runtime?.jvmMemoryAdvice : null
+        const memoryDraft = memoryAdvice ? readF9MemoryForm(writeF9MemoryForm(jvmMemoryForm)).values : {}
+        const adviceFields = memoryAdvice ? JVM_MEMORY_FIELDS.filter(field =>
+          Number(memoryAdvice.options?.[field.key]) > Number(memoryDraft[field.key] || 0)) : []
+        const memoryAvailable = Number.isFinite(systemMetrics?.memFreeBytes)
+        const enoughMemory = memoryAvailable && systemMetrics.memFreeBytes >= memoryAdvice?.minFreeMb * (1024 ** 2)
         const jrebelForRun = isF9 && appActive && Boolean(runtime?.jrebel)
         const jrebelReady = jrebelForRun && Boolean(runtime?.hotloadReady)
         const jrebelModules = jrebelForRun ? (runtime.jrebelModules || []) : []
@@ -4404,6 +4488,24 @@ window.__ModuleLoader__.load({
                     saveProjectPref(project.directory, { debugEnabled: checked })
                   },
                 }), `开启断点调试 (:${(appActive && runtime?.debug && runtime?.debugPort) ? runtime.debugPort : (debugPortInput || globalDefaultDebugPort)})`) : null,
+              isF9 ? h('div', { className: 'f10-chips' },
+                h('label', { className: 'f10-toggle', title: '启动或重启时应用此设置' },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: jrebelInput,
+                    disabled: busy || pendingSelection || appStatus === 'stopping',
+                    onChange: event => {
+                      const checked = event.target.checked
+                      setJrebelInput(checked)
+                      saveF9Prefs(project.directory, { jrebel: checked })
+                    },
+                  }), 'JRebel 热加载'),
+                jrebelLabel ? h('span', {
+                  className: 'f10-badge ' + (jrebelReady ? 'f10-badge--ok' : jrebelNeedsRestart ? 'f10-badge--warn' : 'f10-badge--accent'),
+                  title: jrebelReady && runtime.hotloadCount ? '本次启动以来的累计类重载次数' : undefined,
+                }, jrebelLabel) : null,
+                jrebelForRun && !jrebelInput
+                  ? h('span', { className: 'f10-badge f10-badge--warn' }, 'JRebel · 重启后停用') : null) : null,
               h('div', { className: 'f10-chips' },
                 h('span', { className: 'f10-chip' }, `端口 :${project.port ?? '?'}`),
                 headVisitUrl ? h('span', { className: 'f10-chip' },
@@ -4427,12 +4529,6 @@ window.__ModuleLoader__.load({
                     className: 'f10-chip',
                     title: f9SourceModules.map((item, idx) => `${idx + 1}. ${item.artifactId} (${item.directory})`).join('\n'),
                   }, `含 ${f9SourceModules.length} 个源码模块 (${f9SourceModules.map(item => item.name).join(', ')})`)
-                  : null,
-                jrebelLabel
-                  ? h('span', {
-                    className: 'f10-badge ' + (jrebelReady ? 'f10-badge--ok' : jrebelNeedsRestart ? 'f10-badge--warn' : 'f10-badge--accent'),
-                    title: jrebelReady && runtime.hotloadCount ? '本次启动以来的累计类重载次数' : undefined,
-                  }, jrebelLabel)
                   : null,
                 jrebelModules.length > 0
                   ? h('span', {
@@ -4467,6 +4563,21 @@ window.__ModuleLoader__.load({
                   onClick: () => setPendingKillPort(conflict),
                 }, '释放端口'))
             })() : null,
+
+             activeTab === 'logs' && adviceFields.length ? h('div', { className: 'f10-notice' },
+               h('span', null, memoryAdvice.reason === 'heap-oom'
+                 ? '当前 Java 进程报告堆内存不足。'
+                 : '启动时发生 ' + memoryAdvice.fullGcCount + ' 次'
+                   + (memoryAdvice.reason === 'metaspace-gc' ? '类加载引起的全量回收' : '堆内存全量回收')
+                   + '，累计暂停 ' + (memoryAdvice.pauseMs / 1000).toFixed(1) + ' 秒。'),
+               enoughMemory ? h('button', {
+                 type: 'button', className: 'f10-btn f10-btn--sm',
+                 title: adviceFields.map(field => field.label + ' ' + memoryAdvice.options[field.key]).join('，'),
+                 disabled: busy || pendingSelection,
+                 onClick: () => fillJvmMemoryAdvice(adviceFields, memoryAdvice.options),
+               }, '填入建议值') : memoryAvailable ? h('span', null,
+                 '本机当前可用 ' + (formatMemGb(systemMetrics.memFreeBytes) || '0 GB') + '，这组配置建议至少保留 '
+                   + formatMemGb(memoryAdvice.minFreeMb * (1024 ** 2)) + ' 可用内存。') : null) : null,
 
             (runtime?.stages?.length > 0 || typeof runtime?.lastTiming?.lastDurationMs === 'number') ? (() => {
               const hasCurrentStages = runtime.stages?.length > 0
@@ -4643,7 +4754,7 @@ window.__ModuleLoader__.load({
                 type: 'button', role: 'tab', className: 'f10-tab',
                 'aria-selected': activeTab === 'config' ? 'true' : 'false',
                 onClick: () => setActiveTab('config'),
-              }, '项目配置', configDirty ? h('span', { className: 'f10-dirty-dot', title: '有未保存的修改' }) : null),
+              }, '项目配置', configDirty || jvmMemoryDirty ? h('span', { className: 'f10-dirty-dot', title: '有未保存的修改' }) : null),
               h('button', {
                 type: 'button', role: 'tab', className: 'f10-tab',
                 'aria-selected': activeTab === 'raw' ? 'true' : 'false',
@@ -4690,7 +4801,7 @@ window.__ModuleLoader__.load({
           activeTab === 'config' ? h('div', { className: 'f10-body f10-body--scroll' },
             h('div', { className: 'f10-cfg-bar' },
               h('span', { style: { fontSize: '12px', color: 'var(--f10-faint)' } },
-                configLoading ? '正在读取配置文件…' : (configDirty ? '有未保存的配置修改' : '工程配置按行原地写回源文件（保留原有注释）；访问入口偏好存在本地浏览器')),
+                configLoading ? '正在读取配置文件…' : (configDirty || jvmMemoryDirty ? '有未保存的配置修改' : '工程配置按行原地写回源文件（保留原有注释）；访问入口偏好存在本地浏览器')),
               h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
                 h('button', {
                   type: 'button', className: 'f10-btn f10-btn--sm', disabled: configLoading || configSaving,
@@ -4698,7 +4809,7 @@ window.__ModuleLoader__.load({
                 }, icon('refresh'), '重新加载'),
                 h('button', {
                   type: 'button', className: 'f10-btn f10-btn--sm f10-btn--primary',
-                  disabled: configLoading || configSaving || !configDraft,
+                  disabled: configLoading || configSaving || !configDraft || configProject !== project.directory,
                   onClick: () => { void saveConfig() },
                 }, icon('save'), configSaving ? '保存中…' : '保存配置'))),
 
@@ -4957,6 +5068,27 @@ window.__ModuleLoader__.load({
                       placeholder: '留空使用 Maven 默认配置',
                       onChange: event => { setMavenSettingsInput(event.target.value); setConfigDirty(true) },
                     }), true),
+                    field('JVM 内存', h('select', {
+                      id: 'f10-jvm-memory-mode', ref: jvmMemoryModeRef, value: jvmMemoryForm.mode,
+                      'aria-describedby': 'f10-jvm-memory-help',
+                      onChange: event => changeJvmMemoryMode(event.target.value),
+                    }, h('option', { value: 'inherit' }, '沿用现有配置'),
+                    h('option', { value: 'custom' }, '自定义（按 MB 填写）'),
+                    h('option', { value: 'advanced' }, '高级参数')), true),
+                    jvmMemoryForm.mode === 'custom' ? JVM_MEMORY_FIELDS.map(item => field(item.label, h('input', {
+                      type: 'number', id: 'f10-jvm-' + item.id, min: item.min, step: 1,
+                      value: jvmMemoryForm.values[item.key] || '', placeholder: '留空沿用现有配置',
+                      onChange: event => setJvmMemoryForm(current => ({
+                        ...current, values: { ...current.values, [item.key]: event.target.value },
+                      })),
+                    }), false, item.key)) : null,
+                    jvmMemoryForm.mode === 'advanced' ? field('JVM 内存参数', h('input', {
+                      type: 'text', spellCheck: false, id: 'f10-jvm-memory-options',
+                      value: jvmMemoryForm.raw, placeholder: '-Xms、-Xmx、-XX:MetaspaceSize=',
+                      onChange: event => setJvmMemoryForm(current => ({ ...current, raw: event.target.value })),
+                    }), true) : null,
+                    h('span', { id: 'f10-jvm-memory-help', className: 'f10-cfg-sub f10-field--full' },
+                      '1024 MB = 1 GB。留空的项目沿用现有配置，保存后在当前应用下次启动或重启时生效。'),
                     field('后端调试端口（本面板偏好）', h('input', {
                       type: 'number', min: 1, max: 65535, value: debugPortInput,
                       placeholder: `留空跟随 :${globalDefaultDebugPort}（被占自动顺延）`,
@@ -4968,15 +5100,8 @@ window.__ModuleLoader__.load({
                       placeholder: configDraft.maven?.toolchain?.jrebelJar || '可填写匹配 JDK 的 DLL 或发行包中的 jrebel.jar',
                       onChange: event => { setJrebelJarInput(event.target.value); setConfigDirty(true) },
                     }))),
-                  h('label', { className: 'f10-toggle', style: { marginTop: '2px', color: 'var(--f10-ink)' } },
-                    h('input', {
-                      type: 'checkbox',
-                      checked: jrebelInput,
-                      onChange: event => { setJrebelInput(event.target.checked); setConfigDirty(true) },
-                    }),
-                    `下次启动时挂载 JRebel 热加载（rebel.xml：${configDraft.maven?.hasRebelXml ? '已生成' : '未检测到'}）`),
-                  jrebelNeedsRestart ? h('span', { className: 'f10-cfg-sub' }, jrebelRestartHint + '。')
-                    : jrebelForRun && !jrebelInput ? h('span', { className: 'f10-cfg-sub' }, '重启后停用 JRebel。') : null)
+                  h('span', { className: 'f10-cfg-sub' },
+                    `rebel.xml：${configDraft.maven?.hasRebelXml ? '已检测到' : '未检测到'}`))
                   : h('section', { key: 'gradle', className: 'f10-cfg-card' },
                     h('div', { className: 'f10-cfg-card-head' },
                       h('span', { className: 'f10-cfg-title' }, '构建与运行端口'),

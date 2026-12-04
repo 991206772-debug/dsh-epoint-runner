@@ -373,13 +373,13 @@ test('F9 defaults to a serial reactor and sends the saved build mode from both a
   assert.deepEqual(actions.map(action => [action.action, action.moduleSyncMode]), [['sync-modules', 'parallel'], ['start', 'parallel']])
 })
 
-test('F9 shows that enabling JRebel needs a restart and applies the saved setting', async () => {
+test('F9 saves JRebel from the launch bar and applies changes on startup or restart', async () => {
   const project = {
     framework: 'f9', name: 'epoint-web', directory: 'demo', port: 8081,
     maven: { hasRebelXml: true },
   }
   const config = { framework: 'f9', application: {}, jdbc: {}, frame: {}, maven: project.maven }
-  let runtime = { status: 'running', active: true, jrebel: false }
+  let runtime = { status: 'idle', active: false }
   let poll
   const actions = []
   const render = await loadPanel(async (url, options) => {
@@ -387,16 +387,18 @@ test('F9 shows that enabling JRebel needs a restart and applies the saved settin
       return Response.json({ projects: [project], selected: project.directory, runtime })
     }
     if (url.startsWith('/api/f10-runner/config?')) return Response.json(config)
-    if (url === '/api/f10-runner/config') return Response.json({ config })
     if (url.startsWith('/api/f10-runner/system/ports?')) return Response.json({ ports: [] })
     if (url === '/api/f10-runner/action') {
       const { action, jrebel } = JSON.parse(options.body)
       actions.push({ action, jrebel })
-      runtime = {
-        ...runtime, jrebel, hotloadReady: jrebel,
-        jrebelModules: [{ name: 'service', monitored: true }, { name: 'common', monitored: false }],
+      if (action === 'hot-compile') {
+        runtime.javaChangesPending = false
+      } else {
+        runtime = {
+          status: 'running', active: true, jrebel, hotloadReady: false,
+          jrebelModules: [{ name: 'service', monitored: true }, { name: 'common', monitored: false }],
+        }
       }
-      if (action === 'hot-compile') runtime.javaChangesPending = false
       return Response.json({ project, runtime })
     }
     assert.fail(`Unexpected request ${url}`)
@@ -412,32 +414,34 @@ test('F9 shows that enabling JRebel needs a restart and applies the saved settin
     item.props.onClick({ stopPropagation() {} })
   }
   const textVisible = value => Boolean(findElement(render(), node => node.children.includes(value)))
+  const checkbox = () => {
+    const bar = findElement(render(), node => node.props.className === 'f10-subbar')
+    return findElement(bar, node => node.type === 'label' && node.children.includes('JRebel 热加载'))?.children[0]
+  }
 
   render()
   await tick()
+  assert.equal(checkbox()?.props.checked, false)
+  assert.equal(button('热编译'), undefined)
   click('项目配置')
   render()
   await tick()
-  const setting = findElement(render(), node => node.type === 'label'
-    && node.children.some(child => typeof child === 'string' && child.includes('挂载 JRebel')))
-  const checkbox = findElement(setting, node => node.type === 'input' && node.props.type === 'checkbox')
-  assert.equal(checkbox?.props.checked, false)
-  assert.equal(button('热编译'), undefined)
-
-  checkbox.props.onChange({ target: { checked: true } })
-  assert.equal(textVisible('已启用 JRebel'), false)
-  assert.equal(textVisible('JRebel · 重启后启用'), true)
-  assert.equal(textVisible('当前进程未挂载 JRebel，重启后可热编译。'), true)
-  assert.equal(button('热编译')?.props.disabled, true)
-
-  click('保存配置')
-  await tick()
-  assert.equal(button('热编译')?.props.disabled, true)
+  assert.equal(textVisible('rebel.xml：已检测到'), true)
+  checkbox().props.onChange({ target: { checked: true } })
   assert.deepEqual(actions, [])
 
-  click('重启生效')
+  findElement(render(), node => node.props.title === '返回所属文件夹全局总览').props.onClick()
+  const card = findElement(render(), node => node.props.className === 'f10-ov-card')
+  findElement(card, node => node.type === 'button' && node.children.includes('启动')).props.onClick()
   await tick()
-  assert.deepEqual(actions, [{ action: 'restart', jrebel: true }])
+  findElement(render(), node => node.props.className === 'f10-ov-name').props.onClick()
+  assert.deepEqual(actions, [{ action: 'start', jrebel: true }])
+  assert.equal(checkbox()?.props.checked, true)
+  assert.equal(textVisible('JRebel 等待热加载就绪'), true)
+  assert.equal(textVisible('JRebel 就绪'), false)
+
+  runtime.hotloadReady = true
+  await poll()
   assert.equal(textVisible('JRebel 就绪'), true)
   const coverage = findElement(render(), node => node.children.includes('源码模块已监控 1/2'))
   assert.match(coverage?.props.title, /service · 已监控\ncommon · 未确认监控/)
@@ -454,6 +458,109 @@ test('F9 shows that enabling JRebel needs a restart and applies the saved settin
   await poll()
   const compileResult = findElement(render(), node => node.children.includes('JRebel 已确认重载'))
   assert.equal(compileResult?.props.title, 'demo.Service')
+
+  assert.equal(checkbox()?.props.disabled, false)
+  checkbox().props.onChange({ target: { checked: false } })
+  assert.equal(textVisible('JRebel · 重启后停用'), true)
+  assert.equal(textVisible('JRebel 就绪'), true)
+  assert.equal(actions.length, 2)
+  click('重启')
+  await tick()
+  assert.deepEqual(actions.at(-1), { action: 'restart', jrebel: false })
+  assert.equal(textVisible('JRebel 就绪'), false)
+
+  checkbox().props.onChange({ target: { checked: true } })
+  assert.equal(textVisible('JRebel · 重启后启用'), true)
+  assert.equal(button('热编译')?.props.disabled, true)
+  click('重启')
+  await tick()
+  assert.deepEqual(actions.at(-1), { action: 'restart', jrebel: true })
+})
+
+test('F9 uses saved project JVM memory options for start and clears them on restart', async () => {
+  const project = { framework: 'f9', name: 'epoint-web', directory: 'demo', port: 8081, maven: {} }
+  const config = { framework: 'f9', application: {}, jdbc: {}, frame: {}, maven: project.maven }
+  let runtime = { status: 'idle', active: false }
+  const actions = []
+  const saved = []
+  let poll
+  let memFreeBytes = 1024 ** 3
+  const render = await loadPanel(async (url, options) => {
+    if (url.startsWith('/api/f10-runner/state?')) {
+      return Response.json({ projects: [project], selected: project.directory, runtime, systemMetrics: { memFreeBytes } })
+    }
+    if (url.startsWith('/api/f10-runner/config?')) return Response.json(config)
+    if (url.startsWith('/api/f10-runner/system/ports?')) return Response.json({ ports: [] })
+    if (url === '/api/f10-runner/config') {
+      saved.push(JSON.parse(options.body).jvmMemoryOptions)
+      return Response.json({ config })
+    }
+    if (url === '/api/f10-runner/action') {
+      const { action, jvmMemoryOptions } = JSON.parse(options.body)
+      actions.push([action, jvmMemoryOptions])
+      runtime = { status: 'running', active: true }
+      return Response.json({ project, runtime })
+    }
+    assert.fail('Unexpected request ' + url)
+  }, { viewMode: 'app', selected: project.directory }, (callback, delay) => {
+    if (delay === 1100) poll = callback
+  }, true)
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+  const button = label => findElement(render(), node => node.type === 'button'
+    && node.children.some(child => child === label || child?.children?.includes(label)))
+  const click = async label => {
+    const item = button(label)
+    assert.ok(item && !item.props.disabled, 'button ' + label + ' is enabled')
+    await item.props.onClick({ stopPropagation() {} })
+    render()
+    await tick()
+  }
+  const input = id => findElement(render(), node => node.props.id === 'f10-jvm-' + id)
+  const set = (id, value) => input(id).props.onChange({ target: { value } })
+  const preset = '-Xms2048m -Xmx4096m'
+  render()
+  await tick()
+  await click('项目配置')
+  assert.equal(input('memory-mode')?.props.value, 'inherit')
+  assert.equal(input('heap-initial'), undefined)
+  set('memory-mode', 'custom')
+  set('heap-initial', '2048')
+  set('heap-max', '4096')
+  set('memory-mode', 'advanced')
+  assert.equal(input('memory-options')?.props.value, preset)
+  set('memory-options', '-Xms2g -Xmx4g')
+  set('memory-mode', 'custom')
+  assert.equal(input('heap-initial')?.props.value, '2048')
+  assert.equal(input('heap-max')?.props.value, '4096')
+  await click('保存配置')
+  assert.deepEqual(saved, [preset])
+  await click('启动')
+  assert.deepEqual(actions, [['start', preset]])
+
+  await click('运行日志')
+  runtime.jvmMemoryAdvice = {
+    reason: 'metaspace-gc', fullGcCount: 3, pauseMs: 6000,
+    options: { metaspaceMb: 512 }, minFreeMb: 2048,
+  }
+  await poll()
+  assert.equal(button('填入建议值'), undefined)
+  assert.ok(findElement(render(), node => node.children.some(child => typeof child === 'string' && child.includes('本机当前可用 1.0 GB'))))
+  memFreeBytes = 4 * 1024 ** 3
+  await poll()
+  await click('填入建议值')
+  assert.equal(input('heap-initial')?.props.value, '2048')
+  assert.equal(input('heap-max')?.props.value, '4096')
+  assert.equal(input('metaspace')?.props.value, '512')
+  assert.deepEqual(saved, [preset])
+  assert.deepEqual(actions, [['start', preset]])
+  await click('保存配置')
+  assert.deepEqual(saved, [preset, preset + ' -XX:MetaspaceSize=512m'])
+
+  set('memory-mode', 'inherit')
+  await click('保存配置')
+  await click('重启')
+  assert.deepEqual(saved, [preset, preset + ' -XX:MetaspaceSize=512m', ''])
+  assert.deepEqual(actions, [['start', preset], ['restart', '']])
 })
 
 test('shows persisted startup timing before the first run in a new session', async () => {

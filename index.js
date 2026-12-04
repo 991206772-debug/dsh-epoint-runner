@@ -10,7 +10,7 @@ import {
   writeConfigFile,
 } from './config.js'
 import { computeFolderGroups, discoverProjects, inspectProject } from './project.js'
-import { createRunner, createTimingsStore } from './runner.js'
+import { createRunner, createTimingsStore, validateJvmMemoryOptions } from './runner.js'
 import { registerRunnerTools } from './runtime-tools.js'
 import { createSystemMonitor } from './monitor.js'
 import { createSettingsStore, scanShallowToolCandidates } from './settings.js'
@@ -693,6 +693,7 @@ export function apply(ctx, options = {}) {
         mavenBin: body.mavenBin,
         mavenSettings: body.mavenSettings,
         jrebelJar: body.jrebelJar,
+        jvmMemoryOptions: body.jvmMemoryOptions,
       })
     } else if (body.action === 'stop') {
       await debuggerManager.detach(project.directory)
@@ -713,7 +714,10 @@ export function apply(ctx, options = {}) {
       for (const key of ['gradleLauncher', 'javaHome', 'mavenBin', 'mavenSettings', 'jrebelJar']) {
         if (typeof body[key] === 'string' && body[key]) overrides[key] = body[key]
       }
-      await debuggerManager.detach(project.directory)
+      if (project.framework === 'f9' && body.jvmMemoryOptions !== undefined) {
+        overrides.jvmMemoryOptions = body.jvmMemoryOptions
+      }
+      overrides.beforeStop = () => debuggerManager.detach(project.directory)
       await runner.restart(project, overrides)
     } else if (body.action === 'hot-compile') {
       await runner.hotCompile(project, {
@@ -934,6 +938,10 @@ export function apply(ctx, options = {}) {
         return json({ project: updatedProject, file: saved.file, content: saved.content })
       }
 
+      if (found.project.framework === 'f9') {
+        const javaHome = typeof body.javaHome === 'string' && body.javaHome.trim()
+        validateJvmMemoryOptions(body.jvmMemoryOptions, javaHome || found.project.maven?.toolchain?.javaHome)
+      }
       let configPayload = body
       if (body?.syncFrontendProxy === true && !body?.frontendDirectory && !found.project.frontend?.directory) {
         const scope = await resolveScopedProjects(body?.session, body?.workspace, false)

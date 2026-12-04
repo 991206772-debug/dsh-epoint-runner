@@ -174,6 +174,12 @@ test('adds an F9 WAR with inherited Tomcat and saves overrides in its child POM'
 test('discovers F9 via API, updates pom.xml, and accepts authorized one-time dependency refresh', async t => {
   const ws = await mkdtemp(join(tmpdir(), 'dsh-f9-api-'))
   t.after(() => rm(ws, { recursive: true, force: true }))
+  const inheritedMavenOpts = process.env.MAVEN_OPTS
+  process.env.MAVEN_OPTS = '-Xms512m -Xmx2048m'
+  t.after(() => {
+    if (inheritedMavenOpts === undefined) delete process.env.MAVEN_OPTS
+    else process.env.MAVEN_OPTS = inheritedMavenOpts
+  })
   const warDir = join(ws, 'epoint-web-v9.5.0-sp3')
   await mkdir(join(warDir, 'src', 'main', 'resources'), { recursive: true })
   await writeFile(join(warDir, 'pom.xml'), [
@@ -190,13 +196,15 @@ test('discovers F9 via API, updates pom.xml, and accepts authorized one-time dep
   const workspace = { id: 'f9-ws', title: 'F9 开发', path: ws }
   const routes = new Map()
   const commands = []
+  const mavenEnvs = []
   apply({
     effect: callback => callback(),
     connection: { fetch: { register: route => routes.set(route.path, { methods: new Set(route.methods), fetch: route.fetch }) } },
     sessions: { get: id => id === 'web-only' ? { header: { cwd: warDir } } : undefined },
     workspaceRegistry: { list: () => [workspace], get: id => (id === 'f9-ws' ? workspace : undefined) },
-    subprocess: { async spawnTerminal({ argv }) {
+    subprocess: { async spawnTerminal({ argv, env }) {
       commands.push(argv)
+      mavenEnvs.push(env)
       const output = new PassThrough()
       output.end()
       return { output, done: Promise.resolve({ exitCode: 0 }) }
@@ -215,18 +223,32 @@ test('discovers F9 via API, updates pom.xml, and accepts authorized one-time dep
   assert.doesNotMatch(JSON.stringify(stateBody), /secret-f9/)
 
   const projectPath = stateBody.projects[0].directory
+  const jvmMemoryOptions = '-Xms2048m -Xmx4096m -XX:MetaspaceSize=512m'
   const saveRes = await call('/api/f10-runner/config', 'POST', {
     headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
     body: JSON.stringify({
       workspace: 'f9-ws',
       project: projectPath,
       application: { port: '8086', contextPath: '/f9-app' },
+      jvmMemoryOptions,
     }),
   })
   assert.equal(saveRes.status, 200)
   const savedBody = await saveRes.json()
   assert.equal(savedBody.project.port, 8086)
   assert.equal(savedBody.project.url, 'http://localhost:8086/f9-app/')
+  const savedPom = await readFile(join(warDir, 'pom.xml'), 'utf8')
+  assert.doesNotMatch(savedPom, /MetaspaceSize/)
+  const invalidMemory = await call('/api/f10-runner/config', 'POST', {
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({
+      workspace: 'f9-ws', project: projectPath,
+      application: { port: '8087' }, jvmMemoryOptions: '-Xms3072m',
+    }),
+  })
+  assert.equal(invalidMemory.status, 400)
+  assert.match((await invalidMemory.json()).error, /启动时的堆.*3072.*堆上限.*2048/)
+  assert.equal(await readFile(join(warDir, 'pom.xml'), 'utf8'), savedPom)
 
   const blockedSync = await call('/api/f10-runner/action', 'POST', {
     body: JSON.stringify({ action: 'sync-modules', workspace: 'f9-ws', project: projectPath }),
@@ -306,6 +328,16 @@ test('discovers F9 via API, updates pom.xml, and accepts authorized one-time dep
   assert.ok(parallelCommands[0].includes('-N'))
   assert.deepEqual(parallelCommands[1].slice(-6), ['-pl', 'api,service', '-T', '2', 'install', '-DskipTests'])
   assert.ok(parallelCommands[2].includes('compile') && !parallelCommands[2].includes('-T'))
+  const memoryStart = await call('/api/f10-runner/action', 'POST', {
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({
+      workspace: 'f9-ws', project: projectPath, action: 'start', profile: '', javaHome, mavenBin,
+      syncModules: false, jvmMemoryOptions,
+    }),
+  })
+  assert.equal(memoryStart.status, 200)
+  assert.ok(commands.at(-1).includes('tomcat7:run'))
+  assert.ok(mavenEnvs.at(-1).MAVEN_OPTS.includes(jvmMemoryOptions))
 })
 
 test('folders API add/remove/restore, stop-folder, and frontend config work cleanly', async t => {

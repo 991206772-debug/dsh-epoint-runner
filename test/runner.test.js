@@ -447,6 +447,12 @@ test('installFrontendDeps detects missingDeps, runs pnpm install in installDirec
 
 test('runs F9 Maven tomcat7:run with aggregator prebuild (without JDWP/JRebel) and detects debug & ready', async t => {
   const { jdk64Dir, dll64 } = await jrebelFixture(t)
+  const inheritedMavenOpts = process.env.MAVEN_OPTS
+  process.env.MAVEN_OPTS = '-Xms512m -Xmx2048m'
+  t.after(() => {
+    if (inheritedMavenOpts === undefined) delete process.env.MAVEN_OPTS
+    else process.env.MAVEN_OPTS = inheritedMavenOpts
+  })
   const aiProject = {
     ...f9Project,
     maven: {
@@ -490,9 +496,13 @@ test('runs F9 Maven tomcat7:run with aggregator prebuild (without JDWP/JRebel) a
     },
   })
 
-  await runner.start(aiProject, { profile: 'micro', debug: true, debugPort: 5007, jrebel: true })
+  const jvmMemoryOptions = '-Xms2048m -Xmx4096m -XX:MetaspaceSize=512m'
+  await runner.start(aiProject, { profile: 'micro', debug: true, debugPort: 5007, jrebel: true, jvmMemoryOptions })
   assert.equal(commands.length, 3)
   const [parentInstall, modulesInstall, startup] = commands
+  assert.ok(startup.env.MAVEN_OPTS.includes(jvmMemoryOptions))
+  assert.equal(parentInstall.env.MAVEN_OPTS, modulesInstall.env.MAVEN_OPTS)
+  assert.doesNotMatch(parentInstall.env.MAVEN_OPTS, /-XX:MetaspaceSize=512m/)
   assert.equal(parentInstall.cwd, 'D:\\ws\\epoint-aiproject-parent')
   assert.deepEqual(parentInstall.argv.slice(-3), ['-N', 'install', '-DskipTests'])
   assert.equal(modulesInstall.cwd, parentInstall.cwd)
@@ -534,14 +544,25 @@ test('runs F9 Maven tomcat7:run with aggregator prebuild (without JDWP/JRebel) a
   for (const compile of commands.slice(3)) {
     assert.ok(compile.argv.includes('compile'))
     assert.equal(compile.argv.includes('install'), false)
+    assert.doesNotMatch(compile.env.MAVEN_OPTS, /-XX:MetaspaceSize=512m/)
   }
 
   await runner.hotCompile(aiProject, { mode: 'sync', updateSnapshots: true })
   assert.deepEqual(commands.slice(5, 8).map(command => command.argv.includes('-U')), [true, true, true])
   await runner.restart(aiProject, { updateSnapshots: true })
   assert.deepEqual(commands.slice(8, 11).map(command => command.argv.includes('-U')), [true, true, true])
-  await runner.restart(aiProject)
+  assert.ok(commands[10].env.MAVEN_OPTS.includes(jvmMemoryOptions))
+  await assert.rejects(runner.restart(aiProject, { jvmMemoryOptions: '-Xms4g -Xmx2g' }), /-Xms.*-Xmx/)
+  await assert.rejects(runner.restart(aiProject, {
+    jvmMemoryOptions: '-Xms3072m',
+    beforeStop: () => assert.fail('Invalid memory options must leave the current debugger and process alone'),
+  }), /启动时的堆.*3072.*堆上限.*2048/)
+  assert.equal(commands.length, 11)
+  assert.equal(processes[10].signals, 0)
+  assert.equal(runner.status(aiProject.directory).active, true)
+  await runner.restart(aiProject, { jvmMemoryOptions: '' })
   assert.deepEqual(commands.slice(11).map(command => command.argv.includes('-U')), [false, false, false])
+  assert.doesNotMatch(commands.at(-1).env.MAVEN_OPTS, /-XX:MetaspaceSize=512m/)
 
   await runner.dispose()
 })
@@ -1140,8 +1161,8 @@ test('F9 strips inherited JRebel and JDWP from Maven builds and starts with only
   await writeFile(customAgent, windowsBinary(0x8664))
   const inherited = {
     MAVEN_OPTS: '-Xmx768m -Dmaven.repo.local="E:\\Shared Cache\\maven" -javaagent:"E:\\Old Eclipse\\jrebel.jar" -javaagent:E:\\other-agent.jar',
-    JAVA_TOOL_OPTIONS: `"-agentpath:E:\\Other Tools\\jrebel64.dll" '-agentpath:${customAgent}' -Dapp.name='local test'`,
-    _JAVA_OPTIONS: '-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=6000',
+    JAVA_TOOL_OPTIONS: `"-agentpath:E:\\Other Tools\\jrebel64.dll" '-agentpath:${customAgent}' -Dapp.name='local test' -XX:MetaspaceSize=64m`,
+    _JAVA_OPTIONS: '-agentlib:jdwp=transport=dt_socket,server=y,suspend=y,address=6000 "-XX:MaxHeapSize=1g" -Xms128m',
   }
   for (const [key, value] of Object.entries(inherited)) {
     const previous = process.env[key]
@@ -1155,16 +1176,94 @@ test('F9 strips inherited JRebel and JDWP from Maven builds and starts with only
   const prebuild = buildMavenEnv({ javaHome: jdk32Dir, jrebelJar: customAgent, jrebel: false })
   assert.doesNotMatch(prebuild.MAVEN_OPTS, /jrebel|jdwp/i)
   assert.match(prebuild.MAVEN_OPTS, /-Xmx768m -Dmaven.repo.local="E:\\Shared Cache\\maven" -javaagent:E:\\other-agent\.jar/)
-  assert.equal(prebuild.JAVA_TOOL_OPTIONS, "-Dapp.name='local test'")
-  assert.equal(prebuild._JAVA_OPTIONS, '')
+  assert.equal(prebuild.JAVA_TOOL_OPTIONS, "-Dapp.name='local test' -XX:MetaspaceSize=64m")
+  assert.equal(prebuild._JAVA_OPTIONS, '"-XX:MaxHeapSize=1g" -Xms128m')
 
-  const startup = buildMavenEnv({ javaHome: jdk64Dir, jrebelJar: customAgent, debug: true, debugPort: 5010 })
+  const startup = buildMavenEnv({
+    javaHome: jdk64Dir, jrebelJar: customAgent, debug: true, debugPort: 5010,
+    jvmMemoryOptions: '-Xms2g -Xmx4g -XX:MetaspaceSize=512m',
+  })
   assert.ok(startup.MAVEN_OPTS.includes(`"-agentpath:${customAgent}"`))
   assert.equal((startup.MAVEN_OPTS.match(/-agentpath:/gi) || []).length, 1)
   assert.equal(startup.JAVA_TOOL_OPTIONS, "-Dapp.name='local test'")
   assert.match(startup.MAVEN_OPTS, /address=127\.0\.0\.1:5010/)
+  assert.match(startup.MAVEN_OPTS, /-Xms2g -Xmx4g -XX:MetaspaceSize=512m/)
+  assert.doesNotMatch(startup.MAVEN_OPTS, /-Xmx768m/)
+  assert.match(startup.MAVEN_OPTS, /-Dmaven.repo.local="E:\\Shared Cache\\maven"/)
+  assert.throws(() => buildMavenEnv({ jvmMemoryOptions: '-Xmx2g -Xmx4g' }), /重复/)
+  assert.throws(() => buildMavenEnv({ jvmMemoryOptions: '-Xmx0m' }), /JVM 内存参数/)
+  assert.throws(() => buildMavenEnv({ jvmMemoryOptions: '-Dexample=value' }), /JVM 内存参数/)
+  assert.throws(() => buildMavenEnv({
+    javaHome: jdk64Dir, jvmMemoryOptions: '-Xms1536m',
+  }), /启动时的堆.*1536.*堆上限.*1024/)
+  assert.throws(() => buildMavenEnv({
+    javaHome: jdk32Dir, jvmMemoryOptions: '-Xms512m -Xmx4g',
+  }), /32 位 JDK/)
   assert.equal(startup._JAVA_OPTIONS, '')
   assert.equal(process.env.MAVEN_OPTS, inherited.MAVEN_OPTS)
+})
+
+test('F9 recommends memory only from the running JVM evidence', async t => {
+  const { jdk64Dir } = await jrebelFixture(t)
+  const inherited = ['MAVEN_OPTS', 'JAVA_TOOL_OPTIONS', '_JAVA_OPTIONS'].map(key => [key, process.env[key]])
+  for (const [key] of inherited) delete process.env[key]
+  t.after(() => {
+    for (const [key, value] of inherited) {
+      if (value !== undefined) process.env[key] = value
+      else delete process.env[key]
+    }
+  })
+  const app = { ...f9Project, maven: { ...f9Project.maven, toolchain: { ...f9Toolchain, javaHome: jdk64Dir } } }
+  const { runner, commands, processes } = fixture({
+    checkMavenLauncher: async () => {}, checkJavaHome: async () => {}, checkFileExists: async () => {},
+  })
+  t.after(() => runner.dispose())
+
+  process.env.MAVEN_OPTS = '-XX:+PrintGCDateStamps'
+  await runner.start(app, { jvmMemoryOptions: '-Xms512m -Xmx2048m -XX:MetaspaceSize=64m' })
+  assert.match(commands[0].env.MAVEN_OPTS, /-verbose:gc/)
+  assert.match(commands[0].env.MAVEN_OPTS, /-XX:\+PrintGCDateStamps/)
+  const gc = (cause, seconds) => '[Full GC (' + cause + ') 10000K->8000K(524288K), ' + seconds + ' secs]\n'
+  const { output } = processes[0]
+  output.write(gc('System.gc()', 4).repeat(4))
+  output.write(gc('Allocation Failure', 0.06).repeat(13))
+  output.write(gc('Metadata GC Threshold', 2).repeat(3))
+  assert.equal(runner.status(app.directory).jvmMemoryAdvice, undefined)
+  output.write('Server startup in 12000 ms\n')
+  await tick()
+  const metadata = runner.status(app.directory).jvmMemoryAdvice
+  assert.equal(metadata?.reason, 'metaspace-gc')
+  assert.equal(metadata.fullGcCount, 3)
+  assert.equal(metadata.pauseMs, 6000)
+  assert.deepEqual(metadata.options, { metaspaceMb: 512 })
+
+  output.write('java.lang.OutOfMemoryError: Java heap space\n')
+  const heap = runner.status(app.directory).jvmMemoryAdvice
+  assert.equal(heap?.reason, 'heap-oom')
+  assert.deepEqual(heap.options, { maxMb: 4096 })
+
+  await runner.restart(app)
+  const restarted = processes[1].output
+  restarted.write(gc('Ergonomics', 0.05).repeat(13))
+  restarted.write(gc('System.gc()', 4).repeat(3))
+  restarted.write('Server startup in 9000 ms\n')
+  await tick()
+  assert.equal(runner.status(app.directory).jvmMemoryAdvice, undefined)
+  restarted.write(gc('Allocation Failure', 2).repeat(5))
+  assert.equal(runner.status(app.directory).jvmMemoryAdvice, undefined)
+
+  process.env.MAVEN_OPTS = '-XX:+PrintGCDetails'
+  await runner.restart(app)
+  assert.doesNotMatch(commands[2].env.MAVEN_OPTS, /-verbose:gc/)
+  assert.match(commands[2].env.MAVEN_OPTS, /-XX:\+PrintGCDetails/)
+  processes[2].output.write(
+    '0.290: [Full GC (Ergonomics) [PSYoungGen: 10K->0K(64K)] [ParOldGen: 100K->80K(100K)] 110K->80K(164K), [Metaspace: 4K->4K(8K)], 2.0000000 secs] [Times: user=2.00 sys=0.00, real=2.00 secs]\n'.repeat(3)
+      + 'Server startup in 8000 ms\n',
+  )
+  await tick()
+  const startupHeap = runner.status(app.directory).jvmMemoryAdvice
+  assert.equal(startupHeap?.reason, 'heap-gc')
+  assert.deepEqual(startupHeap.options, { maxMb: 4096, initialMb: 2048 })
 })
 
 test('F9 rechecks the auto-detected agent when the project uses a different JDK', async t => {
