@@ -157,6 +157,10 @@ export function parsePomMetadata(pomText) {
   let hasTomcat7Plugin = false
   let tomcatPluginPort = ''
   let tomcatPluginPath = ''
+  const projectBuild = clean.replace(/<profiles>[\s\S]*?<\/profiles>/g, '').match(/<build>([\s\S]*?)<\/build>/)?.[1] || ''
+  const buildPaths = projectBuild.replace(
+    /<(pluginManagement|plugins|resources|testResources|extensions)>[\s\S]*?<\/\1>/g, '',
+  )
   const buildMatch = clean.match(/<build>([\s\S]*?)<\/build>/)
   if (buildMatch) {
     const pluginPattern = /<plugin>([\s\S]*?)<\/plugin>/g
@@ -192,6 +196,27 @@ export function parsePomMetadata(pomText) {
     hasTomcat7Plugin,
     tomcatPluginPort,
     tomcatPluginPath,
+    buildDirectory: xmlTagValue(buildPaths, 'directory'),
+    classesDirectory: xmlTagValue(buildPaths, 'outputDirectory'),
+    sourceDirectory: xmlTagValue(buildPaths, 'sourceDirectory'),
+  }
+}
+
+function resolveMavenBuildPaths(pom, directory) {
+  const context = {
+    artifactId: pom.artifactId,
+    properties: { ...pom.properties, basedir: directory, 'project.basedir': directory },
+  }
+  const pathFor = value => {
+    const path = resolvePomPlaceholders(value, context)
+    return path && !path.includes('${') ? resolve(directory, path) : ''
+  }
+  const buildDirectory = pathFor(pom.buildDirectory || 'target')
+  if (buildDirectory) context.properties['project.build.directory'] = buildDirectory
+  return {
+    version: resolvePomPlaceholders(pom.version, context),
+    classesDirectory: pathFor(pom.classesDirectory || '${project.build.directory}/classes'),
+    sourceDirectory: pathFor(pom.sourceDirectory || 'src/main/java'),
   }
 }
 
@@ -973,6 +998,7 @@ async function inspectF9Project(directory, { workspaceRoot = '', pomText = null,
       groupId: parsedPom.groupId,
       artifactId: name,
       version: parsedPom.version,
+      sourceDirectory: resolveMavenBuildPaths(parsedPom, directory).sourceDirectory,
       hasSpringBoot,
       tomcatPortSource,
       tomcatPathSource,
@@ -1037,6 +1063,7 @@ async function scanWorkspaceForMaven(root, envContext = null) {
           groupId: pom.groupId,
           artifactId: pom.artifactId,
           packaging: pom.packaging,
+          ...resolveMavenBuildPaths(pom, dir),
           isAggregator,
           hasRebelXml,
           parentCoord: pom.parentGroupId && pom.parentArtifactId ? `${pom.parentGroupId}:${pom.parentArtifactId}` : null,
@@ -1223,6 +1250,9 @@ function attachMavenTopology(f9Projects, { byCoord, aggregators }) {
       name: mod.artifactId,
       groupId: mod.groupId,
       artifactId: mod.artifactId,
+      version: mod.version,
+      classesDirectory: mod.classesDirectory,
+      sourceDirectory: mod.sourceDirectory,
       packaging: mod.packaging,
       isAggregator: mod.isAggregator,
       directory: mod.directory,

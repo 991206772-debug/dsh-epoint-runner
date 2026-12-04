@@ -3570,10 +3570,15 @@ window.__ModuleLoader__.load({
         const isFe = project.framework === 'frontend'
         const jrebelForRun = isF9 && appActive && Boolean(runtime?.jrebel)
         const jrebelReady = jrebelForRun && Boolean(runtime?.hotloadReady)
+        const jrebelModules = jrebelForRun ? (runtime.jrebelModules || []) : []
+        const monitoredModules = jrebelModules.filter(module => module.monitored).length
         const jrebelNeedsRestart = isF9 && appActive && jrebelInput && !jrebelForRun
         const jrebelRestartHint = '当前进程未挂载 JRebel，重启后可热编译'
         const showHotCompile = appActive && appStatus !== 'stopping' && (!isF9 || jrebelForRun || jrebelNeedsRestart)
-        const hotCompileLabel = runtime?.compiling && !jrebelNeedsRestart ? '编译中…' : '热编译'
+        const javaChangesPending = jrebelForRun && runtime.javaChangesPending
+        const hotCompileLabel = runtime?.compiling && !jrebelNeedsRestart
+          ? '编译中…'
+          : javaChangesPending ? '热编译 · 有改动' : '热编译'
         const hotCompileDisabled = jrebelNeedsRestart || Boolean(runtime?.compiling)
         let jrebelLabel = ''
         if (jrebelReady) {
@@ -4343,7 +4348,16 @@ window.__ModuleLoader__.load({
                   }, `含 ${f9SourceModules.length} 个源码模块 (${f9SourceModules.map(item => item.name).join(', ')})`)
                   : null,
                 jrebelLabel
-                  ? h('span', { className: 'f10-badge ' + (jrebelReady ? 'f10-badge--ok' : jrebelNeedsRestart ? 'f10-badge--warn' : 'f10-badge--accent') }, jrebelLabel)
+                  ? h('span', {
+                    className: 'f10-badge ' + (jrebelReady ? 'f10-badge--ok' : jrebelNeedsRestart ? 'f10-badge--warn' : 'f10-badge--accent'),
+                    title: jrebelReady && runtime.hotloadCount ? '本次启动以来的累计类重载次数' : undefined,
+                  }, jrebelLabel)
+                  : null,
+                jrebelModules.length > 0
+                  ? h('span', {
+                    className: 'f10-badge ' + (monitoredModules === jrebelModules.length ? 'f10-badge--ok' : 'f10-badge--warn'),
+                    title: jrebelModules.map(module => `${module.name} · ${module.monitored ? '已监控' : '未确认监控'}`).join('\n'),
+                  }, `源码模块已监控 ${monitoredModules}/${jrebelModules.length}`)
                   : null,
                 isFe ? h('span', { className: 'f10-chip' }, icon('web'), `${project.web?.packageManager || 'pnpm'} · ${project.web?.bundler || 'vite'}`) : null,
                 isFe && project.web?.backendServerUrl
@@ -4450,7 +4464,7 @@ window.__ModuleLoader__.load({
                   : runtime.compileState.status === 'ok' ? 'f10-notice--ok' : ''
               ),
             },
-            h('span', null, runtime.compileState.message),
+            h('span', { title: runtime.compileState.reloadedClasses?.join('\n') }, runtime.compileState.message),
             !isFe && !isF9 && appActive && !project.hotload?.classfileEnabled && runtime.compileState.status === 'ok'
               ? h('span', { style: { color: 'var(--f10-warn)', fontSize: '11.5px' } },
                 '提示：项目未开启 hotload.dev.classfile.enabled=1，热加载不会自动生效，可在项目配置中开启后重启。') : null) : null,

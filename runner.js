@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { access, copyFile, mkdir, readdir, readFile, rename, writeFile } from 'node:fs/promises'
+import { access, copyFile, mkdir, mkdtemp, readdir, readFile, rename, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { request as httpRequest } from 'node:http'
 import { createConnection, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, win32 } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 import { detectJrebelAgent, inspectEffectiveEnvironment } from './settings.js'
-import { javaArchitecture, resolveJrebelJvmOption } from './jrebel.js'
+import { javaArchitecture, renderRebelXml, resolveJrebelJvmOption, watchJavaChanges, withTomcatRebelClasspath } from './jrebel.js'
 
 export { resolveJrebelJvmOption } from './jrebel.js'
 
@@ -376,6 +376,7 @@ export function createRunner({
   portBusy = portIsBusy,
   listening = applicationIsListening,
   httpReady = applicationHttpReady,
+  watchJavaDirectory,
   stopGraceMs = 5000,
 }) {
   const effectiveTimingsStore = timingsStore || createTimingsStore()
@@ -556,10 +557,19 @@ export function createRunner({
       }
       if (/JRebel:\s+(?:Directory|Monitoring)/i.test(line)) {
         run.hotloadReady = true
+        const monitored = /JRebel:\s+Directory (['"])(.+?)\1 will be monitored\b/i.exec(line)
+        if (monitored) {
+          const directory = win32.normalize(monitored[2]).toLowerCase()
+          for (const module of run.jrebelModules || []) {
+            if (win32.normalize(module.directory).toLowerCase() === directory) module.monitored = true
+          }
+        }
       }
-      if (/JRebel:\s+Reloading class/i.test(line)) {
+      const reload = /JRebel:\s+Reloading class\b(?:\s+(['"])(.+?)\1)?/i.exec(line)
+      if (reload) {
         run.hotloadCount = (run.hotloadCount || 0) + 1
         run.lastHotloadAt = new Date().toISOString()
+        recordF9ClassReload(run, reload[2])
       }
       return
     }
@@ -702,6 +712,10 @@ export function createRunner({
       compiling: Boolean(run.compiling),
       compileState: run.compileState || null,
       jrebel: Boolean(run.jrebel),
+      ...(run.javaChanges ? { javaChangesPending: run.javaChanges.pending } : {}),
+      ...(run.jrebelModules?.length ? {
+        jrebelModules: run.jrebelModules.map(({ name, monitored }) => ({ name, monitored })),
+      } : {}),
       syncModules: run.syncModules !== false,
       recentEvents,
       ...(includeLogs ? readLogs(run, logCursor) : {}),
@@ -721,6 +735,16 @@ export function createRunner({
   }
 
   function watch(run, handle) {
+    if (run.framework === 'f9' && run.jrebel) {
+      const maven = run.project.maven
+      const sources = [maven?.sourceDirectory, ...(maven?.relatedModules || []).map(module => module.sourceDirectory)]
+      run.javaChanges = watchJavaChanges(sources, {
+        watchDirectory: watchJavaDirectory,
+        onError(error, directory) {
+          append(run, '[JRebel] 无法监听 Java 源码目录 ' + directory + '。' + message(error), false)
+        },
+      })
+    }
     let tail = ''
     function flush() {
       if (tail) append(run, tail)
@@ -735,8 +759,11 @@ export function createRunner({
     })
     handle.output.once('end', flush)
     handle.output.on('error', error => append(run, `${logTag(run)} 日志读取失败：` + message(error)))
-    const finish = (outcome, error) => {
+    const finish = async (outcome, error) => {
       flush()
+      run.javaChanges?.close()
+      run.javaChanges = null
+      run.jrebelCompile = null
       run.active = false
       run.endedAtMs = Date.now()
       run.exitCode = outcome?.exitCode
@@ -747,6 +774,7 @@ export function createRunner({
       if (!stopped) run.error = error ? message(error) : `${exitLabel} 已退出，退出码 ` + (run.exitCode ?? '未知')
       recordEvent(run, stopped ? 'info' : 'error', run.error || `已停止（端口 :${run.port} 已释放）`)
       append(run, `${logTag(run)} ` + (run.error ?? '进程已退出。'))
+      await cleanupF9JrebelFiles(run)
     }
     run.completion = handle.done.then(
       outcome => finish(outcome),
@@ -837,6 +865,44 @@ export function createRunner({
     return steps
   }
 
+  async function runMavenStartupStep(run, step, env, onUpdateSnapshotsApplied) {
+    const displayStart = Math.max(4, step.argv.indexOf('&&') + 1)
+    append(run, `[F9 预构建] (${step.label}) ${step.argv.slice(displayStart).join(' ')}`, false)
+    const handle = await spawnTerminal({
+      argv: step.argv,
+      cwd: step.cwd,
+      env,
+      rows: 40,
+      cols: 220,
+      terminalType: 'xterm-256color',
+      graceMs: stopGraceMs,
+      signal: run.controller.signal,
+    })
+    run.preBuildHandle = handle
+    if (step.argv.includes('-U')) onUpdateSnapshotsApplied?.()
+
+    let tail = ''
+    const flush = () => {
+      if (tail) append(run, tail, false)
+      tail = ''
+    }
+    handle.output.setEncoding('utf8')
+    handle.output.on('data', chunk => {
+      const lines = (tail + chunk).split(/\r?\n/)
+      tail = lines.pop()
+      for (const line of lines) append(run, line, false)
+      if (tail.length > MAX_LINE_LENGTH) flush()
+    })
+    handle.output.once('end', flush)
+    handle.output.on('error', error => append(run, '[F9 预构建] 日志读取失败：' + message(error), false))
+    try {
+      return (await handle.done)?.exitCode ?? 1
+    } finally {
+      flush()
+      run.preBuildHandle = null
+    }
+  }
+
   async function runMavenPrebuildSteps(run, steps, env, onUpdateSnapshotsApplied) {
     const syncStage = beginStage(run, 'sync')
     if (syncStage) {
@@ -857,39 +923,7 @@ export function createRunner({
         sub.status = 'running'
         sub.startedAtMs = Date.now()
       }
-      const displayStart = Math.max(4, step.argv.indexOf('&&') + 1)
-      append(run, `[F9 预构建] (${step.label}) ${step.argv.slice(displayStart).join(' ')}`, false)
-      const handle = await spawnTerminal({
-        argv: step.argv,
-        cwd: step.cwd,
-        env,
-        rows: 40,
-        cols: 220,
-        terminalType: 'xterm-256color',
-        graceMs: stopGraceMs,
-        signal: run.controller.signal,
-      })
-      run.preBuildHandle = handle
-      if (step.argv.includes('-U')) onUpdateSnapshotsApplied?.()
-
-      let tail = ''
-      const flush = () => {
-        if (tail) append(run, tail, false)
-        tail = ''
-      }
-      handle.output.setEncoding('utf8')
-      handle.output.on('data', chunk => {
-        const lines = (tail + chunk).split(/\r?\n/)
-        tail = lines.pop()
-        for (const line of lines) append(run, line, false)
-        if (tail.length > MAX_LINE_LENGTH) flush()
-      })
-      handle.output.once('end', flush)
-      handle.output.on('error', error => append(run, '[F9 预构建] 日志读取失败：' + message(error), false))
-
-      const outcome = await handle.done
-      flush()
-      run.preBuildHandle = null
+      const exitCode = await runMavenStartupStep(run, step, env, onUpdateSnapshotsApplied)
       const stepNow = Date.now()
       if (run.controller.signal.aborted) {
         if (sub) {
@@ -899,7 +933,6 @@ export function createRunner({
         }
         return false
       }
-      const exitCode = outcome?.exitCode ?? 1
       if (exitCode !== 0) {
         if (sub) {
           sub.status = 'failed'
@@ -915,6 +948,99 @@ export function createRunner({
       }
     }
     return true
+  }
+
+  async function cleanupF9JrebelFiles(run) {
+    const files = run.jrebelFiles
+    if (!files) return
+    run.jrebelFiles = null
+    const results = await Promise.allSettled(files.paths.map(path => unlink(path).catch(error => {
+      if (error.code !== 'ENOENT') throw error
+    })))
+    const failure = results.find(result => result.status === 'rejected')
+    await rmdir(files.directory).catch(error => {
+      if (error.code !== 'ENOENT') {
+        append(run, '[JRebel] 清理临时启动文件失败。' + message(error), false)
+      }
+    })
+    if (failure) append(run, '[JRebel] 清理临时启动文件失败。' + message(failure.reason), false)
+  }
+
+  async function prepareF9Jrebel(run, toolchain, env) {
+    const { signal } = run.controller
+    const related = run.project.maven?.relatedModules || []
+    const javaModules = await Promise.all(related.map(async module => {
+      if (module.packaging !== 'jar' || !module.groupId || !module.artifactId || !module.version
+        || !module.classesDirectory || !module.sourceDirectory) return null
+      const source = await stat(module.sourceDirectory).catch(() => null)
+      return source?.isDirectory() ? module : null
+    }))
+    const modules = javaModules.filter(Boolean)
+    if (!modules.length || signal.aborted) return []
+    run.jrebelModules = modules.map(module => ({
+      name: module.artifactId, directory: module.classesDirectory, monitored: false,
+    }))
+
+    try {
+      const directory = await mkdtemp(join(tmpdir(), 'dsh-f9-jrebel-'))
+      const report = join(directory, 'dependencies.txt')
+      const descriptor = join(directory, 'rebel.xml')
+      const files = run.jrebelFiles = { directory, paths: [report, descriptor] }
+      if (signal.aborted) return []
+      const code = await runMavenStartupStep(run, {
+        cwd: run.cwd,
+        label: '解析 JRebel 模块',
+        argv: buildMavenArguments({
+          mavenBin: toolchain.mavenBin,
+          settings: toolchain.mavenSettings,
+          profile: run.selectedProfile,
+          goals: ['dependency:list'],
+          extraArgs: [
+            '-o', '-DincludeScope=runtime', '-DincludeTypes=jar', '-DoutputFile=' + report,
+            '-DincludeArtifactIds=' + [...new Set(modules.map(module => module.artifactId))].join(','),
+          ],
+        }),
+      }, env)
+      if (signal.aborted) return []
+      if (code !== 0) throw new Error('Maven 运行依赖解析失败（退出码 ' + code + '）')
+      const dependencies = new Set()
+      for (const line of (await readFile(report, 'utf8')).split(/\r?\n/)) {
+        const match = /^([^:\s]+):([^:\s]+):jar:([^:\s]+):(?:compile|runtime)$/.exec(line.trim())
+        if (match) dependencies.add(match.slice(1).join(':'))
+      }
+      const classDirectories = []
+      for (const module of modules) {
+        if (!dependencies.has([module.groupId, module.artifactId, module.version].join(':'))) continue
+        if ((await stat(module.classesDirectory).catch(() => null))?.isDirectory()) {
+          classDirectories.push(module.classesDirectory)
+        }
+      }
+      if (!classDirectories.length) {
+        append(run, '[JRebel] 未找到与运行依赖版本一致的本地编译目录。', false)
+        await cleanupF9JrebelFiles(run)
+        return []
+      }
+      if (signal.aborted) return []
+
+      const sourcePom = await readFile(join(run.cwd, 'pom.xml'), 'utf8')
+      if (sourcePom.includes('\ufffd')) throw new Error('无法按 UTF-8 读取项目 POM')
+      const launchPom = '.dsh-f9-' + randomUUID() + '.pom.xml'
+      const launchPath = join(run.cwd, launchPom)
+      const pom = withTomcatRebelClasspath(sourcePom, directory)
+      await writeFile(descriptor, renderRebelXml([...new Set(classDirectories)]))
+      files.paths.push(launchPath)
+      await writeFile(launchPath, pom, { flag: 'wx' })
+      append(run, '[JRebel] 已生成源码模块监控配置，等待 JVM 确认监控目录。', false)
+      return ['-f', launchPom]
+    } catch (error) {
+      await cleanupF9JrebelFiles(run)
+      if (!signal.aborted) {
+        const warning = '自动映射失败，使用项目原有 JRebel 配置。' + message(error)
+        recordEvent(run, 'warn', warning)
+        append(run, '[JRebel] ' + warning, false)
+      }
+      return []
+    }
   }
 
   async function launch(run, prepareLaunch, onUpdateSnapshotsApplied) {
@@ -977,6 +1103,7 @@ export function createRunner({
           run.endedAtMs = Date.now()
           finishRunStages(run, 'stopped', run.endedAtMs)
         }
+        await cleanupF9JrebelFiles(run)
       }
     }
   }
@@ -1278,18 +1405,19 @@ export function createRunner({
           jrebelJar: toolchain.jrebelJar,
           jrebel: run.jrebel,
         })
+        const preEnv = buildMavenEnv({
+          javaHome: toolchain.javaHome,
+          mavenBin: toolchain.mavenBin,
+          jrebelJar: toolchain.jrebelJar,
+          jrebel: false,
+        })
         if (run.syncModules && relatedModules.length > 0) {
           recordEvent(run, 'info', `正在${syncLabel}…`)
           const steps = buildF9PrebuildSteps(project, toolchain, updateSnapshots)
-          const preEnv = buildMavenEnv({
-            javaHome: toolchain.javaHome,
-            mavenBin: toolchain.mavenBin,
-            jrebelJar: toolchain.jrebelJar,
-            jrebel: false,
-          })
           const ok = await runMavenPrebuildSteps(run, steps, preEnv, onUpdateSnapshotsApplied)
           if (!ok || run.controller.signal.aborted) return null
         }
+        const extraArgs = run.jrebel ? await prepareF9Jrebel(run, toolchain, preEnv) : []
         return {
           argv: buildMavenArguments({
             mavenBin: toolchain.mavenBin,
@@ -1297,6 +1425,7 @@ export function createRunner({
             profile: run.selectedProfile,
             settings: toolchain.mavenSettings,
             updateSnapshots,
+            extraArgs,
           }),
           env: startupEnv,
         }
@@ -1434,7 +1563,7 @@ export function createRunner({
     return formatStatus(run, true, 'frontend')
   }
 
-  async function runCompileStep(run, cwd, argv, label, env = javaUtf8Env(), logPrefix = '[F10 热编译]', onUpdateSnapshotsApplied) {
+  async function runCompileStep(run, cwd, argv, label, env = javaUtf8Env(), logPrefix = '[F10 热编译]', onUpdateSnapshotsApplied, onLine) {
     const controller = new AbortController()
     run.compileController = controller
     const displayStart = Math.max(4, argv.indexOf('&&') + 1)
@@ -1452,16 +1581,20 @@ export function createRunner({
     run.compileHandle = handle
     if (argv.includes('-U')) onUpdateSnapshotsApplied?.()
 
+    const logLine = line => {
+      append(run, line, false)
+      onLine?.(stripVTControlCharacters(line))
+    }
     let tail = ''
     const flush = () => {
-      if (tail) append(run, tail, false)
+      if (tail) logLine(tail)
       tail = ''
     }
     handle.output.setEncoding('utf8')
     handle.output.on('data', chunk => {
       const lines = (tail + chunk).split(/\r?\n/)
       tail = lines.pop()
-      for (const line of lines) append(run, line, false)
+      for (const line of lines) logLine(line)
       if (tail.length > MAX_LINE_LENGTH) flush()
     })
     handle.output.once('end', flush)
@@ -1472,6 +1605,34 @@ export function createRunner({
     run.compileHandle = null
     run.compileController = null
     return outcome?.exitCode ?? 1
+  }
+
+  function summarizeF9Reload(run, batch) {
+    const { summary, noChanges, reloaded } = batch
+    if (noChanges) return { message: summary + '，本次没有新编译的 Java 类' }
+    if (reloaded.size) {
+      return {
+        message: summary + `，JRebel 已确认重载 ${reloaded.size} 个改动文件对应的类`,
+        reloadedClasses: [...reloaded.values()],
+      }
+    }
+    const unmonitored = (run.jrebelModules || []).filter(module => !module.monitored)
+    return {
+      message: summary + (unmonitored.length
+        ? `，JRebel 未确认监控 ${unmonitored.map(module => module.name).join('、')}`
+        : '，尚未确认类重载，访问相关功能后可在日志核对'),
+    }
+  }
+
+  function recordF9ClassReload(run, className) {
+    const batch = run.jrebelCompile
+    const changed = batch?.sources?.changes
+    if (!className || !changed?.size) return
+    const separator = className.indexOf('$', className.lastIndexOf('.') + 1)
+    const source = changed.has(className) || separator === -1 ? className : className.slice(0, separator)
+    if (!changed.has(source) || batch.reloaded.has(source)) return
+    batch.reloaded.set(source, className)
+    if (batch.summary) run.compileState = { ...run.compileState, ...summarizeF9Reload(run, batch) }
   }
 
   async function hotCompile(project, {
@@ -1520,11 +1681,15 @@ export function createRunner({
         jrebelJar: run.toolchainOverrides?.jrebelJar || '',
       }, envSnap)
       await verifyF9Toolchain(toolchain, { requireJrebel: false })
+      if (run.compiling) throw new Error('正在执行热编译，请稍候')
 
       const isSyncMode = mode === 'sync' || (!run.jrebel && (project.maven?.relatedModules?.length > 0))
       const logPrefix = isSyncMode ? '[F9 同步]' : '[F9 编译]'
       const startedAtMs = Date.now()
       run.compiling = true
+      const sources = run.javaChanges?.snapshot()
+      const batch = run.jrebel && !isSyncMode ? { sources, reloaded: new Map() } : null
+      run.jrebelCompile = batch
       run.compileState = {
         status: 'running',
         mode: isSyncMode ? 'sync' : 'classes',
@@ -1585,11 +1750,21 @@ export function createRunner({
           }),
         })
 
+        let allStepsReportedNoChanges = true
         for (const step of steps) {
-          const exitCode = await runCompileStep(run, step.cwd, step.argv, step.label, env, logPrefix, onUpdateSnapshotsApplied)
+          let reportedNoChanges = false
+          let compiledJava = false
+          const observe = batch ? line => {
+            if (/\b(?:Nothing to compile|No sources to compile|Not compiling main sources)\b/i.test(line)) {
+              reportedNoChanges = true
+            }
+            if (/\bCompiling\s+[1-9]\d*\s+source files?\b/i.test(line)) compiledJava = true
+          } : undefined
+          const exitCode = await runCompileStep(run, step.cwd, step.argv, step.label, env, logPrefix, onUpdateSnapshotsApplied, observe)
           if (exitCode !== 0) {
             throw new Error(`${step.label} ${isSyncMode ? '同步' : '编译'}失败（退出码 ${exitCode}）`)
           }
+          if (batch && (!reportedNoChanges || compiledJava)) allStepsReportedNoChanges = false
         }
 
         const durationMs = Date.now() - startedAtMs
@@ -1600,9 +1775,13 @@ export function createRunner({
             ? `模块同步完成（耗时 ${sec}s），重启后端后生效`
             : `模块同步完成（耗时 ${sec}s）`
         } else {
-          summary = run.jrebel
-            ? `已热编译 class（耗时 ${sec}s），等待 JRebel 重载`
-            : `编译完成（耗时 ${sec}s）`
+          summary = `编译完成（耗时 ${sec}s）`
+        }
+        if (sources) run.javaChanges?.clearCompiled(sources)
+        if (batch) {
+          batch.summary = summary
+          batch.noChanges = allStepsReportedNoChanges
+          if (batch.noChanges || !sources?.changes.size) run.jrebelCompile = null
         }
         run.compileState = {
           status: 'ok',
@@ -1611,10 +1790,12 @@ export function createRunner({
           durationMs,
           targets: steps.map(s => s.label),
           message: summary,
+          ...(batch ? summarizeF9Reload(run, batch) : {}),
         }
-        recordEvent(run, 'ok', summary)
-        append(run, `${logPrefix} ${summary}`, false)
+        recordEvent(run, 'ok', run.compileState.message)
+        append(run, `${logPrefix} ${run.compileState.message}`, false)
       } catch (error) {
+        run.jrebelCompile = null
         const durationMs = Date.now() - startedAtMs
         const errMsg = message(error)
         run.compileState = {

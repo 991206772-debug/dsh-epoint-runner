@@ -346,6 +346,7 @@ test('F9 shows that enabling JRebel needs a restart and applies the saved settin
   }
   const config = { framework: 'f9', application: {}, jdbc: {}, frame: {}, maven: project.maven }
   let runtime = { status: 'running', active: true, jrebel: false }
+  let poll
   const actions = []
   const render = await loadPanel(async (url, options) => {
     if (url.startsWith('/api/f10-runner/state?')) {
@@ -357,11 +358,17 @@ test('F9 shows that enabling JRebel needs a restart and applies the saved settin
     if (url === '/api/f10-runner/action') {
       const { action, jrebel } = JSON.parse(options.body)
       actions.push({ action, jrebel })
-      runtime = { ...runtime, jrebel, hotloadReady: jrebel }
+      runtime = {
+        ...runtime, jrebel, hotloadReady: jrebel,
+        jrebelModules: [{ name: 'service', monitored: true }, { name: 'common', monitored: false }],
+      }
+      if (action === 'hot-compile') runtime.javaChangesPending = false
       return Response.json({ project, runtime })
     }
     assert.fail(`Unexpected request ${url}`)
-  }, { viewMode: 'app', selected: project.directory }, () => 0, true)
+  }, { viewMode: 'app', selected: project.directory }, (callback, delay) => {
+    if (delay === 1100) poll = callback
+  }, true)
   const tick = () => new Promise(resolve => setImmediate(resolve))
   const button = label => findElement(render(), node => node.type === 'button'
     && node.children.some(child => child === label || child?.children?.includes(label)))
@@ -398,9 +405,21 @@ test('F9 shows that enabling JRebel needs a restart and applies the saved settin
   await tick()
   assert.deepEqual(actions, [{ action: 'restart', jrebel: true }])
   assert.equal(textVisible('JRebel 就绪'), true)
-  click('热编译')
+  const coverage = findElement(render(), node => node.children.includes('源码模块已监控 1/2'))
+  assert.match(coverage?.props.title, /service · 已监控\ncommon · 未确认监控/)
+
+  runtime.javaChangesPending = true
+  await poll()
+  assert.equal(actions.length, 1)
+  click('热编译 · 有改动')
   await tick()
   assert.equal(actions.at(-1).action, 'hot-compile')
+  assert.ok(button('热编译'))
+
+  runtime.compileState = { status: 'ok', message: 'JRebel 已确认重载', reloadedClasses: ['demo.Service'] }
+  await poll()
+  const compileResult = findElement(render(), node => node.children.includes('JRebel 已确认重载'))
+  assert.equal(compileResult?.props.title, 'demo.Service')
 })
 
 test('shows persisted startup timing before the first run in a new session', async () => {

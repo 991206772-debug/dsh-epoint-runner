@@ -35,6 +35,8 @@ dsh plugin --profile web add github:991206772-debug/dsh-epoint-runner
 
 F9 的 JRebel 可填写与实际 JDK 匹配的 DLL，或填写完整发行包中的 `jrebel.jar`。使用 Eclipse 或独立安装时，可以通过 `ECLIPSE_HOME`、`JREBEL_HOME` 或 `JREBEL_JAR` 指向实际安装位置。
 
+开启 JRebel 后，插件在启动时用本地 Maven 的依赖解析结果核对关联 Java 模块的版本，为匹配的模块挂载编译目录。启动完成后可在「源码模块已监控」状态中查看各模块，保存 Java 代码后点「热编译」。自动映射使用 Maven 本地已缓存的运行依赖和 `dependency:list` 插件，解析失败时会在运行日志提示原因，并使用工程原有的 JRebel 配置。
+
 ## 本地开发与验证
 
 ```powershell

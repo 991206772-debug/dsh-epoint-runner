@@ -546,6 +546,193 @@ test('runs F9 Maven tomcat7:run with aggregator prebuild (without JDWP/JRebel) a
   await runner.dispose()
 })
 
+test('F9 JRebel mounts resolved workspace JARs, reports monitored modules and removes launch files', async t => {
+  const { root, jdk64Dir, dll64 } = await jrebelFixture(t)
+  const web = join(root, 'Web project')
+  const pom = '<project><build><plugins><plugin><artifactId>tomcat7-maven-plugin</artifactId>'
+    + '<configuration><additionalClasspathDirs><additionalClasspathDir>existing</additionalClasspathDir>'
+    + '</additionalClasspathDirs></configuration></plugin></plugins></build></project>'
+  await mkdir(web)
+  await writeFile(join(web, 'pom.xml'), pom)
+  const modules = []
+  for (const name of ['feature', 'other-version']) {
+    const directory = join(root, name)
+    const classesDirectory = join(directory, 'out', 'classes')
+    const sourceDirectory = join(directory, 'src', 'main', 'java')
+    await mkdir(classesDirectory, { recursive: true })
+    await mkdir(sourceDirectory, { recursive: true })
+    modules.push({
+      artifactId: name, groupId: 'sample', version: '1-SNAPSHOT', packaging: 'jar',
+      directory, classesDirectory, sourceDirectory,
+    })
+  }
+  const app = {
+    ...f9Project, directory: web,
+    maven: {
+      ...f9Project.maven, hasRebelXml: true, relatedModules: modules,
+      toolchain: { ...f9Toolchain, javaHome: jdk64Dir, jrebelJar: dll64 },
+    },
+  }
+  const commands = []
+  const processes = []
+  let dependencyExitCode = 0
+  let dependencyReport
+  const { runner } = fixture({
+    checkMavenLauncher: async () => {},
+    checkJavaHome: async () => {},
+    checkFileExists: async () => {},
+    async spawnTerminal(spec) {
+      const output = new PassThrough()
+      const { promise: done, resolve } = Promise.withResolvers()
+      const child = {
+        output, done,
+        exit(exitCode) { output.end(); resolve({ exitCode }) },
+        async signalForeground() { child.exit(130) },
+        async terminate() { child.exit(1) },
+      }
+      commands.push(spec)
+      processes.push(child)
+      if (spec.argv.includes('dependency:list')) {
+        dependencyReport = spec.argv.find(arg => arg.startsWith('-DoutputFile=')).slice('-DoutputFile='.length)
+        await writeFile(dependencyReport, 'The following files have been resolved:\n'
+          + '   sample:feature:jar:1-SNAPSHOT:compile\n'
+          + '   sample:other-version:jar:2:runtime\n'
+          + '   sample:other-version:jar:1-SNAPSHOT:provided\n'
+          + '   sample:other-version:jar:tests:1-SNAPSHOT:compile\n')
+        setImmediate(() => child.exit(dependencyExitCode))
+      }
+      return child
+    },
+  })
+  t.after(() => runner.dispose())
+
+  await runner.start(app, { profile: 'micro', jrebel: true, syncModules: false })
+  assert.equal(commands.length, 2)
+  const [dependencyCheck, startup] = commands
+  assert.ok(dependencyCheck.argv.includes('dependency:list'))
+  assert.ok(dependencyCheck.argv.includes('-Pmicro'))
+  assert.doesNotMatch(dependencyCheck.env.MAVEN_OPTS, /agentpath|jdwp/)
+  assert.ok(startup.argv.includes('tomcat7:run'))
+  assert.ok(startup.argv.includes('-Pmicro'))
+  const runtimePom = join(web, startup.argv[startup.argv.indexOf('-f') + 1])
+  const launchXml = await readFile(runtimePom, 'utf8')
+  assert.equal(await readFile(join(web, 'pom.xml'), 'utf8'), pom)
+  assert.match(launchXml, /<additionalClasspathDir>existing<\/additionalClasspathDir>/)
+  const runtimeDirectory = [...launchXml.matchAll(/<additionalClasspathDir>([^<]+)<\/additionalClasspathDir>/g)].at(-1)[1]
+  const rebelXml = await readFile(join(runtimeDirectory, 'rebel.xml'), 'utf8')
+  assert.ok(rebelXml.includes(modules[0].classesDirectory.replaceAll('\\', '/')))
+  assert.doesNotMatch(rebelXml, /other-version/)
+  assert.match(rebelXml, /include name="\*\*\/\*\.class"/)
+
+  processes.at(-1).output.write(`JRebel: Directory '${modules[0].classesDirectory.replaceAll('\\', '/')}' will be monitored for changes.\n`)
+  assert.deepEqual(runner.status(web).jrebelModules.map(module => [module.name, module.monitored]), [
+    ['feature', true], ['other-version', false],
+  ])
+
+  await runner.restart(app, { jrebel: false })
+  assert.equal(commands.length, 3)
+  assert.equal(commands.at(-1).argv.includes('-f'), false)
+  await assert.rejects(readFile(runtimePom), { code: 'ENOENT' })
+  await assert.rejects(readFile(join(runtimeDirectory, 'rebel.xml')), { code: 'ENOENT' })
+
+  dependencyExitCode = 1
+  const fallback = await runner.restart(app, { jrebel: true })
+  assert.equal(fallback.status, 'starting')
+  assert.equal(fallback.jrebelModules.every(module => !module.monitored), true)
+  assert.match(fallback.logs.join('\n'), /自动映射失败.*退出码 1/)
+  assert.equal(commands.at(-1).argv.includes('-f'), false)
+  await assert.rejects(readFile(dependencyReport), { code: 'ENOENT' })
+})
+
+test('F9 reports Java edits, no-op builds and only matching JRebel reloads', async t => {
+  const { root, jdk64Dir, dll64 } = await jrebelFixture(t)
+  const directory = join(root, 'web')
+  const sourceDirectory = join(directory, 'src', 'main', 'java')
+  const dependencySources = join(root, 'local module', 'src', 'main', 'java')
+  const app = {
+    ...f9Project, directory,
+    maven: {
+      ...f9Project.maven, sourceDirectory,
+      relatedModules: [{ artifactId: 'local-module', packaging: 'jar', directory: join(root, 'local module'), sourceDirectory: dependencySources }],
+      toolchain: { ...f9Toolchain, javaHome: jdk64Dir, jrebelJar: dll64 },
+    },
+  }
+  const callbacks = new Map()
+  const closed = new Set()
+  let serverOutput
+  let compileLog = '[INFO] Nothing to compile - all classes are up to date'
+  let editDuringCompile
+  let exitCode = 0
+  const { runner } = fixture({
+    checkMavenLauncher: async () => {},
+    checkJavaHome: async () => {},
+    checkFileExists: async () => {},
+    watchJavaDirectory(dir, options, notify) {
+      assert.deepEqual(options, { recursive: true, persistent: false })
+      callbacks.set(dir, notify)
+      return { on() {}, close() { closed.add(dir) } }
+    },
+    async spawnTerminal(spec) {
+      const output = new PassThrough()
+      const { promise: done, resolve } = Promise.withResolvers()
+      const child = {
+        output, done,
+        exit(code) { output.end(); resolve({ exitCode: code }) },
+        async signalForeground() { child.exit(130) },
+        async terminate() { child.exit(1) },
+      }
+      if (spec.argv.includes('compile')) {
+        setImmediate(() => {
+          if (spec.cwd === app.maven.relatedModules[0].directory) editDuringCompile?.()
+          output.write(compileLog + '\n')
+          child.exit(exitCode)
+        })
+      } else {
+        serverOutput = output
+      }
+      return child
+    },
+  })
+  t.after(() => runner.dispose())
+  await runner.start(app, { jrebel: true, syncModules: false })
+  serverOutput.write("JRebel: Directory 'D:/example/classes' will be monitored for changes.\n")
+  serverOutput.write("JRebel: Reloading class 'demo.Service'.\n")
+
+  const noOp = await runner.hotCompile(app)
+  assert.match(noOp.compileState.message, /本次没有新编译的 Java 类/)
+  assert.equal(noOp.hotloadCount, 1)
+  assert.equal(noOp.compileState.reloadedClasses, undefined)
+  assert.deepEqual([...callbacks.keys()].sort(), [dependencySources, sourceDirectory].sort())
+
+  const dependencyChanged = callbacks.get(dependencySources)
+  dependencyChanged('change', 'application.properties')
+  assert.equal(Boolean(runner.status(directory).javaChangesPending), false)
+  dependencyChanged('rename', join('demo', 'Service.java'))
+  assert.equal(runner.status(directory).javaChangesPending, true)
+  compileLog = '[INFO] Compiling 1 source file to D:/example/classes'
+  editDuringCompile = () => dependencyChanged('change', join('demo', 'Service.java'))
+  const compiled = await runner.hotCompile(app)
+  assert.match(compiled.compileState.message, /访问相关功能/)
+  assert.equal(compiled.javaChangesPending, true)
+  serverOutput.write("JRebel: Reloading class 'demo.Other'.\n")
+  assert.equal(runner.status(directory).compileState.reloadedClasses, undefined)
+  serverOutput.write("JRebel: Reloading class 'demo.Service'.\n")
+  assert.deepEqual(runner.status(directory).compileState.reloadedClasses, ['demo.Service'])
+  assert.match(runner.status(directory).compileState.message, /已确认重载/)
+
+  editDuringCompile = null
+  exitCode = 1
+  assert.equal((await runner.hotCompile(app)).compileState.status, 'failed')
+  assert.equal(runner.status(directory).javaChangesPending, true)
+  exitCode = 0
+  editDuringCompile = () => serverOutput.write("JRebel: Reloading class 'demo.Service'.\n")
+  const reloadedDuringCompile = await runner.hotCompile(app)
+  assert.equal(reloadedDuringCompile.javaChangesPending, false)
+  assert.deepEqual(reloadedDuringCompile.compileState.reloadedClasses, ['demo.Service'])
+  await runner.stop(directory)
+  assert.deepEqual([...closed].sort(), [dependencySources, sourceDirectory].sort())
+})
+
 test('F9 loose modules build sequentially in order, fail fast on prebuild error, and legacy 9.3.4 reaches running via Tomcat port listening', async t => {
   const { jdk64Dir, dll64 } = await jrebelFixture(t)
   const qhProject = {

@@ -171,9 +171,11 @@ test('discovers F9 9.5+ WAR with aggregator parent POM and normal/micro profiles
     '</project>',
   ].join('\n'))
   await writeFile(join(commonDir, 'pom.xml'),
-    '<project><parent><groupId>com.epoint.frame</groupId><artifactId>epoint-aiproject-parent</artifactId><version>9.5.0-sp3</version></parent><artifactId>epoint-aiproject-common</artifactId></project>')
+    '<project><parent><groupId>com.epoint.frame</groupId><artifactId>epoint-aiproject-parent</artifactId><version>9.5.0-sp3</version></parent><artifactId>epoint-aiproject-common</artifactId>'
+    + '<build><resources><resource><directory>src/main/resources</directory></resource></resources></build></project>')
   await writeFile(join(apiDir, 'pom.xml'),
-    '<project><parent><groupId>com.epoint.frame</groupId><artifactId>epoint-aiproject-parent</artifactId><version>9.5.0-sp3</version></parent><artifactId>epoint-aiproject-api</artifactId><dependencies><dependency><groupId>com.epoint.frame</groupId><artifactId>epoint-aiproject-common</artifactId></dependency></dependencies></project>')
+    '<project><parent><groupId>com.epoint.frame</groupId><artifactId>epoint-aiproject-parent</artifactId><version>9.5.0-sp3</version></parent><artifactId>epoint-aiproject-api</artifactId><dependencies><dependency><groupId>com.epoint.frame</groupId><artifactId>epoint-aiproject-common</artifactId></dependency></dependencies>'
+    + '<build><directory>${project.basedir}/build output</directory><outputDirectory>${project.build.directory}/java</outputDirectory><sourceDirectory>src/custom/java</sourceDirectory></build></project>')
   await writeFile(join(serviceDir, 'pom.xml'),
     '<project><parent><groupId>com.epoint.frame</groupId><artifactId>epoint-aiproject-parent</artifactId><version>9.5.0-sp3</version></parent><artifactId>epoint-aiproject-service</artifactId><dependencies><dependency><groupId>com.epoint.frame</groupId><artifactId>epoint-aiproject-api</artifactId></dependency></dependencies></project>')
 
@@ -212,6 +214,12 @@ test('discovers F9 9.5+ WAR with aggregator parent POM and normal/micro profiles
   assert.equal(p.defaultProfile, 'normal')
   assert.equal(p.mainClass, 'com.epoint.FrameWebApplication')
   assert.equal(p.profileMainClasses.micro, 'com.epoint.FrameWebServiceApplication')
+  const common = p.maven.relatedModules.find(module => module.directory === commonDir)
+  const api = p.maven.relatedModules.find(module => module.directory === apiDir)
+  assert.equal(common.version, '9.5.0-sp3')
+  assert.equal(common.classesDirectory, join(commonDir, 'target', 'classes'))
+  assert.equal(api.classesDirectory, join(apiDir, 'build output', 'java'))
+  assert.equal(api.sourceDirectory, join(apiDir, 'src', 'custom', 'java'))
   assert.equal(p.maven.parentAggregator?.name, 'epoint-aiproject-parent')
   assert.deepEqual(p.maven.parentAggregator?.moduleArgs, [
     'epoint-aiproject-common',
