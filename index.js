@@ -14,6 +14,7 @@ import { createRunner, createTimingsStore } from './runner.js'
 import { registerRunnerTools } from './runtime-tools.js'
 import { createSystemMonitor } from './monitor.js'
 import { createSettingsStore, scanShallowToolCandidates } from './settings.js'
+import { createUpdateChecker } from './update.js'
 import {
   createDebuggerManager,
   findSourceForLocation,
@@ -65,6 +66,7 @@ export function apply(ctx, options = {}) {
     timingsStore,
   })
   const debuggerManager = createDebuggerManager({ getEnvironment })
+  const getUpdate = createUpdateChecker({ fetchFn: options.fetchRelease })
   let folderStoreCache = null
 
   ctx.effect(() => () => {
@@ -514,6 +516,8 @@ export function apply(ctx, options = {}) {
       },
     }))
   }
+
+  route('/update', 'GET', async () => json({ update: await getUpdate() }))
 
   route('/settings', ['GET', 'POST'], async request => {
     if (request.method === 'GET') {
