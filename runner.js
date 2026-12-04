@@ -1026,7 +1026,7 @@ export function createRunner({
       if (sourcePom.includes('\ufffd')) throw new Error('无法按 UTF-8 读取项目 POM')
       const launchPom = '.dsh-f9-' + randomUUID() + '.pom.xml'
       const launchPath = join(run.cwd, launchPom)
-      const pom = withTomcatRebelClasspath(sourcePom, directory)
+      const pom = withTomcatRebelClasspath(sourcePom, directory, run.project.maven?.tomcat7Inherited)
       await writeFile(descriptor, renderRebelXml([...new Set(classDirectories)]))
       files.paths.push(launchPath)
       await writeFile(launchPath, pom, { flag: 'wx' })

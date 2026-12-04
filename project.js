@@ -1,6 +1,8 @@
 import { access, readdir, readFile, realpath } from 'node:fs/promises'
+import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep, win32 } from 'node:path'
 import { parseProperties, readViteBackendUrl, summarizeJdbcUrl } from './config.js'
+import { readDeclaredTomcat, readLocalRepository } from './maven-xml.js'
 import {
   collectProjectToolHints,
   detectJrebelAgent,
@@ -73,6 +75,7 @@ export function parsePomMetadata(pomText) {
   const parentGroupId = xmlTagValue(parentBlock, 'groupId')
   const parentArtifactId = xmlTagValue(parentBlock, 'artifactId')
   const parentVersion = xmlTagValue(parentBlock, 'version')
+  const parentRelative = /<relativePath\s*(?:\/>|>([\s\S]*?)<\/relativePath>)/.exec(parentBlock)
 
   const topLevelOnly = clean
     .replace(/<parent>[\s\S]*?<\/parent>/g, '')
@@ -181,6 +184,15 @@ export function parsePomMetadata(pomText) {
     }
   }
 
+  let declaredTomcat = null
+  if (clean.includes('tomcat7-maven-plugin')) {
+    try {
+      declaredTomcat = readDeclaredTomcat(clean)
+    } catch {
+      // Keep metadata discovery tolerant of POMs Maven has not validated yet.
+    }
+  }
+
   return {
     groupId,
     artifactId,
@@ -189,16 +201,113 @@ export function parsePomMetadata(pomText) {
     parentGroupId,
     parentArtifactId,
     parentVersion,
+    parentRelativePath: parentRelative ? (parentRelative[1] || '').trim() : '../pom.xml',
     properties,
     modules,
     dependencies,
     profiles,
-    hasTomcat7Plugin,
+    hasTomcat7Plugin: hasTomcat7Plugin || Boolean(declaredTomcat),
     tomcatPluginPort,
     tomcatPluginPath,
+    declaredTomcat,
     buildDirectory: xmlTagValue(buildPaths, 'directory'),
     classesDirectory: xmlTagValue(buildPaths, 'outputDirectory'),
     sourceDirectory: xmlTagValue(buildPaths, 'sourceDirectory'),
+  }
+}
+
+function mergeTomcat(parent, declared) {
+  const inherited = parent?.inheritable ? parent : null
+  if (!declared) return inherited
+  if (!inherited || declared.replacesConfiguration) return declared
+  return { ...declared, port: declared.port || inherited.port, path: declared.path || inherited.path }
+}
+
+function inheritedTomcatProperty(value, name) {
+  return !value || value === '$' + '{' + name + '}' ? name : ''
+}
+
+function createMavenParentResolver() {
+  const poms = new Map()
+  const settings = new Map()
+  const home = homedir()
+
+  function loadParent(path) {
+    if (!poms.has(path)) poms.set(path, (async () => {
+      let file = path
+      const source = await readFile(file, 'utf8').catch(error => {
+        if (error.code !== 'EISDIR') throw error
+        file = join(path, 'pom.xml')
+        return readFile(file, 'utf8')
+      })
+      return { file, pom: parsePomMetadata(source) }
+    })().catch(() => null))
+    return poms.get(path)
+  }
+
+  function localRepository(path) {
+    if (!path) return ''
+    if (!settings.has(path)) {
+      settings.set(path, readFile(path, 'utf8').then(readLocalRepository).catch(() => ''))
+    }
+    return settings.get(path)
+  }
+
+  async function resolveRepository(directory, toolchain) {
+    const argumentsFromEnv = [process.env.JAVA_TOOL_OPTIONS, process.env.MAVEN_OPTS, process.env._JAVA_OPTIONS]
+      .flatMap(value => value?.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || [])
+      .map(value => value.replace(/"([^"]*)"|'([^']*)'/g, (_, doubleQuoted, singleQuoted) => doubleQuoted ?? singleQuoted))
+    const explicit = argumentsFromEnv.findLast(value => value.startsWith('-Dmaven.repo.local='))
+      ?.slice('-Dmaven.repo.local='.length)
+    const userSettings = toolchain.mavenSettings || join(home, '.m2', 'settings.xml')
+    const globalSettings = isAbsolute(toolchain.mavenBin)
+      ? join(dirname(dirname(toolchain.mavenBin)), 'conf', 'settings.xml') : ''
+    const configured = explicit || await localRepository(userSettings) || await localRepository(globalSettings)
+    if (!configured) return join(home, '.m2', 'repository')
+    const interpolated = configured.replace(/\$\{(user\.home|env\.[^}]+)\}/g, (raw, key) =>
+      key === 'user.home' ? home : (process.env[key.slice(4)] || raw))
+    return /\$\{/.test(interpolated) ? '' : resolve(directory, interpolated)
+  }
+
+  return async function resolveParents(directory, childPom, toolchain) {
+    const chain = []
+    const seen = new Set()
+    let directoryOfPom = directory
+    let pom = childPom
+    let repository
+    while (pom.parentGroupId && pom.parentArtifactId && pom.parentVersion) {
+      const [groupId, artifactId, version] = [pom.parentGroupId, pom.parentArtifactId, pom.parentVersion]
+        .map(value => resolvePomPlaceholders(value, pom))
+      const key = [groupId, artifactId, version].join(':')
+      if (seen.has(key)) break
+      seen.add(key)
+
+      const matches = candidate => candidate?.pom?.packaging === 'pom'
+        && candidate.pom.groupId === groupId && candidate.pom.artifactId === artifactId
+        && resolvePomPlaceholders(candidate.pom.version, candidate.pom) === version
+      let parent = pom.parentRelativePath ? await loadParent(resolve(directoryOfPom, pom.parentRelativePath)) : null
+      if (!matches(parent)) {
+        // Coordinates name a single Maven cache entry. Do not search repository directories.
+        if (!/^[\w-]+(?:\.[\w-]+)*$/.test(groupId) || !/^[\w-][\w.-]*$/.test(artifactId)
+          || !/^[\w+-][\w.+-]*$/.test(version)) break
+        repository ??= await resolveRepository(directory, toolchain)
+        if (!repository) break
+        parent = await loadParent(join(repository, ...groupId.split('.'), artifactId, version, artifactId + '-' + version + '.pom'))
+      }
+      if (!matches(parent)) break
+      chain.push(parent.pom)
+      directoryOfPom = dirname(parent.file)
+      pom = parent.pom
+    }
+
+    const model = { properties: {}, tomcat: null }
+    for (const parent of chain.reverse()) {
+      Object.assign(model.properties, parent.properties)
+      model.tomcat = mergeTomcat(model.tomcat, parent.declaredTomcat)
+      if (parent.buildDirectory) model.buildDirectory = parent.buildDirectory
+      if (parent.sourceDirectory) model.sourceDirectory = parent.sourceDirectory
+    }
+    return model
   }
 }
 
@@ -899,51 +1008,63 @@ async function inspectF10Project(directory, { workspaceRoot = '', envContext = n
   }
 }
 
-async function inspectF9Project(directory, { workspaceRoot = '', pomText = null, pom = null, envContext = null } = {}) {
+async function inspectF9Project(directory, {
+  workspaceRoot = '', pomText = null, pom = null, envContext, resolveParents,
+} = {}) {
   const rawPom = pomText ?? await textFile(join(directory, 'pom.xml'))
   if (!rawPom) return null
   const parsedPom = pom ?? parsePomMetadata(rawPom)
-  if (!parsedPom || parsedPom.packaging !== 'war' || !parsedPom.hasTomcat7Plugin) return null
+  if (!parsedPom || parsedPom.packaging !== 'war' || (!parsedPom.hasTomcat7Plugin && !parsedPom.parentArtifactId)) return null
 
   const webXmlPath = join(directory, 'src', 'main', 'webapp', 'WEB-INF', 'web.xml')
-  const [webXmlRaw, jdbcText, hasAppProps, hasAppMicroProps, hasRebelXml] = await Promise.all([
-    textFile(webXmlPath),
+  const cleanPom = stripXmlComments(rawPom)
+  const cleanWebXml = stripXmlComments(await textFile(webXmlPath))
+  const looksLikeEpoint = /epoint/i.test(cleanPom)
+    || /EpointDispatcherServlet|EnvironmentLoaderListener|SpringBootContextLoaderListener|ContextLoaderListener/.test(cleanWebXml)
+  if (!looksLikeEpoint) return null
+
+  const toolchain = await detectF9Toolchain(directory, workspaceRoot, envContext)
+  const parentModel = await resolveParents(directory, parsedPom, toolchain)
+  const inheritedTomcat = !parsedPom.hasTomcat7Plugin || parsedPom.declaredTomcat
+    ? parentModel.tomcat : null
+  const tomcat7Inherited = Boolean(inheritedTomcat?.inheritable)
+  const tomcat = mergeTomcat(inheritedTomcat, parsedPom.declaredTomcat)
+  if (!parsedPom.hasTomcat7Plugin && !tomcat) return null
+  const [jdbcText, hasAppProps, hasAppMicroProps, hasRebelXml] = await Promise.all([
     textFile(join(directory, 'src', 'main', 'resources', 'jdbc.properties')),
     pathExists(join(directory, 'src', 'main', 'resources', 'application.properties')),
     pathExists(join(directory, 'src', 'main', 'resources', 'application-micro.properties')),
     pathExists(join(directory, 'src', 'main', 'resources', 'rebel.xml')),
   ])
-
-  const cleanPom = stripXmlComments(rawPom)
-  const cleanWebXml = stripXmlComments(webXmlRaw)
-  const looksLikeEpoint = /epoint/i.test(cleanPom)
-    || /EpointDispatcherServlet|EnvironmentLoaderListener|SpringBootContextLoaderListener|ContextLoaderListener/.test(cleanWebXml)
-  if (!looksLikeEpoint) return null
-
   const name = parsedPom.artifactId || basename(directory)
   const displayName = buildDisplayName(directory, name, workspaceRoot)
-  const placeholderCtx = { artifactId: name, properties: parsedPom.properties }
+  const properties = { ...parentModel.properties, ...parsedPom.properties }
+  const placeholderCtx = { artifactId: name, properties }
+  const tomcatPort = tomcat?.port ?? parsedPom.tomcatPluginPort
+  const tomcatPath = tomcat?.path ?? parsedPom.tomcatPluginPath
+  const tomcatPortProperty = tomcat7Inherited ? inheritedTomcatProperty(tomcatPort, 'maven.tomcat.port') : ''
+  const tomcatPathProperty = tomcat7Inherited ? inheritedTomcatProperty(tomcatPath, 'maven.tomcat.path') : ''
 
-  const rawPluginPort = resolvePomPlaceholders(parsedPom.tomcatPluginPort, placeholderCtx)
-  const rawPropPort = resolvePomPlaceholders(parsedPom.properties['maven.tomcat.port'], placeholderCtx)
+  const rawPluginPort = resolvePomPlaceholders(tomcatPort, placeholderCtx)
+  const rawPropPort = resolvePomPlaceholders(properties['maven.tomcat.port'], placeholderCtx)
   let rawPort = '8080'
   let tomcatPortSource = 'default'
   if (rawPluginPort) {
     rawPort = rawPluginPort
-    tomcatPortSource = 'plugin'
+    tomcatPortSource = tomcatPortProperty ? 'property' : 'plugin'
   } else if (rawPropPort) {
     rawPort = rawPropPort
     tomcatPortSource = 'property'
   }
   const port = /^\d+$/.test(rawPort) && Number(rawPort) > 0 && Number(rawPort) <= 65535 ? Number(rawPort) : null
 
-  const rawPluginPath = resolvePomPlaceholders(parsedPom.tomcatPluginPath, placeholderCtx)
-  const rawPropPath = resolvePomPlaceholders(parsedPom.properties['maven.tomcat.path'], placeholderCtx)
+  const rawPluginPath = resolvePomPlaceholders(tomcatPath, placeholderCtx)
+  const rawPropPath = resolvePomPlaceholders(properties['maven.tomcat.path'], placeholderCtx)
   let rawPath = '/' + name
   let tomcatPathSource = 'default'
   if (rawPluginPath) {
     rawPath = rawPluginPath
-    tomcatPathSource = 'plugin'
+    tomcatPathSource = tomcatPathProperty ? 'property' : 'plugin'
   } else if (rawPropPath) {
     rawPath = rawPropPath
     tomcatPathSource = 'property'
@@ -970,7 +1091,6 @@ async function inspectF9Project(directory, { workspaceRoot = '', pomText = null,
   const jdbcProps = parseProperties(jdbcText)
   const dbSummary = summarizeJdbcUrl(jdbcProps.url ?? '')
   const frontend = await inspectFrontend(directory, port, envContext)
-  const toolchain = await detectF9Toolchain(directory, workspaceRoot, envContext)
 
   const parentCoord = parsedPom.parentGroupId && parsedPom.parentArtifactId
     ? `${parsedPom.parentGroupId}:${parsedPom.parentArtifactId}` : null
@@ -998,7 +1118,11 @@ async function inspectF9Project(directory, { workspaceRoot = '', pomText = null,
       groupId: parsedPom.groupId,
       artifactId: name,
       version: parsedPom.version,
-      sourceDirectory: resolveMavenBuildPaths(parsedPom, directory).sourceDirectory,
+      sourceDirectory: resolveMavenBuildPaths({
+        ...parsedPom, properties, buildDirectory: parsedPom.buildDirectory || parentModel.buildDirectory,
+        sourceDirectory: parsedPom.sourceDirectory || parentModel.sourceDirectory,
+      }, directory).sourceDirectory,
+      ...(tomcat7Inherited ? { tomcat7Inherited, tomcatPortProperty, tomcatPathProperty } : {}),
       hasSpringBoot,
       tomcatPortSource,
       tomcatPathSource,
@@ -1015,7 +1139,7 @@ async function inspectF9Project(directory, { workspaceRoot = '', pomText = null,
   }
 }
 
-async function scanWorkspaceForMaven(root, envContext = null) {
+async function scanWorkspaceForMaven(root, envContext, resolveParents) {
   const byCoord = new Map()
   const byDir = new Map()
   const aggregators = []
@@ -1049,7 +1173,7 @@ async function scanWorkspaceForMaven(root, envContext = null) {
     if (pomText) {
       const pom = parsePomMetadata(pomText)
       if (pom && (rel || pom.packaging === 'pom')) {
-        const f9 = rel && await inspectF9Project(dir, { workspaceRoot: root, pomText, pom, envContext })
+        const f9 = rel && await inspectF9Project(dir, { workspaceRoot: root, pomText, pom, envContext, resolveParents })
         if (f9) {
           projects.push(f9)
           return
@@ -1268,12 +1392,13 @@ export async function inspectProject(directory, options = {}) {
   const f10 = await inspectF10Project(directory, { ...options, envContext })
   if (f10) return f10
 
-  const f9 = await inspectF9Project(directory, { ...options, envContext })
+  const resolveParents = createMavenParentResolver()
+  const f9 = await inspectF9Project(directory, { ...options, envContext, resolveParents })
   if (f9) {
     const scopeRoot = options.workspaceRoot && relative(directory, options.workspaceRoot) !== ''
       ? options.workspaceRoot : dirname(directory)
     if (relative(directory, scopeRoot) !== '') {
-      const index = await scanWorkspaceForMaven(scopeRoot, envContext).catch(() => null)
+      const index = await scanWorkspaceForMaven(scopeRoot, envContext, resolveParents).catch(() => null)
       if (index) attachMavenTopology([f9], index)
     }
     return f9
@@ -1306,11 +1431,12 @@ export async function discoverProjects(cwd, options = {}) {
   const currentF10 = await inspectF10Project(root, { workspaceRoot: '', envContext })
   if (currentF10) return [currentF10]
 
-  const currentF9 = await inspectF9Project(root, { workspaceRoot: '', envContext })
+  const resolveParents = createMavenParentResolver()
+  const currentF9 = await inspectF9Project(root, { workspaceRoot: '', envContext, resolveParents })
   if (currentF9) {
     const parentRoot = dirname(root)
     if (parentRoot && parentRoot !== root) {
-      const index = await scanWorkspaceForMaven(parentRoot, envContext).catch(() => null)
+      const index = await scanWorkspaceForMaven(parentRoot, envContext, resolveParents).catch(() => null)
       if (index) attachMavenTopology([currentF9], index)
     }
     return [currentF9]
@@ -1319,7 +1445,7 @@ export async function discoverProjects(cwd, options = {}) {
   const currentFe = await inspectFrontendProject(root, { workspaceRoot: '', envContext })
   if (currentFe) return [currentFe]
 
-  const index = await scanWorkspaceForMaven(root, envContext)
+  const index = await scanWorkspaceForMaven(root, envContext, resolveParents)
   const f9Projects = index.projects.filter(p => p.framework === 'f9')
   if (f9Projects.length > 0) attachMavenTopology(f9Projects, index)
 

@@ -256,6 +256,105 @@ test('includes a workspace root parent even when it is the only F9 build prerequ
   assert.equal(isContainerWorkspace([project, siblingProject], container).isContainerRoot, true)
 })
 
+test('discovers F9 WARs using the parent POM in the configured local Maven repository', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-f9-parent-repo-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const workspace = join(root, 'workspace')
+  const repository = join(root, 'custom Maven repository')
+  const parentDir = join(repository, 'com', 'epoint', 'test', 'web-parent', '1')
+  const settings = join(root, 'project-settings.xml')
+  const defaultSettings = join(root, 'global-settings.xml')
+  const tomcat = '<build><plugins><plugin><groupId>org.apache.tomcat.maven</groupId>'
+    + '<artifactId>tomcat7-maven-plugin</artifactId><version>2.2</version>'
+    + '<configuration><port>${maven.tomcat.port}</port><path>${site.prefix}/${project.artifactId}</path></configuration>'
+    + '</plugin></plugins></build>'
+  await mkdir(parentDir, { recursive: true })
+  await mkdir(join(workspace, '.devflow'), { recursive: true })
+  await writeFile(join(parentDir, 'web-parent-1.pom'), '<project><groupId>com.epoint.test</groupId>'
+    + '<artifactId>web-parent</artifactId><version>1</version><packaging>pom</packaging>'
+    + '<properties><maven.tomcat.port>8180</maven.tomcat.port><site.prefix>/bridge</site.prefix></properties>'
+    + tomcat + '</project>')
+  await writeFile(settings, '<settings><localRepository>' + repository + '</localRepository></settings>')
+  await writeFile(defaultSettings, '<settings><localRepository>' + join(root, 'unused-repo') + '</localRepository></settings>')
+  await writeFile(join(workspace, '.devflow', 'local.json'), JSON.stringify({ mavenSettings: settings }))
+  await writeFile(join(workspace, 'pom.xml'), '<project><groupId>com.epoint.test</groupId>'
+    + '<artifactId>web-parent</artifactId><version>1</version><packaging>pom</packaging></project>')
+
+  for (const [name, extra] of [
+    ['bidder', '<properties><maven.tomcat.port>8181</maven.tomcat.port></properties>'],
+    ['frame', ''],
+  ]) {
+    const web = join(workspace, name)
+    await mkdir(web)
+    await writeFile(join(web, 'pom.xml'), '<project><parent><groupId>com.epoint.test</groupId>'
+      + '<artifactId>web-parent</artifactId><version>1</version><relativePath/></parent>'
+      + '<artifactId>' + name + '</artifactId><packaging>war</packaging>' + extra + '</project>')
+  }
+  for (const [name, port] of [['workflow', 8180], ['workflow-new', 8190]]) {
+    const web = join(workspace, name)
+    await mkdir(web)
+    await writeFile(join(web, 'pom.xml'), '<project><groupId>com.epoint.test</groupId><artifactId>' + name
+      + '</artifactId><version>1</version><packaging>war</packaging><properties><maven.tomcat.port>' + port
+      + '</maven.tomcat.port><site.prefix>/direct</site.prefix></properties>' + tomcat + '</project>')
+  }
+
+  const envContext = { effective: { f9: { mavenSettings: defaultSettings } }, settings: { f9: { mavenSettings: defaultSettings } } }
+  const realReadFile = fs.readFile
+  const read = t.mock.method(fs, 'readFile', realReadFile)
+  const expectedParent = join(parentDir, 'web-parent-1.pom')
+  syncBuiltinESMExports()
+  let projects
+  try {
+    projects = await discoverProjects(workspace, { envContext })
+    assert.equal(read.mock.calls.filter(call => call.arguments[0] === expectedParent).length, 1)
+  } finally {
+    read.mock.restore()
+    syncBuiltinESMExports()
+  }
+  assert.deepEqual(projects.map(project => [project.name, project.port, project.contextPath]), [
+    ['bidder', 8181, '/bridge/bidder/'], ['frame', 8180, '/bridge/frame/'],
+    ['workflow', 8180, '/direct/workflow/'], ['workflow-new', 8190, '/direct/workflow-new/'],
+  ])
+  for (const app of projects.slice(0, 2)) {
+    assert.equal(app.maven.tomcat7Inherited, true)
+    assert.equal(app.maven.toolchain.mavenSettings, settings)
+    const [direct] = await discoverProjects(app.directory, { envContext })
+    assert.equal(direct.url, app.url)
+    const inspected = await inspectProject(app.directory, { workspaceRoot: workspace, envContext })
+    assert.equal(inspected.url, app.url)
+  }
+})
+
+test('resolves the F9 relative parent chain and only uses matching, inherited Tomcat declarations', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-f9-parent-relative-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const web = join(root, 'web')
+  const base = join(root, 'shared configuration')
+  await mkdir(web)
+  await mkdir(base)
+  const plugin = '<build><plugins><plugin><groupId>org.apache.tomcat.maven</groupId>'
+    + '<artifactId>tomcat7-maven-plugin</artifactId><configuration><port>8190</port>'
+    + '<path>/${project.artifactId}</path></configuration></plugin></plugins></build>'
+  const project = (artifact, inner) => '<project><groupId>com.epoint.test</groupId><artifactId>' + artifact
+    + '</artifactId><version>1</version><packaging>pom</packaging>' + inner + '</project>'
+  const parent = artifact => '<parent><groupId>com.epoint.test</groupId><artifactId>' + artifact
+    + '</artifactId><version>1</version>'
+  const parentPom = join(root, 'pom.xml')
+  const basePom = join(base, 'pom.xml')
+  const envContext = { effective: { f9: {} } }
+  await writeFile(parentPom, project('parent', parent('base') + '<relativePath>shared configuration</relativePath></parent>'))
+  await writeFile(join(web, 'pom.xml'), '<project>' + parent('parent') + '</parent>'
+    + '<artifactId>epoint-child</artifactId><packaging>war</packaging></project>')
+  await writeFile(basePom, project('base', plugin))
+
+  const [app] = await discoverProjects(root, { envContext })
+  assert.equal(app?.url, 'http://localhost:8190/epoint-child/')
+  await writeFile(basePom, project('different-parent', plugin))
+  assert.deepEqual(await discoverProjects(root, { envContext }), [])
+  await writeFile(basePom, project('base', plugin.replace('<configuration>', '<inherited>false</inherited><configuration>')))
+  assert.deepEqual(await discoverProjects(root, { envContext }), [])
+})
+
 test('discovers F9 9.3.4 legacy WAR with plugin port, nested folders, and topological loose jars', async t => {
   const workspace = await mkdtemp(join(tmpdir(), 'dsh-f9-legacy-'))
   t.after(() => rm(workspace, { recursive: true, force: true }))

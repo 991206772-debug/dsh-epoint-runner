@@ -1,5 +1,6 @@
 import { closeSync, openSync, readSync, statSync, watch } from 'node:fs'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { appendXml, escapeXml, pomElements, withTomcatConfiguration, xmlChild as child } from './maven-xml.js'
 
 function readWindowsArchitecture(file) {
   let descriptor
@@ -67,10 +68,7 @@ export function resolveJrebelJvmOption(jrebelPath, javaHome = '') {
   return agentArgument('-agentpath', dll)
 }
 
-function escapeXmlPath(path) {
-  return path.replaceAll('\\', '/').replaceAll('&', '&amp;').replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;').replaceAll('"', '&quot;')
-}
+const escapeXmlPath = path => escapeXml(path.replaceAll('\\', '/'))
 
 export function renderRebelXml(classDirectories) {
   const mappings = classDirectories.map(directory =>
@@ -86,40 +84,14 @@ export function renderRebelXml(classDirectories) {
   ].join('\n')
 }
 
-// Locate elements in the original text so the temporary POM keeps namespaces,
-// comments and Maven property expressions intact.
-function pomElements(source) {
-  const root = { children: [] }
-  const stack = [root]
-  const tags = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?[\s\S]*?\?>|<(\/?)([\w.-]+)(?=[\s/>])(?:[^<>"']|"[^"]*"|'[^']*')*>/g
-  for (const tag of source.matchAll(tags)) {
-    const [xml, closing, name] = tag
-    if (!name) continue
-    const parent = stack.at(-1)
-    const openEnd = tag.index + xml.length
-    if (closing) {
-      if (parent.name !== name) throw new Error('无法读取 pom.xml 中的 Tomcat 插件配置')
-      parent.close = tag.index
-      stack.pop()
-    } else {
-      const element = { name, openEnd, close: openEnd, children: [] }
-      parent.children.push(element)
-      if (xml.endsWith('/>')) element.empty = true
-      else stack.push(element)
-    }
-  }
-  if (stack.length !== 1) throw new Error('无法读取 pom.xml 中的 Tomcat 插件配置')
-  return root
-}
-
-export function withTomcatRebelClasspath(source, directory) {
-  const child = (node, name) => node?.children.find(element => element.name === name)
+export function withTomcatRebelClasspath(source, directory, inherited = false) {
   const project = child(pomElements(source), 'project')
   const builds = [child(project, 'build')]
   for (const profile of child(project, 'profiles')?.children || []) {
     builds.push(child(profile, 'build'))
   }
   const entry = '<additionalClasspathDir>' + escapeXmlPath(directory) + '</additionalClasspathDir>'
+  const dirs = '<additionalClasspathDirs combine.children="append">' + entry + '</additionalClasspathDirs>'
   const edits = []
   for (const build of builds) {
     for (const plugins of [child(build, 'plugins'), child(child(build, 'pluginManagement'), 'plugins')]) {
@@ -129,18 +101,18 @@ export function withTomcatRebelClasspath(source, directory) {
         const configuration = child(plugin, 'configuration')
         const classpath = child(configuration, 'additionalClasspathDirs')
         const parent = classpath || configuration || plugin
-        const dirs = '<additionalClasspathDirs combine.children="append">' + entry + '</additionalClasspathDirs>'
         const value = classpath ? entry : configuration ? dirs : '<configuration>' + dirs + '</configuration>'
         edits.push({ parent, value })
       }
     }
   }
-  if (!edits.length) throw new Error('pom.xml 中未找到 Tomcat 7 Maven 插件')
+  if (!edits.length) {
+    if (inherited) return withTomcatConfiguration(source, { additionalClasspathDirs: dirs })
+    throw new Error('pom.xml 中未找到 Tomcat 7 Maven 插件')
+  }
   let result = source
   for (const { parent, value } of edits.sort((a, b) => b.parent.close - a.parent.close)) {
-    result = parent.empty
-      ? result.slice(0, parent.openEnd - 2) + '>' + value + '</' + parent.name + '>' + result.slice(parent.openEnd)
-      : result.slice(0, parent.close) + value + result.slice(parent.close)
+    result = appendXml(result, parent, value)
   }
   return result
 }

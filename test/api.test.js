@@ -142,6 +142,35 @@ test('config GET/POST, check-db and clear-logs work within workspace scope', asy
   assert.equal(blockedInstall.status, 403)
 })
 
+test('adds an F9 WAR with inherited Tomcat and saves overrides in its child POM', async t => {
+  const { project, dispatch } = await setup(t)
+  const parentDir = join(project, 'maven parent')
+  const web = join(parentDir, 'web')
+  const parentPom = join(parentDir, 'pom.xml')
+  const parent = '<project><groupId>com.epoint.test</groupId><artifactId>web-parent</artifactId>'
+    + '<version>1</version><packaging>pom</packaging><build><plugins><plugin>'
+    + '<groupId>org.apache.tomcat.maven</groupId><artifactId>tomcat7-maven-plugin</artifactId>'
+    + '<configuration><port>8182</port><path>/before</path></configuration>'
+    + '</plugin></plugins></build></project>'
+  await mkdir(web, { recursive: true })
+  await writeFile(parentPom, parent)
+  await writeFile(join(web, 'pom.xml'), '<project><parent><groupId>com.epoint.test</groupId>'
+    + '<artifactId>web-parent</artifactId><version>1</version></parent>'
+    + '<artifactId>inherited-web</artifactId><packaging>war</packaging></project>')
+  const post = (route, data) => dispatch('/api/f10-runner/' + route, 'POST')(new Request('http://localhost/api/f10-runner/' + route, {
+    method: 'POST', headers: { 'X-F10-Action': '1', 'Content-Type': 'application/json' }, body: JSON.stringify(data),
+  }))
+
+  const added = await post('folders', { action: 'add', path: web })
+  assert.equal(added.status, 200)
+  const { folderPath, appCount } = await added.json()
+  assert.equal(appCount, 1)
+  const saved = await post('config', { project: folderPath, application: { port: '8183', contextPath: '/after' } })
+  assert.equal(saved.status, 200)
+  assert.equal((await saved.json()).project.url, 'http://localhost:8183/after/')
+  assert.equal(await readFile(parentPom, 'utf8'), parent)
+})
+
 test('discovers F9 via API, updates pom.xml, and accepts authorized one-time dependency refresh', async t => {
   const ws = await mkdtemp(join(tmpdir(), 'dsh-f9-api-'))
   t.after(() => rm(ws, { recursive: true, force: true }))

@@ -635,12 +635,27 @@ test('F9 JRebel mounts resolved workspace JARs, reports monitored modules and re
   await assert.rejects(readFile(runtimePom), { code: 'ENOENT' })
   await assert.rejects(readFile(join(runtimeDirectory, 'rebel.xml')), { code: 'ENOENT' })
 
+  const childPom = '<project><parent><groupId>sample</groupId><artifactId>web-parent</artifactId>'
+    + '<version>1</version></parent><artifactId>web</artifactId><packaging>war</packaging></project>'
+  await writeFile(join(web, 'pom.xml'), childPom)
+  const inheritedApp = { ...app, maven: { ...app.maven, tomcat7Inherited: true } }
+  await runner.restart(inheritedApp, { jrebel: true })
+  const inheritedArgs = commands.at(-1).argv
+  assert.ok(inheritedArgs.includes('-f'))
+  const inheritedLaunch = join(web, inheritedArgs[inheritedArgs.indexOf('-f') + 1])
+  const inheritedXml = await readFile(inheritedLaunch, 'utf8')
+  assert.match(inheritedXml, /<parent>.*<artifactId>web-parent<\/artifactId>.*<\/parent>/)
+  assert.match(inheritedXml, /<groupId>org\.apache\.tomcat\.maven<\/groupId><artifactId>tomcat7-maven-plugin<\/artifactId>/)
+  assert.match(inheritedXml, /<additionalClasspathDirs combine\.children="append">/)
+  assert.equal(await readFile(join(web, 'pom.xml'), 'utf8'), childPom)
+
   dependencyExitCode = 1
-  const fallback = await runner.restart(app, { jrebel: true })
+  const fallback = await runner.restart(inheritedApp, { jrebel: true })
   assert.equal(fallback.status, 'starting')
   assert.equal(fallback.jrebelModules.every(module => !module.monitored), true)
   assert.match(fallback.logs.join('\n'), /自动映射失败.*退出码 1/)
   assert.equal(commands.at(-1).argv.includes('-f'), false)
+  await assert.rejects(readFile(inheritedLaunch), { code: 'ENOENT' })
   await assert.rejects(readFile(dependencyReport), { code: 'ENOENT' })
 })
 

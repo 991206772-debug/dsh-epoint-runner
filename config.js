@@ -1,6 +1,7 @@
 import { access, mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
 import { createConnection } from 'node:net'
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
+import { escapeXml, withPomProperties, withTomcatConfiguration } from './maven-xml.js'
 
 export const MAX_CONFIG_BYTES = 512 * 1024
 
@@ -464,6 +465,21 @@ export function updatePomTomcatConfig(pomText, { port = '', contextPath = '' } =
   return text
 }
 
+function updateInheritedTomcatConfig(pom, maven, port, contextPath) {
+  const properties = {}
+  const fields = {}
+  for (const [name, value, property] of [
+    ['port', port, maven.tomcatPortProperty],
+    ['path', contextPath, maven.tomcatPathProperty],
+  ]) {
+    if (!value) continue
+    if (property) properties[property] = value
+    else fields[name] = '<' + name + '>' + escapeXml(value) + '</' + name + '>'
+  }
+  if (Object.keys(properties).length) pom = withPomProperties(pom, properties)
+  return Object.keys(fields).length ? withTomcatConfiguration(pom, fields) : pom
+}
+
 function updateBuildPackageProfile(buildText, profile) {
   const pattern = /^(\s*packageProfile\.set\s*\(\s*)"([a-z0-9-]+)"(\s*\))/m
   if (!pattern.test(buildText)) {
@@ -705,7 +721,9 @@ export async function saveStructuredConfig(project, payload = {}) {
       if (nextPomPort || nextPomPath) {
         const { fullPath } = await resolveConfigFilePath(project.directory, 'pom.xml', 'f9')
         const pomText = await readTextOptional(fullPath)
-        const updatedPom = updatePomTomcatConfig(pomText, { port: nextPomPort, contextPath: nextPomPath })
+        const updatedPom = project.maven?.tomcat7Inherited
+          ? updateInheritedTomcatConfig(pomText, project.maven, nextPomPort, nextPomPath)
+          : updatePomTomcatConfig(pomText, { port: nextPomPort, contextPath: nextPomPath })
         writes.push(writeFile(fullPath, updatedPom, 'utf8'))
       }
 
