@@ -830,6 +830,85 @@ test('F9 loose modules build sequentially in order, fail fast on prebuild error,
   await runner.dispose()
 })
 
+test('F9 parallel sync installs parent POMs before one reactor and stops on cancel or failure', async t => {
+  const root = 'D:\\Workspace With Spaces\\bridge'
+  const app = {
+    ...f9Project,
+    directory: root + '\\web',
+    maven: {
+      ...f9Project.maven,
+      syncReactor: { directory: root, moduleArgs: ['components/asset suite/api', 'components/bidcheck/api'] },
+      relatedModules: [
+        { artifactId: 'asset-parent', packaging: 'pom', directory: root + '\\components\\asset suite' },
+        { artifactId: 'asset-api', packaging: 'jar', directory: root + '\\components\\asset suite\\api' },
+        { artifactId: 'bidcheck-api', packaging: 'jar', directory: root + '\\components\\bidcheck\\api' },
+      ],
+    },
+  }
+  const { runner, commands, processes } = fixture({
+    checkMavenLauncher: async () => {}, checkJavaHome: async () => {}, checkFileExists: async () => {},
+  })
+  t.after(() => runner.dispose())
+
+  const starting = runner.start(app, { moduleSyncMode: 'parallel', updateSnapshots: true })
+  await tick()
+  assert.equal(commands.length, 1)
+  assert.equal(commands[0].cwd, app.maven.relatedModules[0].directory)
+  assert.ok(commands[0].argv.includes('-N'))
+  assert.ok(!commands[0].argv.includes('-T'))
+  processes[0].exit(0)
+  await tick()
+  assert.equal(commands.length, 2)
+  assert.equal(commands[1].cwd, root)
+  assert.deepEqual(commands[1].argv.slice(-6), [
+    '-pl', 'components/asset suite/api,components/bidcheck/api', '-T', '2', 'install', '-DskipTests',
+  ])
+  assert.ok(commands[1].argv.includes('-U'))
+  const syncing = runner.status(app.directory).stages.find(stage => stage.id === 'sync')
+  assert.deepEqual(syncing.subSteps.map(step => step.status), ['ok', 'running'])
+  assert.match(syncing.subSteps[1].label, /并行/)
+  await runner.stop(app.directory)
+  assert.equal((await starting).status, 'stopped')
+  assert.equal(processes[1].signals, 1)
+  assert.equal(commands.length, 2)
+
+  const retry = runner.start(app, { moduleSyncMode: 'parallel' })
+  await tick()
+  processes[2].exit(0)
+  await tick()
+  processes[3].exit(1)
+  assert.equal((await retry).status, 'failed')
+  assert.equal(commands.length, 4)
+
+  const serial = runner.start(app, { moduleSyncMode: 'legacy' })
+  for (const [offset, module] of app.maven.relatedModules.entries()) {
+    await tick()
+    const index = 4 + offset
+    assert.equal(commands[index]?.cwd, module.directory)
+    assert.ok(!commands[index].argv.includes('-T'))
+    processes[index].exit(0)
+  }
+  await serial
+  assert.ok(commands.at(-1).argv.includes('tomcat7:run'))
+  assert.ok(!commands.at(-1).argv.includes('-T'))
+
+  const syncingManually = runner.hotCompile(app, { mode: 'sync', moduleSyncMode: 'reactor' })
+  await tick()
+  processes[8].exit(0)
+  await tick()
+  assert.equal(commands[9].cwd, root)
+  assert.deepEqual(commands[9].argv.slice(-4), [
+    '-pl', 'components/asset suite/api,components/bidcheck/api', 'install', '-DskipTests',
+  ])
+  assert.ok(!commands[9].argv.includes('-T'))
+  processes[9].exit(0)
+  await tick()
+  assert.ok(commands[10].argv.includes('compile'))
+  assert.ok(!commands[10].argv.includes('-T'))
+  processes[10].exit(0)
+  assert.equal((await syncingManually).compileState.status, 'ok')
+})
+
 test('manages first-class frontend projects with npm/vue-cli args, direct start/stop/restart, and recentEvents', async () => {
   assert.deepEqual(buildFrontendArguments(5175, 'npm.cmd', { script: 'dev', bundler: 'vite' }).slice(-6), [
     'npm.cmd', 'run', 'dev', '--', '--port', '5175', '--strictPort',

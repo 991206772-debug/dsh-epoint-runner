@@ -339,6 +339,40 @@ test('F9 panel applies force refresh to the next Maven action only', async () =>
   ])
 })
 
+test('F9 defaults to a serial reactor and sends the saved build mode from both app and folder views', async () => {
+  const project = {
+    framework: 'f9', name: 'epoint-web', directory: 'D:\\ws\\epoint-web', port: 8080,
+    maven: {
+      relatedModules: [{ name: 'asset', packaging: 'jar' }, { name: 'bidcheck', packaging: 'jar' }],
+      syncReactor: { directory: 'D:\\ws', moduleArgs: ['asset', 'bidcheck'] },
+    },
+  }
+  const actions = []
+  const runtime = { status: 'idle', active: false }
+  const render = await loadPanel(async (url, options) => {
+    if (url.startsWith('/api/f10-runner/state?')) return Response.json({ projects: [project], selected: project.directory, runtime })
+    if (url === '/api/f10-runner/action') {
+      actions.push(JSON.parse(options.body))
+      return Response.json({ project, runtime })
+    }
+    assert.fail('Unexpected request ' + url)
+  }, { viewMode: 'app', selected: project.directory })
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+  const mode = () => findElement(render(), node => node.type === 'select' && node.props.id === 'f10-module-sync-mode')
+  render()
+  await tick()
+  assert.equal(mode()?.props.value, 'reactor')
+  mode().props.onChange({ target: { value: 'parallel' } })
+  const sync = findElement(render(), node => node.type === 'button' && node.children.some(child => child?.children?.includes('同步模块')))
+  sync.props.onClick({ stopPropagation() {} })
+  await tick()
+  findElement(render(), node => node.props.title === '返回所属文件夹全局总览').props.onClick()
+  const card = findElement(render(), node => node.props.className === 'f10-ov-card')
+  findElement(card, node => node.type === 'button' && node.children.includes('启动')).props.onClick()
+  await tick()
+  assert.deepEqual(actions.map(action => [action.action, action.moduleSyncMode]), [['sync-modules', 'parallel'], ['start', 'parallel']])
+})
+
 test('F9 shows that enabling JRebel needs a restart and applies the saved setting', async () => {
   const project = {
     framework: 'f9', name: 'epoint-web', directory: 'demo', port: 8081,

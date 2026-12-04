@@ -831,16 +831,21 @@ export function createRunner({
     throw new Error(`无法找到空闲的调试端口（已检查 ${startPort} 至 ${maxPort}）`)
   }
 
-  function buildF9PrebuildSteps(project, { mavenSettings: settings, mavenBin }, updateSnapshots) {
+  function buildF9PrebuildSteps(project, { mavenSettings: settings, mavenBin }, updateSnapshots, moduleSyncMode) {
     const related = project.maven?.relatedModules || []
     if (!related.length) return []
-    const agg = project.maven?.parentAggregator
+    const nestedReactor = moduleSyncMode === 'legacy' ? null : project.maven?.syncReactor
+    const agg = nestedReactor || project.maven?.parentAggregator
     const useReactor = Array.isArray(agg?.moduleArgs) && agg.moduleArgs.length > 0
-    // Install a required reactor root before Maven reads the child models.
-    const individualModules = useReactor ? related.filter(mod => mod.directory === agg.directory) : related
+    const sourceModuleCount = related.filter(mod => mod.packaging !== 'pom').length
+    const parallel = moduleSyncMode === 'parallel' && useReactor && agg.moduleArgs.length > 1 && sourceModuleCount > 1
+    // Required parent POMs must be available before Maven reads the reactor's models.
+    const individualModules = !useReactor ? related : related.filter(mod =>
+      nestedReactor ? mod.packaging === 'pom' : mod.directory === agg.directory)
     const steps = individualModules.map(mod => ({
       cwd: mod.directory,
-      label: useReactor && mod.packaging === 'pom' ? '安装父 POM' : (mod.artifactId || mod.name),
+      label: useReactor && mod.directory === agg.directory && mod.packaging === 'pom'
+        ? '安装父 POM' : (mod.artifactId || mod.name),
       argv: buildMavenArguments({
         mavenBin,
         goals: ['install', '-DskipTests'],
@@ -850,15 +855,18 @@ export function createRunner({
       }),
     }))
     if (useReactor) {
+      const extraArgs = ['-pl', agg.moduleArgs.join(',')]
+      if (parallel) extraArgs.push('-T', '2')
       steps.push({
         cwd: agg.directory,
-        label: agg.moduleArgs.length > 1 ? `编译 ${agg.moduleArgs.length} 个源码模块` : (agg.moduleArgs[0] || agg.name),
+        label: parallel ? `并行构建 ${sourceModuleCount} 个源码模块（2 线程）`
+          : agg.moduleArgs.length > 1 ? `编译 ${agg.moduleArgs.length} 个源码模块` : (agg.moduleArgs[0] || agg.name),
         argv: buildMavenArguments({
           mavenBin,
           goals: ['install', '-DskipTests'],
           settings,
           updateSnapshots,
-          extraArgs: ['-pl', agg.moduleArgs.join(',')],
+          extraArgs,
         }),
       })
     }
@@ -1290,6 +1298,7 @@ export function createRunner({
       autoDebugPort = false,
       debugSuspend = true,
       syncModules = true,
+      moduleSyncMode = 'reactor',
       updateSnapshots = false,
       onUpdateSnapshotsApplied,
       jrebel = false,
@@ -1367,6 +1376,7 @@ export function createRunner({
       effectiveProfile,
       mainClass: resolvedMainClass,
       syncModules: syncModules !== false,
+      moduleSyncMode,
       jrebel: Boolean(isF9 && jrebel),
       gradleLauncher: f10Launcher,
       toolchainOverrides: isF9 ? { javaHome, mavenBin, mavenSettings, jrebelJar } : (gradleLauncher ? { gradleLauncher } : null),
@@ -1413,7 +1423,7 @@ export function createRunner({
         })
         if (run.syncModules && relatedModules.length > 0) {
           recordEvent(run, 'info', `正在${syncLabel}…`)
-          const steps = buildF9PrebuildSteps(project, toolchain, updateSnapshots)
+          const steps = buildF9PrebuildSteps(project, toolchain, updateSnapshots, run.moduleSyncMode)
           const ok = await runMavenPrebuildSteps(run, steps, preEnv, onUpdateSnapshotsApplied)
           if (!ok || run.controller.signal.aborted) return null
         }
@@ -1637,7 +1647,7 @@ export function createRunner({
 
   async function hotCompile(project, {
     mode = 'classes', gradleLauncher = '', javaHome = '', mavenBin = '', mavenSettings = '', updateSnapshots = false,
-    onUpdateSnapshotsApplied,
+    onUpdateSnapshotsApplied, moduleSyncMode,
   } = {}) {
     if (closed) throw new Error('插件正在关闭')
     const envSnap = await readEnvSnapshot()
@@ -1709,7 +1719,7 @@ export function createRunner({
         const steps = []
 
         if (isSyncMode) {
-          steps.push(...buildF9PrebuildSteps(project, toolchain, updateSnapshots))
+          steps.push(...buildF9PrebuildSteps(project, toolchain, updateSnapshots, moduleSyncMode ?? run.moduleSyncMode))
         } else if (related.length > 0) {
           if (agg && Array.isArray(agg.moduleArgs) && agg.moduleArgs.length) {
             steps.push({
@@ -1994,6 +2004,7 @@ export function createRunner({
       autoDebugPort: nextAutoDebug,
       debugSuspend: typeof overrides.debugSuspend === 'boolean' ? overrides.debugSuspend : run.debugSuspend,
       syncModules: typeof overrides.syncModules === 'boolean' ? overrides.syncModules : run.syncModules,
+      moduleSyncMode: overrides.moduleSyncMode ?? run.moduleSyncMode,
       updateSnapshots: overrides.updateSnapshots === true,
       onUpdateSnapshotsApplied: overrides.onUpdateSnapshotsApplied,
       jrebel: typeof overrides.jrebel === 'boolean' ? overrides.jrebel : run.jrebel,

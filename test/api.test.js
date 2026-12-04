@@ -281,6 +281,31 @@ test('discovers F9 via API, updates pom.xml, and accepts authorized one-time dep
   const next = (await (await call(statePath + '&logCursor=' + encodeURIComponent(first.logCursor), 'GET')).json()).runtime
   assert.deepEqual(next.logs, [])
   assert.equal(next.logKeep, full.logs.length)
+
+  const coord = name => '<groupId>com.epoint.frame</groupId><artifactId>' + name + '</artifactId><version>9.5.0-sp3</version>'
+  const modules = ['api', 'service']
+  await writeFile(join(ws, 'pom.xml'), '<project>' + coord('epoint-frame-dependency') + '<packaging>pom</packaging>'
+    + '<modules><module>api</module><module>service</module></modules></project>')
+  for (const module of modules) {
+    await mkdir(join(ws, module))
+    await writeFile(join(ws, module, 'pom.xml'), '<project><parent>' + coord('epoint-frame-dependency')
+      + '</parent><artifactId>' + module + '</artifactId></project>')
+  }
+  const appPom = join(warDir, 'pom.xml')
+  await writeFile(appPom, (await readFile(appPom, 'utf8')).replace('</project>',
+    '<dependencies>' + modules.map(module => '<dependency>' + coord(module) + '</dependency>').join('') + '</dependencies></project>'))
+  await call(statePath + '&refresh=1', 'GET')
+  const beforeParallel = commands.length
+  const parallel = await call('/api/f10-runner/action', 'POST', {
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({ session: 'web-only', action: 'sync-modules', moduleSyncMode: 'parallel', project: projectPath, javaHome, mavenBin }),
+  })
+  assert.equal((await parallel.json()).runtime.compileState.status, 'ok')
+  const parallelCommands = commands.slice(beforeParallel)
+  assert.equal(parallelCommands.length, 3)
+  assert.ok(parallelCommands[0].includes('-N'))
+  assert.deepEqual(parallelCommands[1].slice(-6), ['-pl', 'api,service', '-T', '2', 'install', '-DskipTests'])
+  assert.ok(parallelCommands[2].includes('compile') && !parallelCommands[2].includes('-T'))
 })
 
 test('folders API add/remove/restore, stop-folder, and frontend config work cleanly', async t => {

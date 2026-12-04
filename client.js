@@ -566,6 +566,7 @@ window.__ModuleLoader__.load({
       )
       return {
         syncModules: proj.syncModules !== undefined ? Boolean(proj.syncModules) : true,
+        moduleSyncMode: ['parallel', 'legacy'].includes(proj.moduleSyncMode) ? proj.moduleSyncMode : 'reactor',
         jrebel: proj.jrebel !== undefined ? Boolean(proj.jrebel) : Boolean(effectiveJrebelJar && hasAnyRebelXml),
         javaHome: proj.javaHome ?? defaults.javaHome ?? '',
         mavenBin: proj.mavenBin ?? defaults.mavenBin ?? '',
@@ -809,6 +810,7 @@ window.__ModuleLoader__.load({
       const [frontendPortInput, setFrontendPortInput] = useState('5173')
       const [customVisitInput, setCustomVisitInput] = useState('')
       const [syncModulesInput, setSyncModulesInput] = useState(true)
+      const [moduleSyncModeInput, setModuleSyncModeInput] = useState('reactor')
       const [updateSnapshotsFor, setUpdateSnapshotsFor] = useState('')
       const pendingSnapshotUpdates = useRef(new Set())
       const [jrebelInput, setJrebelInput] = useState(false)
@@ -1102,6 +1104,7 @@ window.__ModuleLoader__.load({
         if (project.framework === 'f9') {
           const f9Prefs = readF9Prefs(project.directory, project)
           setSyncModulesInput(f9Prefs.syncModules)
+          setModuleSyncModeInput(f9Prefs.moduleSyncMode)
           setJrebelInput(f9Prefs.jrebel)
           setJavaHomeInput(f9Prefs.javaHome)
           setMavenBinInput(f9Prefs.mavenBin)
@@ -2271,6 +2274,7 @@ window.__ModuleLoader__.load({
           const f9Opts = useForm
             ? {
                 syncModules: syncModulesInput,
+                moduleSyncMode: moduleSyncModeInput,
                 jrebel: jrebelInput,
                 javaHome: javaHomeInput.trim(),
                 mavenBin: mavenBinInput.trim(),
@@ -2279,6 +2283,7 @@ window.__ModuleLoader__.load({
               }
             : readF9Prefs(targetProject.directory, targetProject)
           payload.syncModules = f9Opts.syncModules
+          if (action !== 'hot-compile') payload.moduleSyncMode = f9Opts.moduleSyncMode
           payload.jrebel = f9Opts.jrebel
           if (f9Opts.javaHome) payload.javaHome = f9Opts.javaHome
           if (f9Opts.mavenBin) payload.mavenBin = f9Opts.mavenBin
@@ -3648,6 +3653,8 @@ window.__ModuleLoader__.load({
         }
         const f9Modules = project.maven?.relatedModules || []
         const f9SourceModules = f9Modules.filter(item => item.packaging !== 'pom')
+        const syncReactor = project.maven?.syncReactor || project.maven?.parentAggregator
+        const canParallelSync = isF9 && f9SourceModules.length > 1 && syncReactor?.moduleArgs?.length > 1
         const detectedTc = project.maven?.toolchain || {}
         const effectiveJavaHome = javaHomeInput.trim() || detectedTc.javaHome || ''
         const effectiveMavenBin = mavenBinInput.trim() || detectedTc.mavenBin || ''
@@ -4343,7 +4350,7 @@ window.__ModuleLoader__.load({
                 },
                 h('option', { value: '' }, project.defaultProfile ? '默认 · ' + project.defaultProfile : '工程默认配置'),
                 (project.profiles || []).map(value => h('option', { key: value, value }, value)))) : null,
-              isF9 && f9Modules.length > 0 ? h('label', { className: 'f10-toggle', title: '启动前按依赖拓扑顺序执行关联源码模块的 mvn install -DskipTests' },
+              isF9 && f9Modules.length > 0 ? h('label', { className: 'f10-toggle', title: '启动前按依赖关系构建并安装关联源码模块' },
                 h('input', {
                   type: 'checkbox',
                   checked: syncModulesInput,
@@ -4354,6 +4361,22 @@ window.__ModuleLoader__.load({
                     saveF9Prefs(project.directory, { syncModules: checked })
                   },
                 }), '启动前同步模块') : null,
+              canParallelSync ? h('div', {
+                className: 'f10-inline-field', title: '适用于启动前同步和手动同步',
+              }, h('label', { htmlFor: 'f10-module-sync-mode' }, '同步方式'),
+              h('select', {
+                id: 'f10-module-sync-mode',
+                value: moduleSyncModeInput,
+                disabled: busy || pendingSelection || appStatus === 'stopping' || Boolean(runtime?.compiling),
+                onChange: event => {
+                  const mode = event.target.value
+                  setModuleSyncModeInput(mode)
+                  saveF9Prefs(project.directory, { moduleSyncMode: mode })
+                },
+              },
+              h('option', { value: 'reactor' }, '合并构建（默认）'),
+              h('option', { value: 'parallel' }, '并行构建（2 线程）'),
+              h('option', { value: 'legacy' }, '原有方式'))) : null,
               isF9 ? h('label', { className: 'f10-toggle', title: '仅用于本次启动、重启或同步模块，重新检查缺失或可更新的 Maven 依赖' },
                 h('input', {
                   type: 'checkbox',

@@ -256,6 +256,65 @@ test('includes a workspace root parent even when it is the only F9 build prerequ
   assert.equal(isContainerWorkspace([project, siblingProject], container).isContainerRoot, true)
 })
 
+test('finds a common F9 reactor across nested aggregation branches and selects only related sources', async t => {
+  const workspace = await mkdtemp(join(tmpdir(), 'dsh-f9-nested-reactor-'))
+  t.after(() => rm(workspace, { recursive: true, force: true }))
+  const coordinate = id => '<groupId>com.epoint.demo</groupId><artifactId>' + id + '</artifactId><version>1</version>'
+  async function writePom(path, name, packaging, { parent, modules = [], dependencies = [], extra = '' } = {}) {
+    const dir = join(workspace, ...path.split('/'))
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'pom.xml'), '<project><modelVersion>4.0.0</modelVersion>'
+      + (parent ? '<parent>' + coordinate(parent) + '</parent>' : '')
+      + coordinate(name) + '<packaging>' + packaging + '</packaging>'
+      + (modules.length ? '<modules>' + modules.map(module => '<module>' + module + '</module>').join('') + '</modules>' : '')
+      + (dependencies.length ? '<dependencies>' + dependencies.map(dep => '<dependency>' + coordinate(dep) + '</dependency>').join('') + '</dependencies>' : '')
+      + extra + '</project>')
+  }
+
+  await writePom('', 'bridge-reactor', 'pom', { modules: ['common', 'components', 'web'] })
+  await writePom('common', 'ds-common', 'jar')
+  await writePom('components', 'components', 'pom', { modules: ['asset suite', 'bidcheck'] })
+  for (const [name, branch] of [['asset', 'asset suite'], ['bidcheck', 'bidcheck']]) {
+    const dir = 'components/' + branch
+    const parent = name + '-parent'
+    await writePom(dir, parent, 'pom', { modules: ['api', 'service', 'other'] })
+    await writePom(dir + '/api', name + '-api', 'jar', { parent, dependencies: ['ds-common'] })
+    await writePom(dir + '/service', name + '-service', 'jar', { parent, dependencies: [name + '-api'] })
+    await writePom(dir + '/other', name + '-other', 'jar', { parent })
+  }
+  await writePom('web', 'bridge-web', 'war', {
+    dependencies: ['asset-service', 'bidcheck-service'],
+    extra: '<build><plugins><plugin><artifactId>tomcat7-maven-plugin</artifactId></plugin></plugins></build>',
+  })
+
+  const options = { envContext: { effective: { f9: {} } } }
+  const [app] = await discoverProjects(workspace, options)
+  assert.equal(app.maven.parentAggregator, null)
+  assert.deepEqual(app.maven.syncReactor, {
+    directory: await fs.realpath(workspace),
+    moduleArgs: [
+      'common', 'components/asset suite/api', 'components/asset suite/service',
+      'components/bidcheck/api', 'components/bidcheck/service',
+    ],
+  })
+  const [direct] = await discoverProjects(join(workspace, 'web'), options)
+  assert.deepEqual(direct.maven.syncReactor, app.maven.syncReactor)
+
+  await writePom('components/asset suite', 'asset-parent', 'pom', {
+    modules: ['api', 'service', 'other'], dependencies: ['ds-common'],
+  })
+  const [withParentDependency] = await discoverProjects(workspace, options)
+  assert.equal(withParentDependency.maven.syncReactor, undefined)
+  assert.ok(withParentDependency.maven.relatedModules.findIndex(module => module.name === 'ds-common')
+    < withParentDependency.maven.relatedModules.findIndex(module => module.name === 'asset-parent'))
+
+  await writePom('components/asset suite', 'asset-parent', 'pom', { modules: ['api', 'service', 'other'] })
+  await writePom('components', 'components', 'pom', { modules: ['asset suite'] })
+  const [withoutCommonReactor] = await discoverProjects(workspace, options)
+  assert.equal(withoutCommonReactor.maven.syncReactor, undefined)
+  assert.ok(withoutCommonReactor.maven.relatedModules.some(module => module.name === 'bidcheck-service'))
+})
+
 test('discovers F9 WARs using the parent POM in the configured local Maven repository', async t => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-f9-parent-repo-'))
   t.after(() => rm(root, { recursive: true, force: true }))

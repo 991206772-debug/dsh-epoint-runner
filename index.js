@@ -642,6 +642,7 @@ export function apply(ctx, options = {}) {
 
     if (process.platform !== 'win32') return json({ error: '当前启动脚本适用于 Windows' }, 400)
     const project = (await inspectProjectWithEnv(found.project.directory, { workspaceRoot: found.project.workspaceRoot })) ?? found.project
+    const moduleSyncMode = ['reactor', 'parallel', 'legacy'].includes(body.moduleSyncMode) ? body.moduleSyncMode : undefined
     const updateSnapshots = body.updateSnapshots === true
     let updateSnapshotsApplied = false
     const onUpdateSnapshotsApplied = () => { updateSnapshotsApplied = true }
@@ -683,6 +684,7 @@ export function apply(ctx, options = {}) {
         autoDebugPort: Boolean(body.autoDebugPort),
         debugSuspend: wantSuspend,
         syncModules: body.syncModules,
+        moduleSyncMode,
         updateSnapshots,
         onUpdateSnapshotsApplied,
         jrebel: Boolean(body.jrebel),
@@ -703,6 +705,7 @@ export function apply(ctx, options = {}) {
       if (typeof body.autoDebugPort === 'boolean') overrides.autoDebugPort = body.autoDebugPort
       if (typeof body.jrebel === 'boolean') overrides.jrebel = body.jrebel
       if (typeof body.syncModules === 'boolean') overrides.syncModules = body.syncModules
+      if (moduleSyncMode) overrides.moduleSyncMode = moduleSyncMode
       if (updateSnapshots) {
         overrides.updateSnapshots = true
         overrides.onUpdateSnapshotsApplied = onUpdateSnapshotsApplied
@@ -723,6 +726,7 @@ export function apply(ctx, options = {}) {
     } else if (body.action === 'sync-modules') {
       await runner.hotCompile(project, {
         mode: 'sync',
+        moduleSyncMode,
         javaHome: body.javaHome,
         mavenBin: body.mavenBin,
         mavenSettings: body.mavenSettings,

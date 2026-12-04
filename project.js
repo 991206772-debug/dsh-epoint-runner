@@ -1279,7 +1279,43 @@ function pickClosestMavenNode(byCoord, coord, targetDir) {
   return best
 }
 
+function findSyncReactor(orderedModules, aggregatorsByModule) {
+  const firstSource = orderedModules.findIndex(mod => mod.packaging !== 'pom')
+  if (firstSource < 0 || orderedModules.length - firstSource < 2) return undefined
+  const sources = orderedModules.slice(firstSource)
+  // The merged build installs POMs first. Preserve the previous order if a POM needs a source artifact.
+  if (sources.some(mod => mod.packaging === 'pom')) return undefined
+  const ancestors = sources.map(({ directory }) => {
+    const queue = [directory]
+    const found = new Set()
+    for (const dir of queue) {
+      for (const agg of aggregatorsByModule.get(dir) || []) {
+        if (agg.directory === directory || found.has(agg)) continue
+        found.add(agg)
+        queue.push(agg.directory)
+      }
+    }
+    return found
+  })
+  for (const agg of ancestors[0]) {
+    if (!ancestors.every(parents => parents.has(agg))) continue
+    const moduleArgs = sources.map(mod => relative(agg.directory, mod.directory).split(sep).join('/'))
+    if (moduleArgs.every(arg => arg && !isAbsolute(arg) && !arg.includes(','))) {
+      return { directory: agg.directory, moduleArgs }
+    }
+  }
+  return undefined
+}
+
 function attachMavenTopology(f9Projects, { byCoord, aggregators }) {
+  const aggregatorsByModule = new Map()
+  for (const agg of aggregators) {
+    for (const directory of agg.moduleArgByDir.keys()) {
+      if (!aggregatorsByModule.has(directory)) aggregatorsByModule.set(directory, [])
+      aggregatorsByModule.get(directory).push(agg)
+    }
+  }
+
   for (const war of f9Projects) {
     if (war.framework !== 'f9') continue
     const warCoord = war.maven.groupId && war.maven.artifactId ? `${war.maven.groupId}:${war.maven.artifactId}` : ''
@@ -1348,7 +1384,8 @@ function attachMavenTopology(f9Projects, { byCoord, aggregators }) {
         }
       }
     }
-    if (orderedCoords.length < moduleNodes.length) {
+    const hasDependencyCycle = orderedCoords.length < moduleNodes.length
+    if (hasDependencyCycle) {
       const seen = new Set(orderedCoords)
       for (const mod of moduleNodes.slice().sort((a, b) => a.artifactId.localeCompare(b.artifactId))) {
         if (!seen.has(mod.coord)) orderedCoords.push(mod.coord)
@@ -1370,6 +1407,10 @@ function attachMavenTopology(f9Projects, { byCoord, aggregators }) {
     }
 
     war.maven.parentAggregator = parentAggregator
+    if (!parentAggregator && !hasDependencyCycle) {
+      const syncReactor = findSyncReactor(orderedModules, aggregatorsByModule)
+      if (syncReactor) war.maven.syncReactor = syncReactor
+    }
     war.maven.relatedModules = orderedModules.map(mod => ({
       name: mod.artifactId,
       groupId: mod.groupId,
