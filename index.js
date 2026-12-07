@@ -644,8 +644,7 @@ export function apply(ctx, options = {}) {
     const project = (await inspectProjectWithEnv(found.project.directory, { workspaceRoot: found.project.workspaceRoot })) ?? found.project
     const moduleSyncMode = ['reactor', 'parallel', 'legacy'].includes(body.moduleSyncMode) ? body.moduleSyncMode : undefined
     const updateSnapshots = body.updateSnapshots === true
-    let updateSnapshotsApplied = false
-    const onUpdateSnapshotsApplied = () => { updateSnapshotsApplied = true }
+    const mavenBuild = body.action === 'sync-modules' || body.action === 'clean-modules'
 
     if (isFirstClassFrontend) {
       if (body.action === 'start') {
@@ -686,7 +685,6 @@ export function apply(ctx, options = {}) {
         syncModules: body.syncModules,
         moduleSyncMode,
         updateSnapshots,
-        onUpdateSnapshotsApplied,
         jrebel: Boolean(body.jrebel),
         gradleLauncher: body.gradleLauncher,
         javaHome: body.javaHome,
@@ -707,10 +705,7 @@ export function apply(ctx, options = {}) {
       if (typeof body.jrebel === 'boolean') overrides.jrebel = body.jrebel
       if (typeof body.syncModules === 'boolean') overrides.syncModules = body.syncModules
       if (moduleSyncMode) overrides.moduleSyncMode = moduleSyncMode
-      if (updateSnapshots) {
-        overrides.updateSnapshots = true
-        overrides.onUpdateSnapshotsApplied = onUpdateSnapshotsApplied
-      }
+      if (updateSnapshots) overrides.updateSnapshots = true
       for (const key of ['gradleLauncher', 'javaHome', 'mavenBin', 'mavenSettings', 'jrebelJar']) {
         if (typeof body[key] === 'string' && body[key]) overrides[key] = body[key]
       }
@@ -727,15 +722,21 @@ export function apply(ctx, options = {}) {
         mavenBin: body.mavenBin,
         mavenSettings: body.mavenSettings,
       })
-    } else if (body.action === 'sync-modules') {
+    } else if (mavenBuild) {
+      if (body.profile !== undefined && typeof body.profile !== 'string') return json({ error: '依赖配置无效' }, 400)
+      if (body.action === 'clean-modules' && body.expectedModules !== undefined
+        && (!Array.isArray(body.expectedModules) || body.expectedModules.some(directory => typeof directory !== 'string'))) {
+        return json({ error: '清理范围无效' }, 400)
+      }
       await runner.hotCompile(project, {
-        mode: 'sync',
+        mode: body.action === 'clean-modules' ? 'clean' : 'sync',
+        profile: body.profile,
+        expectedModules: body.expectedModules,
         moduleSyncMode,
         javaHome: body.javaHome,
         mavenBin: body.mavenBin,
         mavenSettings: body.mavenSettings,
         updateSnapshots,
-        onUpdateSnapshotsApplied,
       })
     } else if (body.action === 'hot-deploy-jar') {
       await runner.hotCompile(project, { mode: 'jar', gradleLauncher: body.gradleLauncher })
@@ -746,10 +747,15 @@ export function apply(ctx, options = {}) {
     const latestProject = body.action === 'install'
       ? ((await inspectProjectWithEnv(project.directory, { workspaceRoot: found.project.workspaceRoot })) ?? project)
       : project
+    const runtime = runner.status(latestProject.directory, true)
+    // Keep the older response field for callers; the panel uses the runtime and build results.
+    const updateSnapshotsApplied = target === 'backend' && project.framework === 'f9'
+      && (mavenBuild ? runtime.compileState?.status === 'ok'
+        : ['start', 'debug', 'restart'].includes(body.action) && runtime.active)
     return json({
       project: body.action === 'install' ? latestProject : undefined,
       updateSnapshotsApplied: updateSnapshots ? updateSnapshotsApplied : undefined,
-      runtime: runner.status(latestProject.directory, true),
+      runtime,
       frontendRuntime: !isFirstClassFrontend && latestProject.frontend
         ? runner.statusFrontend(latestProject.directory, true) : null,
     })

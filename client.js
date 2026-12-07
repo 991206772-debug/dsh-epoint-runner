@@ -176,6 +176,26 @@ window.__ModuleLoader__.load({
       '.f10-btn--danger{color:var(--f10-bad)}',
       '.f10-btn--danger:hover:not(:disabled){border-color:var(--f10-bad);background:color-mix(in srgb,var(--f10-bad) 12%,transparent)}',
       '.f10-btn--sm{min-height:25px;padding:2px 8px;font-size:11.5px}',
+      '.f10-maven-actions{position:relative}',
+      '.f10-maven-actions>.f10-btn[aria-expanded=true]{border-color:var(--f10-accent);background:var(--f10-accent-soft)}',
+      '.f10-maven-menu{position:absolute;inset:calc(100% + 4px) 0 auto auto;z-index:12;min-width:280px;max-width:min(340px,calc(100vw - 24px));padding:6px;border:1px solid var(--f10-line-strong);border-radius:8px;background:var(--f10-raised);box-shadow:var(--f10-shadow-lg);display:flex;flex-direction:column;gap:4px}',
+      '.f10-maven-menu--left{inset:calc(100% + 4px) auto auto 0}',
+      '.f10-maven-sep{height:1px;background:var(--f10-line);margin:2px 2px}',
+      '.f10-maven-menu button{width:100%;padding:8px 10px;text-align:left;border:1px solid var(--f10-line);border-radius:6px;background:var(--f10-surface);color:var(--f10-ink);font:inherit;display:flex;align-items:center;gap:9px;cursor:pointer;transition:border-color .15s,background .15s}',
+      '.f10-maven-menu button:not([aria-disabled=true]):hover,.f10-maven-menu button:not([aria-disabled=true]):focus-visible{border-color:var(--f10-accent);background:color-mix(in srgb,var(--f10-accent) 14%,var(--f10-surface))}',
+      '.f10-maven-menu button:not([aria-disabled=true]):hover .f10-maven-item-icon,.f10-maven-menu button:not([aria-disabled=true]):focus-visible .f10-maven-item-icon{color:var(--f10-accent);border-color:color-mix(in srgb,var(--f10-accent) 42%,transparent);background:var(--f10-accent-soft)}',
+      '.f10-maven-menu button:not([aria-disabled=true]):hover .f10-maven-item-arrow,.f10-maven-menu button:not([aria-disabled=true]):focus-visible .f10-maven-item-arrow{color:var(--f10-accent)}',
+      '.f10-maven-menu button[aria-disabled=true]{opacity:.62;cursor:not-allowed;color:var(--f10-faint)}',
+      '.f10-maven-item-icon{width:28px;height:28px;border-radius:6px;border:1px solid var(--f10-line);background:var(--f10-raised);color:var(--f10-faint);display:grid;place-items:center;flex:none;transition:color .15s,border-color .15s,background .15s}',
+      '.f10-maven-item-body{flex:1 1 auto;min-width:0;display:flex;flex-direction:column;gap:2px}',
+      '.f10-maven-item-title{font-size:12.5px;font-weight:700;color:var(--f10-ink);line-height:1.3}',
+      '.f10-maven-menu button[aria-disabled=true] .f10-maven-item-title{color:var(--f10-faint)}',
+      '.f10-maven-item-desc{font-size:11px;color:var(--f10-faint);line-height:1.35;white-space:normal}',
+      '.f10-maven-item-arrow{font-size:16px;line-height:1;color:var(--f10-faint);flex:none;font-weight:600;transition:color .15s}',
+      '.f10-maven-item-badge{flex:none;padding:2px 6px;border-radius:4px;border:1px solid var(--f10-line);background:var(--f10-raised);color:var(--f10-faint);font-size:10.5px;font-weight:600;white-space:nowrap}',
+      '.f10-maven-targets{margin:0;padding-inline-start:20px;display:flex;flex-direction:column;gap:6px;overflow-wrap:anywhere}',
+      '.f10-maven-target-action{color:var(--f10-faint);font-size:12px}',
+      '.f10-maven-cmd{font:11px Consolas,monospace;color:var(--f10-faint);background:var(--f10-raised);border:1px solid var(--f10-line);border-radius:4px;padding:1px 5px}',
       '.f10-subbar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:12px}',
       '.f10-inline-field{display:inline-flex;align-items:center;gap:6px}',
       '.f10-inline-field label{font-size:11.5px;color:var(--f10-faint);white-space:nowrap}',
@@ -845,8 +865,13 @@ window.__ModuleLoader__.load({
       const [customVisitInput, setCustomVisitInput] = useState('')
       const [syncModulesInput, setSyncModulesInput] = useState(true)
       const [moduleSyncModeInput, setModuleSyncModeInput] = useState('reactor')
-      const [updateSnapshotsFor, setUpdateSnapshotsFor] = useState('')
-      const pendingSnapshotUpdates = useRef(new Set())
+      const [mavenMenuFor, setMavenMenuFor] = useState('')
+      const [mavenMenuAlignLeft, setMavenMenuAlignLeft] = useState(false)
+      const mavenActionsRef = useRef(null)
+      const mavenButtonRef = useRef(null)
+      const [cleanDialog, setCleanDialog] = useState(null)
+      const [pendingF9BuildModes, setPendingF9BuildModes] = useState({})
+      const pendingF9BuildRef = useRef(new Set())
       const [jrebelInput, setJrebelInput] = useState(false)
       const [javaHomeInput, setJavaHomeInput] = useState('')
       const [mavenBinInput, setMavenBinInput] = useState('')
@@ -1072,6 +1097,34 @@ window.__ModuleLoader__.load({
         : null
       const appStatus = runtime?.status || 'idle'
       const appActive = Boolean(runtime?.active)
+      const mavenProfile = appActive ? (runtime?.selectedProfile ?? runtime?.profile ?? '') : profile
+      const profileTopologies = project?.maven?.profileTopologies
+      const mavenTopology = profileTopologies && Object.hasOwn(profileTopologies, mavenProfile)
+        ? profileTopologies[mavenProfile] : project?.maven
+      const f9Modules = mavenTopology?.relatedModules || []
+      const pendingF9BuildMode = project?.framework === 'f9' ? (pendingF9BuildModes[project.directory] || '') : ''
+      const f9BuildMode = pendingF9BuildMode || (project?.framework === 'f9' && runtime?.compiling ? (runtime?.compileState?.mode || 'sync') : '')
+      const f9Building = Boolean(f9BuildMode)
+
+      useEffect(() => {
+        if (!mavenMenuFor || mavenMenuFor !== project?.directory) return
+        mavenActionsRef.current?.querySelector('[role="menuitem"]')?.focus()
+        const outside = event => {
+          if (!mavenActionsRef.current?.contains(event.target)) setMavenMenuFor('')
+        }
+        const escape = event => {
+          if (event.key !== 'Escape') return
+          event.preventDefault()
+          setMavenMenuFor('')
+          mavenButtonRef.current?.focus()
+        }
+        window.addEventListener?.('pointerdown', outside)
+        window.addEventListener?.('keydown', escape)
+        return () => {
+          window.removeEventListener?.('pointerdown', outside)
+          window.removeEventListener?.('keydown', escape)
+        }
+      }, [mavenMenuFor, project?.directory])
       const isFeProject = project?.framework === 'frontend'
       const serverDebugSummary = !restoredView && project?.directory === data?.selected ? data?.debugSummary : null
       const effectiveDebugSummary = debugState
@@ -1509,9 +1562,10 @@ window.__ModuleLoader__.load({
           setConfigDraft(JSON.parse(JSON.stringify(cfg)))
           setConfigDirty(false)
           if (force && targetProject.framework === 'f9') {
-            const savedMemory = readF9Prefs(targetProject.directory).jvmMemoryOptions
+            const saved = readF9Prefs(targetProject.directory)
+            setModuleSyncModeInput(saved.moduleSyncMode)
             setJvmMemoryForm(current => current.directory === targetProject.directory
-              ? { ...readF9MemoryForm(savedMemory), directory: targetProject.directory } : current)
+              ? { ...readF9MemoryForm(saved.jvmMemoryOptions), directory: targetProject.directory } : current)
           }
           setDbCheckState(null)
           const sibFe = findSiblingFrontendWithVar(targetProject)
@@ -2254,6 +2308,8 @@ window.__ModuleLoader__.load({
 
       function selectFolderView(folderObj) {
         if (!folderObj) return
+        setMavenMenuFor('')
+        setCleanDialog(null)
         setSelectedFolder(folderObj.path)
         setViewMode('folder')
         if (!folderObj.apps.some(a => a.directory === selected)) {
@@ -2265,6 +2321,8 @@ window.__ModuleLoader__.load({
 
       function selectApp(appObj, targetTab = null) {
         if (!appObj) return
+        setMavenMenuFor('')
+        setCleanDialog(null)
         setSelected(appObj.directory)
         setSelectedFolder(appObj.groupPath || activeFolderObj?.path || '')
         setViewMode('app')
@@ -2290,7 +2348,6 @@ window.__ModuleLoader__.load({
           workspace,
           project: targetProject.directory,
         }
-        let refreshRequested = false
         if (target === 'backend' && (action === 'start' || action === 'debug')) {
           payload.profile = opts.profile ?? (useForm ? profile : '')
           const dbgPref = resolveProjectDebugPref(targetProject.directory, globalDefaultDebugPort)
@@ -2320,12 +2377,11 @@ window.__ModuleLoader__.load({
           if (typeof opts.autoDebugPort === 'boolean') payload.autoDebugPort = opts.autoDebugPort
         }
         if (target === 'backend' && targetProject.framework === 'f9'
-          && (action === 'start' || action === 'debug' || action === 'restart' || action === 'hot-compile' || action === 'sync-modules')) {
+          && ['start', 'debug', 'restart', 'hot-compile', 'sync-modules', 'clean-modules'].includes(action)) {
           const savedF9Prefs = readF9Prefs(targetProject.directory, targetProject)
           const f9Opts = useForm
             ? {
                 syncModules: syncModulesInput,
-                moduleSyncMode: moduleSyncModeInput,
                 jrebel: jrebelInput,
                 javaHome: javaHomeInput.trim(),
                 mavenBin: mavenBinInput.trim(),
@@ -2334,7 +2390,7 @@ window.__ModuleLoader__.load({
               }
             : savedF9Prefs
           payload.syncModules = f9Opts.syncModules
-          if (action !== 'hot-compile') payload.moduleSyncMode = f9Opts.moduleSyncMode
+          if (action !== 'hot-compile') payload.moduleSyncMode = savedF9Prefs.moduleSyncMode
           payload.jrebel = f9Opts.jrebel
           if (f9Opts.javaHome) payload.javaHome = f9Opts.javaHome
           if (f9Opts.mavenBin) payload.mavenBin = f9Opts.mavenBin
@@ -2343,14 +2399,9 @@ window.__ModuleLoader__.load({
           if (action === 'start' || action === 'debug' || action === 'restart') {
             payload.jvmMemoryOptions = savedF9Prefs.jvmMemoryOptions
           }
-          if (action !== 'hot-compile' && updateSnapshotsFor === targetProject.directory) {
-            if (pendingSnapshotUpdates.current.has(targetProject.directory)) {
-              return { payload: null, refreshRequested: false, locked: true }
-            }
-            pendingSnapshotUpdates.current.add(targetProject.directory)
-            refreshRequested = true
-            payload.updateSnapshots = true
-          }
+          if (action === 'sync-modules' || action === 'clean-modules') payload.profile = opts.profile ?? (useForm ? mavenProfile : '')
+          if (action === 'clean-modules') payload.expectedModules = opts.expectedModules
+          if (opts.updateSnapshots === true && action !== 'hot-compile') payload.updateSnapshots = true
         }
         if (target === 'frontend' && (action === 'start' || action === 'restart')) {
           const fePortVal = useForm
@@ -2361,7 +2412,7 @@ window.__ModuleLoader__.load({
             if (useForm) saveProjectPref(targetProject.directory, { frontendPort: Number(fePortVal) })
           }
         }
-        return { payload, refreshRequested, locked: false }
+        return { payload }
       }
 
       async function act(action, opts = {}) {
@@ -2371,8 +2422,13 @@ window.__ModuleLoader__.load({
         const isBackgroundAction = action === 'hot-compile'
           || action === 'hot-deploy-jar'
           || action === 'sync-modules'
+          || action === 'clean-modules'
           || (target === 'frontend' && action === 'install')
         if (!targetProject || (!isBackgroundAction && busy) || (!opts.project && pendingSelection)) return
+        const targetRuntime = targetProject.directory === project?.directory ? runtime : targetProject.runtime
+        const targetF9Building = Boolean(targetRuntime?.compiling || pendingF9BuildRef.current.has(targetProject.directory))
+        if (target === 'backend' && targetProject.framework === 'f9' && targetF9Building
+          && ['start', 'debug', 'restart', 'hot-compile', 'sync-modules', 'clean-modules'].includes(action)) return
         if (opts.openLogs) {
           if (targetProject.directory !== selected) {
             selectApp(targetProject, 'logs')
@@ -2382,21 +2438,22 @@ window.__ModuleLoader__.load({
             setMobileListOpen(false)
           }
         }
+        const trackF9Build = target === 'backend' && targetProject.framework === 'f9'
+          && (action === 'sync-modules' || action === 'clean-modules')
+        if (trackF9Build) {
+          const modeLabel = action === 'clean-modules' ? 'clean' : 'sync'
+          pendingF9BuildRef.current.add(targetProject.directory)
+          setPendingF9BuildModes(prev => ({ ...prev, [targetProject.directory]: modeLabel }))
+        }
         if (!isBackgroundAction) setBusy(true)
         setActionError('')
-        let refreshRequested = false
         try {
-          const built = buildStartActionPayload(action, targetProject, target, opts)
-          if (built.locked) return
-          refreshRequested = built.refreshRequested
+          const { payload } = buildStartActionPayload(action, targetProject, target, opts)
           const result = await json('/action', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
-            body: JSON.stringify(built.payload),
+            body: JSON.stringify(payload),
           })
-          if (refreshRequested && result.updateSnapshotsApplied === true) {
-            setUpdateSnapshotsFor(current => current === targetProject.directory ? '' : current)
-          }
           pollLogs.current = {}
           setData(previous => {
             if (!previous) return previous
@@ -2421,7 +2478,15 @@ window.__ModuleLoader__.load({
         } catch (error) {
           setActionError(error.message)
         } finally {
-          if (refreshRequested) pendingSnapshotUpdates.current.delete(targetProject.directory)
+          if (trackF9Build) {
+            pendingF9BuildRef.current.delete(targetProject.directory)
+            setPendingF9BuildModes(prev => {
+              if (!Object.hasOwn(prev, targetProject.directory)) return prev
+              const next = { ...prev }
+              delete next[targetProject.directory]
+              return next
+            })
+          }
           if (!isBackgroundAction) setBusy(false)
         }
       }
@@ -2907,6 +2972,7 @@ window.__ModuleLoader__.load({
           if (isF9) {
             saveF9Prefs(project.directory, {
               syncModules: syncModulesInput, javaHome: javaHomeInput.trim(),
+              moduleSyncMode: moduleSyncModeInput,
               mavenBin: mavenBinInput.trim(), mavenSettings: mavenSettingsInput.trim(),
               jrebelJar: jrebelJarInput.trim(), jvmMemoryOptions,
             }, false)
@@ -3660,13 +3726,13 @@ window.__ModuleLoader__.load({
                     !isAct ? h('button', {
                       type: 'button',
                       className: 'f10-btn f10-btn--sm' + (needDeps ? '' : ' f10-btn--primary'),
-                      disabled: busy || installing,
+                      disabled: busy || installing || (app.framework === 'f9' && Boolean(rt.compiling || pendingF9BuildModes[app.directory])),
                       onClick: () => { void act('start', { project: app, profile: '' }) },
                     }, icon('play'), '启动') : null,
                     isAct ? h('button', {
                       type: 'button',
                       className: 'f10-btn f10-btn--sm',
-                      disabled: busy || rt.status === 'stopping',
+                      disabled: busy || rt.status === 'stopping' || (app.framework === 'f9' && Boolean(rt.compiling || pendingF9BuildModes[app.directory])),
                       onClick: () => { void act('restart', { project: app }) },
                     }, icon('restart'), '重启') : null,
                     isAct ? h('button', {
@@ -3735,10 +3801,9 @@ window.__ModuleLoader__.load({
         } else if (isF9 && jrebelInput) {
           jrebelLabel = jrebelNeedsRestart ? 'JRebel · 重启后启用' : 'JRebel · 下次启动启用'
         }
-        const f9Modules = project.maven?.relatedModules || []
         const f9SourceModules = f9Modules.filter(item => item.packaging !== 'pom')
-        const syncReactor = project.maven?.syncReactor || project.maven?.parentAggregator
-        const canParallelSync = isF9 && f9SourceModules.length > 1 && syncReactor?.moduleArgs?.length > 1
+        const mavenMenuOpen = mavenMenuFor === project.directory
+        const mavenActionsDisabled = busy || pendingSelection || f9Building || appStatus === 'stopping'
         const detectedTc = project.maven?.toolchain || {}
         const effectiveJavaHome = javaHomeInput.trim() || detectedTc.javaHome || ''
         const effectiveMavenBin = mavenBinInput.trim() || detectedTc.mavenBin || ''
@@ -3751,17 +3816,101 @@ window.__ModuleLoader__.load({
         const needFrontendInstall = isFe && (!project.web?.depsInstalled || runtime?.missingDeps)
         const frontendInstalling = Boolean(runtime?.installing)
 
-        const displayedProfile = appActive ? (runtime?.profile || '') : profile
+        const displayedProfile = isF9 ? mavenProfile : (appActive ? (runtime?.profile || '') : profile)
         const btn = (label, action, disabled, className, glyph, title = '') => h('button', {
           type: 'button',
           title: title || undefined,
           className: 'f10-btn' + (className ? ' ' + className : ''),
-          disabled: busy || pendingSelection || disabled,
+          disabled: busy || pendingSelection || disabled || (f9Building && ['start', 'restart', 'sync-modules'].includes(action)),
           onClick: event => {
             event.stopPropagation()
             void act(action, { openLogs: action !== 'clear-logs' && action !== 'stop' })
           },
         }, icon(glyph), h('span', null, label))
+
+        function renderMavenMenu() {
+          const item = (glyph, label, desc, execute, { disabled = false, badge = '', title = '' } = {}) => {
+            const isDisabled = disabled || mavenActionsDisabled
+            return h('button', {
+              type: 'button', role: 'menuitem', tabIndex: -1,
+              'aria-disabled': isDisabled, title: title || undefined,
+              onClick: () => {
+                if (isDisabled) return
+                setMavenMenuFor('')
+                mavenButtonRef.current?.focus()
+                execute()
+              },
+            },
+            h('span', { className: 'f10-maven-item-icon', 'aria-hidden': true }, icon(glyph)),
+            h('span', { className: 'f10-maven-item-body' },
+              h('span', { className: 'f10-maven-item-title' }, label),
+              h('span', { className: 'f10-maven-item-desc' }, desc)),
+            isDisabled && badge
+              ? h('span', { className: 'f10-maven-item-badge' }, badge)
+              : h('span', { className: 'f10-maven-item-arrow', 'aria-hidden': true }, '›'))
+          }
+          const refresh = action => () => void act(action, { updateSnapshots: true, openLogs: true })
+          const openMavenMenu = () => {
+            const btnRect = mavenButtonRef.current?.getBoundingClientRect?.()
+            const mainRect = mavenButtonRef.current?.closest?.('.f10-main')?.getBoundingClientRect?.()
+            const leftSpace = btnRect ? (btnRect.right - (mainRect ? mainRect.left : 0)) : 320
+            setMavenMenuAlignLeft(leftSpace < 300)
+            setMavenMenuFor(project.directory)
+          }
+          return h('div', {
+            className: 'f10-maven-actions', ref: mavenActionsRef,
+            onBlur: event => {
+              if (!event.currentTarget.contains(event.relatedTarget)) setMavenMenuFor('')
+            },
+          },
+          h('button', {
+            type: 'button', className: 'f10-btn', ref: mavenButtonRef, disabled: mavenActionsDisabled,
+            title: '依赖刷新与清理重编操作',
+            'aria-haspopup': 'menu', 'aria-expanded': mavenMenuOpen, 'aria-controls': mavenMenuOpen ? 'f10-maven-menu' : undefined,
+            onClick: () => {
+              if (mavenMenuOpen) setMavenMenuFor('')
+              else openMavenMenu()
+            },
+            onKeyDown: event => {
+              if (event.key !== 'ArrowDown') return
+              event.preventDefault()
+              if (mavenMenuOpen) mavenActionsRef.current?.querySelector('[role="menuitem"]')?.focus()
+              else openMavenMenu()
+            },
+          }, icon('pkg'), h('span', null, f9BuildMode === 'clean' ? '重建中…' : '依赖与重建 ▾')),
+          mavenMenuOpen ? h('div', {
+            id: 'f10-maven-menu', role: 'menu', 'aria-label': '依赖与重建操作',
+            className: 'f10-maven-menu' + (mavenMenuAlignLeft ? ' f10-maven-menu--left' : ''),
+            onKeyDown: event => {
+              if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
+              event.preventDefault()
+              const items = Array.from(event.currentTarget.querySelectorAll('[role="menuitem"]'))
+              const index = items.indexOf(event.target)
+              const next = event.key === 'Home' ? 0 : event.key === 'End' ? items.length - 1
+                : (index + (event.key === 'ArrowDown' ? 1 : -1) + items.length) % items.length
+              items[next]?.focus()
+            },
+          },
+          item('trash', '清理缓存并重编…', '清旧编译缓存（不删源码），切分支或报错时用', () => setCleanDialog({
+            directory: project.directory, name: project.name, modules: f9Modules,
+            profile: mavenProfile, profileLabel: mavenProfile || project.defaultProfile, updateSnapshots: false,
+          }), {
+            disabled: appActive,
+            badge: appActive ? '需先停止服务' : '',
+            title: appActive ? '需先停止服务，才能清理缓存并重编' : '清理旧的编译缓存（target 目录）并重新编译，不会删除源码',
+          }),
+          h('div', { className: 'f10-maven-sep', role: 'separator' }),
+          f9Modules.length ? item('download', '拉取最新依赖并同步模块', '强制联网检查远程新包，再同步关联模块', refresh('sync-modules'), {
+            title: '强制向远端仓库检查更新（Maven -U）并同步关联模块',
+          }) : null,
+          item(
+            appActive ? 'restart' : 'play',
+            appActive ? '拉取最新依赖并重启' : '拉取最新依赖并启动',
+            appActive ? '强制联网检查远程新包后再重启服务' : '强制联网检查远程新包后再启动服务',
+            refresh(appActive ? 'restart' : 'start'),
+            { title: appActive ? '强制向远端仓库检查更新（Maven -U）后重启' : '强制向远端仓库检查更新（Maven -U）后启动' },
+          )) : null)
+        }
 
         const fallbackConfigFiles = isFe
           ? [{ id: project.web?.viteConfigFile || 'package.json', label: '前端配置', sensitive: false }]
@@ -3900,7 +4049,7 @@ window.__ModuleLoader__.load({
                 !appActive ? h('button', {
                   type: 'button',
                   className: 'f10-btn f10-btn--sm f10-btn--primary',
-                  disabled: busy || pendingSelection || Boolean(runtime?.installing),
+                  disabled: busy || pendingSelection || Boolean(runtime?.installing) || f9Building,
                   title: '以开启 JDWP 调试端口的方式启动后端服务',
                   onClick: () => {
                     const dbgPref = resolveProjectDebugPref(project.directory, globalDefaultDebugPort)
@@ -3914,7 +4063,7 @@ window.__ModuleLoader__.load({
                 appActive && !runtime?.debug ? h('button', {
                   type: 'button',
                   className: 'f10-btn f10-btn--sm f10-btn--primary',
-                  disabled: busy || appStatus === 'stopping',
+                  disabled: busy || appStatus === 'stopping' || f9Building,
                   onClick: () => {
                     const dbgPref = resolveProjectDebugPref(project.directory, globalDefaultDebugPort)
                     const portVal = Number(debugPortInput) || dbgPref.preferredPort
@@ -4349,7 +4498,7 @@ window.__ModuleLoader__.load({
                 !isFe ? h('button', {
                   type: 'button',
                   className: 'f10-btn' + (effectiveDebugSummary?.paused ? ' f10-btn--primary' : ''),
-                  disabled: busy || pendingSelection || Boolean(runtime?.installing) || appStatus === 'stopping',
+                  disabled: busy || pendingSelection || Boolean(runtime?.installing) || appStatus === 'stopping' || (!appActive && f9Building),
                   title: !appActive
                     ? '以调试模式启动并直接进入断点调试工作区（端口就绪后自动挂载）'
                     : (effectiveDebugSummary?.paused ? '当前已命中断点，点击查看代码与变量' : '进入断点调试工作区'),
@@ -4392,10 +4541,11 @@ window.__ModuleLoader__.load({
                     jrebelNeedsRestart ? jrebelRestartHint : '增量编译 class 触发 JRebel 热加载')
                   : null,
                 isF9 && appStatus !== 'stopping' && f9Modules.length > 0
-                  ? btn(runtime?.compiling ? '同步中…' : '同步模块', 'sync-modules', Boolean(runtime?.compiling), '', 'refresh', '按依赖顺序将关联源码模块 install 到本地 Maven 仓库')
+                  ? btn(f9BuildMode === 'sync' ? '同步中…' : '同步模块', 'sync-modules', f9Building, '', 'refresh', '按依赖顺序将关联源码模块 install 到本地 Maven 仓库')
                   : null,
                 appActive ? btn('重启', 'restart', appStatus === 'stopping', '', 'restart') : null,
                 appActive ? btn('停止', 'stop', appStatus === 'stopping', 'f10-btn--danger', 'stop') : null,
+                isF9 ? renderMavenMenu() : null,
                 !showSidebar ? h('button', {
                   type: 'button',
                   className: 'f10-btn',
@@ -4417,8 +4567,8 @@ window.__ModuleLoader__.load({
                 !sessionId ? h('button', {
                   type: 'button',
                   className: 'f10-btn',
-                  disabled: busy || appActive,
-                  title: appActive ? '运行中不可移出，请先停止服务' : '从列表移出此应用（不删除本地文件）',
+                  disabled: busy || appActive || f9Building,
+                  title: appActive ? '运行中不可移出，请先停止服务' : f9Building ? '正在执行构建，请稍候' : '从列表移出此应用（不删除本地文件）',
                   onClick: () => void removeApps(project.directory, project.name),
                 }, icon('trash'), '移出此应用') : null)),
 
@@ -4428,7 +4578,7 @@ window.__ModuleLoader__.load({
                 h('select', {
                   id: 'f10-profile-select',
                   'aria-label': isF9 ? 'Maven Profile' : '打包依赖配置',
-                  disabled: appActive || busy || pendingSelection,
+                  disabled: appActive || busy || pendingSelection || f9Building,
                   value: displayedProfile,
                   onChange: event => setProfile(event.target.value),
                 },
@@ -4445,33 +4595,6 @@ window.__ModuleLoader__.load({
                     saveF9Prefs(project.directory, { syncModules: checked })
                   },
                 }), '启动前同步模块') : null,
-              canParallelSync ? h('div', {
-                className: 'f10-inline-field', title: '适用于启动前同步和手动同步',
-              }, h('label', { htmlFor: 'f10-module-sync-mode' }, '同步方式'),
-              h('select', {
-                id: 'f10-module-sync-mode',
-                value: moduleSyncModeInput,
-                disabled: busy || pendingSelection || appStatus === 'stopping' || Boolean(runtime?.compiling),
-                onChange: event => {
-                  const mode = event.target.value
-                  setModuleSyncModeInput(mode)
-                  saveF9Prefs(project.directory, { moduleSyncMode: mode })
-                },
-              },
-              h('option', { value: 'reactor' }, '合并构建（默认）'),
-              h('option', { value: 'parallel' }, '并行构建（2 线程）'),
-              h('option', { value: 'legacy' }, '原有方式'))) : null,
-              isF9 ? h('label', { className: 'f10-toggle', title: '仅用于本次启动、重启或同步模块，重新检查缺失或可更新的 Maven 依赖' },
-                h('input', {
-                  type: 'checkbox',
-                  checked: updateSnapshotsFor === project.directory,
-                  disabled: busy || pendingSelection || appStatus === 'stopping' || pendingSnapshotUpdates.current.has(project.directory),
-                  onChange: event => {
-                    if (!pendingSnapshotUpdates.current.has(project.directory)) {
-                      setUpdateSnapshotsFor(event.target.checked ? project.directory : '')
-                    }
-                  },
-                }), '强制刷新依赖 (-U)') : null,
               !isFe ? h('label', {
                 className: 'f10-toggle',
                 title: appActive
@@ -5068,6 +5191,16 @@ window.__ModuleLoader__.load({
                       placeholder: '留空使用 Maven 默认配置',
                       onChange: event => { setMavenSettingsInput(event.target.value); setConfigDirty(true) },
                     }), true),
+                    field('同步方式', h('select', {
+                      id: 'f10-module-sync-mode',
+                      value: moduleSyncModeInput,
+                      disabled: configSaving,
+                      title: '适用于有共同 Maven 聚合根的多模块启动前同步、手动同步与清理重建',
+                      onChange: event => { setModuleSyncModeInput(event.target.value); setConfigDirty(true) },
+                    },
+                    h('option', { value: 'reactor' }, '合并构建（默认）'),
+                    h('option', { value: 'parallel' }, '并行构建（2 线程）'),
+                    h('option', { value: 'legacy' }, '原有方式')), true),
                     field('JVM 内存', h('select', {
                       id: 'f10-jvm-memory-mode', ref: jvmMemoryModeRef, value: jvmMemoryForm.mode,
                       'aria-describedby': 'f10-jvm-memory-help',
@@ -5165,7 +5298,58 @@ window.__ModuleLoader__.load({
       // 模态框渲染（添加文件夹 / 清理与恢复文件夹）
       const liveStatus = h('div', { role: 'status', 'aria-live': 'polite', className: 'f10-sr-only' }, liveAnnouncement)
       let modalNode = null
-      if (modalMode === 'add') {
+      if (cleanDialog && effectiveViewMode === 'app' && project?.directory === cleanDialog.directory) {
+        const closeCleanDialog = () => {
+          setCleanDialog(null)
+          mavenButtonRef.current?.focus()
+        }
+        modalNode = h('div', {
+          className: 'f10-modal-backdrop',
+          onClick: event => { if (event.target === event.currentTarget) closeCleanDialog() },
+        },
+        h('div', {
+          className: 'f10-modal', role: 'dialog', 'aria-modal': true, 'aria-labelledby': 'f10-maven-clean-title',
+          onKeyDown: event => {
+            if (event.key === 'Escape') { event.stopPropagation(); closeCleanDialog() }
+          },
+        },
+        h('div', { className: 'f10-modal-head' }, h('h3', { id: 'f10-maven-clean-title' }, '清理缓存并重新编译')),
+        h('div', { className: 'f10-modal-body' },
+          h('div', null, '仅清理编译缓存（target 目录），不会删除源码和配置文件；完成后需手动启动服务。'),
+          h('ol', { className: 'f10-maven-targets' },
+            cleanDialog.modules.map(module => h('li', { key: module.directory || module.name, title: module.directory },
+              h('strong', null, module.name),
+              h('span', { className: 'f10-maven-target-action' },
+                ' · ', module.packaging === 'pom' ? '安装父工程配置' : '清理并重装本地模块'),
+              ' ',
+              h('code', { className: 'f10-maven-cmd' }, module.packaging === 'pom' ? '-N install -DskipTests' : 'clean install -DskipTests'))),
+            h('li', { title: cleanDialog.directory },
+              h('strong', null, cleanDialog.name),
+              h('span', { className: 'f10-maven-target-action' },
+                ' · 清理并重新编译 · 配置：', cleanDialog.profileLabel || '工程默认配置'),
+              ' ',
+              h('code', { className: 'f10-maven-cmd' }, 'clean compile'))),
+          h('label', { className: 'f10-toggle' },
+            h('input', {
+              type: 'checkbox', checked: cleanDialog.updateSnapshots,
+              onChange: event => {
+                const checked = event.target.checked
+                setCleanDialog(current => ({ ...current, updateSnapshots: checked }))
+              },
+            }), '同时强制联网拉取最新远程依赖（Maven -U）')),
+        h('div', { className: 'f10-modal-foot' },
+          h('button', { type: 'button', className: 'f10-btn', autoFocus: true, onClick: closeCleanDialog }, '取消'),
+          h('button', {
+            type: 'button', className: 'f10-btn f10-btn--primary', disabled: busy || appActive || appStatus === 'stopping' || f9Building,
+            onClick: () => {
+              setCleanDialog(null)
+              void act('clean-modules', {
+                profile: cleanDialog.profile, updateSnapshots: cleanDialog.updateSnapshots, openLogs: true,
+                expectedModules: cleanDialog.modules.map(module => module.directory),
+              })
+            },
+          }, '确认重建'))))
+      } else if (modalMode === 'add') {
         modalNode = h('div', {
           className: 'f10-modal-backdrop',
           onClick: event => { if (event.target === event.currentTarget) setModalMode('') },

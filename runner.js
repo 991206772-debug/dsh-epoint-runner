@@ -3,10 +3,11 @@ import { access, copyFile, mkdir, mkdtemp, readdir, readFile, rename, rmdir, sta
 import { request as httpRequest } from 'node:http'
 import { createConnection, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join, win32 } from 'node:path'
+import { basename, dirname, join, resolve, win32 } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 import { detectJrebelAgent, inspectEffectiveEnvironment } from './settings.js'
 import { javaArchitecture, renderRebelXml, resolveJrebelJvmOption, watchJavaChanges, withTomcatRebelClasspath } from './jrebel.js'
+import { withF9MavenProfile } from './project.js'
 
 export { resolveJrebelJvmOption } from './jrebel.js'
 
@@ -826,6 +827,7 @@ export function createRunner({
       debugPort: run.debug ? run.debugPort : null,
       debugSuspend: run.debug ? run.debugSuspend !== false : null,
       profile: run.effectiveProfile,
+      ...(run.framework === 'f9' ? { selectedProfile: run.selectedProfile } : {}),
       debugAddress: run.active && run.debug && run.debugPort ? '127.0.0.1:' + run.debugPort : null,
       startedAt: run.startedAt,
       startedAtMs: run.startedAtMs || null,
@@ -963,39 +965,44 @@ export function createRunner({
     throw new Error(`无法找到空闲的调试端口（已检查 ${startPort} 至 ${maxPort}）`)
   }
 
-  function buildF9PrebuildSteps(project, { mavenSettings: settings, mavenBin }, updateSnapshots, moduleSyncMode) {
+  function buildF9PrebuildSteps(project, { mavenSettings: settings, mavenBin }, { updateSnapshots, moduleSyncMode, clean = false }) {
     const related = project.maven?.relatedModules || []
     if (!related.length) return []
     const nestedReactor = moduleSyncMode === 'legacy' ? null : project.maven?.syncReactor
     const agg = nestedReactor || project.maven?.parentAggregator
-    const useReactor = Array.isArray(agg?.moduleArgs) && agg.moduleArgs.length > 0
-    const sourceModuleCount = related.filter(mod => mod.packaging !== 'pom').length
-    const parallel = moduleSyncMode === 'parallel' && useReactor && agg.moduleArgs.length > 1 && sourceModuleCount > 1
+    const normPath = target => (process.platform === 'win32' ? resolve(target).toLowerCase() : resolve(target))
+    const sources = related.filter(mod => mod.packaging !== 'pom')
+    const sourceDirectories = clean ? new Set(sources.map(mod => normPath(mod.directory))) : null
+    const reactorArgs = Array.isArray(agg?.moduleArgs) ? agg.moduleArgs : []
+    const moduleArgs = clean ? reactorArgs.filter(arg => sourceDirectories.has(normPath(resolve(agg.directory, arg)))) : reactorArgs
+    const pomsFirst = !clean || !sources.length || related.slice(related.indexOf(sources[0])).every(mod => mod.packaging !== 'pom')
+    const useReactor = moduleArgs.length > 0 && pomsFirst && (!clean || moduleArgs.length === sources.length)
+    const parallel = moduleSyncMode === 'parallel' && useReactor && moduleArgs.length > 1 && sources.length > 1
     // Required parent POMs must be available before Maven reads the reactor's models.
     const individualModules = !useReactor ? related : related.filter(mod =>
-      nestedReactor ? mod.packaging === 'pom' : mod.directory === agg.directory)
+      clean || nestedReactor ? mod.packaging === 'pom' : mod.directory === agg.directory)
     const steps = individualModules.map(mod => ({
       cwd: mod.directory,
       label: useReactor && mod.directory === agg.directory && mod.packaging === 'pom'
         ? '安装父 POM' : (mod.artifactId || mod.name),
       argv: buildMavenArguments({
         mavenBin,
-        goals: ['install', '-DskipTests'],
+        goals: clean && mod.packaging !== 'pom' ? ['clean', 'install', '-DskipTests'] : ['install', '-DskipTests'],
         settings,
         updateSnapshots,
         extraArgs: mod.packaging === 'pom' ? ['-N'] : [],
       }),
     }))
     if (useReactor) {
-      const extraArgs = ['-pl', agg.moduleArgs.join(',')]
+      const extraArgs = ['-pl', moduleArgs.join(',')]
       if (parallel) extraArgs.push('-T', '2')
       steps.push({
         cwd: agg.directory,
-        label: parallel ? `并行构建 ${sourceModuleCount} 个源码模块（2 线程）`
-          : agg.moduleArgs.length > 1 ? `编译 ${agg.moduleArgs.length} 个源码模块` : (agg.moduleArgs[0] || agg.name),
+        label: parallel ? `并行构建 ${sources.length} 个源码模块（2 线程）`
+          : moduleArgs.length > 1 ? `编译 ${moduleArgs.length} 个源码模块` : (moduleArgs[0] || agg.name),
         argv: buildMavenArguments({
           mavenBin,
-          goals: ['install', '-DskipTests'],
+          goals: clean ? ['clean', 'install', '-DskipTests'] : ['install', '-DskipTests'],
           settings,
           updateSnapshots,
           extraArgs,
@@ -1005,7 +1012,7 @@ export function createRunner({
     return steps
   }
 
-  async function runMavenStartupStep(run, step, env, onUpdateSnapshotsApplied) {
+  async function runMavenStartupStep(run, step, env) {
     const displayStart = Math.max(4, step.argv.indexOf('&&') + 1)
     append(run, `[F9 预构建] (${step.label}) ${step.argv.slice(displayStart).join(' ')}`, false)
     const handle = await spawnTerminal({
@@ -1019,7 +1026,6 @@ export function createRunner({
       signal: run.controller.signal,
     })
     run.preBuildHandle = handle
-    if (step.argv.includes('-U')) onUpdateSnapshotsApplied?.()
 
     let tail = ''
     const flush = () => {
@@ -1043,7 +1049,7 @@ export function createRunner({
     }
   }
 
-  async function runMavenPrebuildSteps(run, steps, env, onUpdateSnapshotsApplied) {
+  async function runMavenPrebuildSteps(run, steps, env) {
     const syncStage = beginStage(run, 'sync')
     if (syncStage) {
       syncStage.subSteps = steps.map((step, idx) => ({
@@ -1063,7 +1069,7 @@ export function createRunner({
         sub.status = 'running'
         sub.startedAtMs = Date.now()
       }
-      const exitCode = await runMavenStartupStep(run, step, env, onUpdateSnapshotsApplied)
+      const exitCode = await runMavenStartupStep(run, step, env)
       const stepNow = Date.now()
       if (run.controller.signal.aborted) {
         if (sub) {
@@ -1106,7 +1112,7 @@ export function createRunner({
     if (failure) append(run, '[JRebel] 清理临时启动文件失败。' + message(failure.reason), false)
   }
 
-  async function prepareF9Jrebel(run, toolchain, env) {
+  async function prepareF9Jrebel(run, toolchain, env, updateSnapshots) {
     const { signal } = run.controller
     const related = run.project.maven?.relatedModules || []
     const javaModules = await Promise.all(related.map(async module => {
@@ -1134,9 +1140,11 @@ export function createRunner({
           mavenBin: toolchain.mavenBin,
           settings: toolchain.mavenSettings,
           profile: run.selectedProfile,
+          updateSnapshots,
           goals: ['dependency:list'],
           extraArgs: [
-            '-o', '-DincludeScope=runtime', '-DincludeTypes=jar', '-DoutputFile=' + report,
+            ...(updateSnapshots === true ? [] : ['-o']),
+            '-DincludeScope=runtime', '-DincludeTypes=jar', '-DoutputFile=' + report,
             '-DincludeArtifactIds=' + [...new Set(modules.map(module => module.artifactId))].join(','),
           ],
         }),
@@ -1183,7 +1191,7 @@ export function createRunner({
     }
   }
 
-  async function launch(run, prepareLaunch, onUpdateSnapshotsApplied) {
+  async function launch(run, prepareLaunch) {
     try {
       beginStage(run, 'pre')
       await run.verifyLauncher()
@@ -1225,7 +1233,6 @@ export function createRunner({
         graceMs: stopGraceMs,
         signal: run.controller.signal,
       })
-      if (argv.includes('-U')) onUpdateSnapshotsApplied?.()
       watch(run, run.handle)
     } catch (error) {
       if (run.status === 'stopping') return
@@ -1432,7 +1439,6 @@ export function createRunner({
       syncModules = true,
       moduleSyncMode = 'reactor',
       updateSnapshots = false,
-      onUpdateSnapshotsApplied,
       jrebel = false,
       gradleLauncher = '',
       javaHome = '',
@@ -1440,12 +1446,15 @@ export function createRunner({
       mavenSettings = '',
       jrebelJar = '',
     } = opts
-    if (runs.get(project.directory)?.active) throw new Error('该项目已有启动任务')
     const isF9 = project.framework === 'f9'
+    const prevRun = runs.get(project.directory)
+    if (isF9 && prevRun?.compiling) throw new Error('项目正在执行构建，请稍候')
+    if (prevRun?.active) throw new Error('该项目已有启动任务')
     if (!project.port || !project.url) {
       throw new Error(isF9 ? '请先检查 pom.xml 中的 Tomcat 端口和上下文路径' : '请先检查 application.properties 中的应用端口和访问路径')
     }
     if (profile && !project.profiles.includes(profile)) throw new Error('该项目没有这个依赖配置')
+    if (isF9) project = withF9MavenProfile(project, profile)
 
     const preferredDebugPort = debug ? validPort(debugPort ?? DEFAULT_DEBUG_PORT, '调试端口') : DEFAULT_DEBUG_PORT
     const fixedDebugPort = debug && !autoDebugPort ? preferredDebugPort : null
@@ -1455,7 +1464,6 @@ export function createRunner({
     const portChecks = [[project.port, '应用'], ...(fixedDebugPort ? [[fixedDebugPort, '调试']] : [])]
     assertPortsAvailable(portChecks)
 
-    const prevRun = runs.get(project.directory)
     const effectiveProfile = profile || project.defaultProfile
     const resolvedMainClass = isF9
       ? (project.profileMainClasses?.[effectiveProfile] || project.mainClass || '')
@@ -1560,11 +1568,11 @@ export function createRunner({
         })
         if (run.syncModules && relatedModules.length > 0) {
           recordEvent(run, 'info', `正在${syncLabel}…`)
-          const steps = buildF9PrebuildSteps(project, toolchain, updateSnapshots, run.moduleSyncMode)
-          const ok = await runMavenPrebuildSteps(run, steps, preEnv, onUpdateSnapshotsApplied)
+          const steps = buildF9PrebuildSteps(project, toolchain, { updateSnapshots, moduleSyncMode: run.moduleSyncMode })
+          const ok = await runMavenPrebuildSteps(run, steps, preEnv)
           if (!ok || run.controller.signal.aborted) return null
         }
-        const extraArgs = run.jrebel ? await prepareF9Jrebel(run, toolchain, preEnv) : []
+        const extraArgs = run.jrebel ? await prepareF9Jrebel(run, toolchain, preEnv, updateSnapshots) : []
         if (observeGc) {
           run.jvmMemory = {
             sizes: readJvmMemorySizes(mavenJvmOptions(startupEnv)),
@@ -1584,7 +1592,7 @@ export function createRunner({
           }),
           env: startupEnv,
         }
-      }, onUpdateSnapshotsApplied)
+      })
     } else {
       run.launch = launch(run, async () => {
         const initPath = await ensureBootRunInitScript({
@@ -1718,7 +1726,7 @@ export function createRunner({
     return formatStatus(run, true, 'frontend')
   }
 
-  async function runCompileStep(run, cwd, argv, label, env = javaUtf8Env(), logPrefix = '[F10 热编译]', onUpdateSnapshotsApplied, onLine) {
+  async function runCompileStep(run, cwd, argv, label, env = javaUtf8Env(), logPrefix = '[F10 热编译]', onLine) {
     const controller = new AbortController()
     run.compileController = controller
     const displayStart = Math.max(4, argv.indexOf('&&') + 1)
@@ -1734,7 +1742,6 @@ export function createRunner({
       signal: controller.signal,
     })
     run.compileHandle = handle
-    if (argv.includes('-U')) onUpdateSnapshotsApplied?.()
 
     const logLine = line => {
       append(run, line, false)
@@ -1792,12 +1799,15 @@ export function createRunner({
 
   async function hotCompile(project, {
     mode = 'classes', gradleLauncher = '', javaHome = '', mavenBin = '', mavenSettings = '', updateSnapshots = false,
-    onUpdateSnapshotsApplied, moduleSyncMode,
+    profile = '', moduleSyncMode, expectedModules,
   } = {}) {
     if (closed) throw new Error('插件正在关闭')
     const envSnap = await readEnvSnapshot()
     const isF9 = project.framework === 'f9'
+    const clean = mode === 'clean'
+    if (clean && !isF9) throw new Error('清理并重建仅适用于 F9 工程')
     let run = runs.get(project.directory)
+    if (clean && (run?.active || run?.status === 'stopping')) throw new Error('请先停止后端服务，再清理并重建')
     if (!run) {
       run = {
         target: 'backend',
@@ -1822,11 +1832,9 @@ export function createRunner({
         compileState: null,
       }
       runs.set(project.directory, run)
-    } else {
-      run.project = project
     }
 
-    if (run.compiling) throw new Error('正在执行热编译，请稍候')
+    if (run.compiling) throw new Error(isF9 ? '项目正在执行构建，请稍候' : '正在执行热编译，请稍候')
 
     if (isF9) {
       const toolchain = resolveF9ToolchainOptions(project, {
@@ -1836,10 +1844,25 @@ export function createRunner({
         jrebelJar: run.toolchainOverrides?.jrebelJar || '',
       }, envSnap)
       await verifyF9Toolchain(toolchain, { requireJrebel: false })
-      if (run.compiling) throw new Error('正在执行热编译，请稍候')
+      const current = runs.get(project.directory)
+      if (clean && (current?.active || current?.status === 'stopping')) throw new Error('请先停止后端服务，再清理并重建')
+      if (current !== run || run.status === 'stopping') throw new Error('项目运行状态已变化，请刷新后重试')
+      if (run.compiling) throw new Error('项目正在执行构建，请稍候')
+      if (run.active && !run.handle) throw new Error('后端正在准备启动，请稍候再执行构建')
+      const selectedProfile = run.active ? run.selectedProfile : profile
+      if (selectedProfile && !project.profiles?.includes(selectedProfile)) throw new Error('该项目没有这个依赖配置')
+      project = withF9MavenProfile(project, selectedProfile)
+      const related = project.maven?.relatedModules || []
+      if (clean && expectedModules !== undefined
+        && (expectedModules.length !== related.length || related.some((module, index) => module.directory !== expectedModules[index]))) {
+        throw new Error('关联模块已变化，请刷新应用并重新确认清理范围')
+      }
+      run.project = project
 
-      const isSyncMode = mode === 'sync' || (!run.jrebel && (project.maven?.relatedModules?.length > 0))
-      const logPrefix = isSyncMode ? '[F9 同步]' : '[F9 编译]'
+      const isSyncMode = clean || mode === 'sync' || (!run.jrebel && (project.maven?.relatedModules?.length > 0))
+      const buildMode = clean ? 'clean' : (isSyncMode ? 'sync' : 'classes')
+      const operation = clean ? '清理重建' : (isSyncMode ? '同步' : '编译')
+      const logPrefix = `[F9 ${operation}]`
       const startedAtMs = Date.now()
       run.compiling = true
       const sources = run.javaChanges?.snapshot()
@@ -1847,9 +1870,9 @@ export function createRunner({
       run.jrebelCompile = batch
       run.compileState = {
         status: 'running',
-        mode: isSyncMode ? 'sync' : 'classes',
+        mode: buildMode,
         startedAt: new Date(startedAtMs).toISOString(),
-        message: isSyncMode ? '正在同步关联源码模块…' : '正在增量编译 class…',
+        message: clean ? '正在清理并重建…' : (isSyncMode ? '正在同步关联源码模块…' : '正在增量编译 class…'),
       }
 
       try {
@@ -1859,12 +1882,13 @@ export function createRunner({
           jrebelJar: toolchain.jrebelJar,
           jrebel: false,
         })
-        const related = project.maven?.relatedModules || []
         const agg = project.maven?.parentAggregator
         const steps = []
 
         if (isSyncMode) {
-          steps.push(...buildF9PrebuildSteps(project, toolchain, updateSnapshots, moduleSyncMode ?? run.moduleSyncMode))
+          steps.push(...buildF9PrebuildSteps(project, toolchain, {
+            updateSnapshots, moduleSyncMode: moduleSyncMode ?? run.moduleSyncMode, clean,
+          }))
         } else if (related.length > 0) {
           if (agg && Array.isArray(agg.moduleArgs) && agg.moduleArgs.length) {
             steps.push({
@@ -1898,8 +1922,8 @@ export function createRunner({
           label: project.name,
           argv: buildMavenArguments({
             mavenBin: toolchain.mavenBin,
-            goals: ['compile'],
-            profile: run.selectedProfile || '',
+            goals: clean ? ['clean', 'compile'] : ['compile'],
+            profile: selectedProfile,
             settings: toolchain.mavenSettings,
             updateSnapshots: isSyncMode && updateSnapshots,
           }),
@@ -1915,9 +1939,9 @@ export function createRunner({
             }
             if (/\bCompiling\s+[1-9]\d*\s+source files?\b/i.test(line)) compiledJava = true
           } : undefined
-          const exitCode = await runCompileStep(run, step.cwd, step.argv, step.label, env, logPrefix, onUpdateSnapshotsApplied, observe)
+          const exitCode = await runCompileStep(run, step.cwd, step.argv, step.label, env, logPrefix, observe)
           if (exitCode !== 0) {
-            throw new Error(`${step.label} ${isSyncMode ? '同步' : '编译'}失败（退出码 ${exitCode}）`)
+            throw new Error(`${step.label} ${operation}失败（退出码 ${exitCode}）`)
           }
           if (batch && (!reportedNoChanges || compiledJava)) allStepsReportedNoChanges = false
         }
@@ -1925,7 +1949,9 @@ export function createRunner({
         const durationMs = Date.now() - startedAtMs
         const sec = (durationMs / 1000).toFixed(1)
         let summary
-        if (isSyncMode) {
+        if (clean) {
+          summary = `清理并重建完成（耗时 ${sec}s）`
+        } else if (isSyncMode) {
           summary = run.active && !run.jrebel
             ? `模块同步完成（耗时 ${sec}s），重启后端后生效`
             : `模块同步完成（耗时 ${sec}s）`
@@ -1940,7 +1966,7 @@ export function createRunner({
         }
         run.compileState = {
           status: 'ok',
-          mode: isSyncMode ? 'sync' : 'classes',
+          mode: buildMode,
           finishedAt: new Date().toISOString(),
           durationMs,
           targets: steps.map(s => s.label),
@@ -1955,7 +1981,7 @@ export function createRunner({
         const errMsg = message(error)
         run.compileState = {
           status: 'failed',
-          mode: isSyncMode ? 'sync' : 'classes',
+          mode: buildMode,
           finishedAt: new Date().toISOString(),
           durationMs,
           message: errMsg,
@@ -1970,6 +1996,7 @@ export function createRunner({
       return status(project.directory, true)
     }
 
+    run.project = project
     const includedBuilds = project.hotload?.includedBuilds || []
     if (mode === 'jar') {
       if (!project.hotload?.jarWatchEnabled || !project.hotload?.jarWatchPath) {
@@ -2130,6 +2157,7 @@ export function createRunner({
   async function restart(project, overrides = {}) {
     const run = runs.get(project.directory)
     if (!run?.active || run.status === 'stopping') throw new Error('请先启动项目')
+    if (project.framework === 'f9' && run.compiling) throw new Error('项目正在执行构建，请稍候')
     if (project?.framework === 'frontend' || run.target === 'frontend') {
       await stop(project.directory)
       return start(project, { port: overrides.port ?? run.port })
@@ -2151,7 +2179,6 @@ export function createRunner({
       syncModules: typeof overrides.syncModules === 'boolean' ? overrides.syncModules : run.syncModules,
       moduleSyncMode: overrides.moduleSyncMode ?? run.moduleSyncMode,
       updateSnapshots: overrides.updateSnapshots === true,
-      onUpdateSnapshotsApplied: overrides.onUpdateSnapshotsApplied,
       jrebel: typeof overrides.jrebel === 'boolean' ? overrides.jrebel : run.jrebel,
       ...toolchainOverrides,
     }
@@ -2168,6 +2195,7 @@ export function createRunner({
     if (runs.get(project.directory) !== run || !run.active || run.status === 'stopping') {
       throw new Error('项目运行状态已变化，请刷新后重试')
     }
+    if (project.framework === 'f9' && run.compiling) throw new Error('项目正在执行构建，请稍候')
     await stop(project.directory)
     return start(project, opts)
   }

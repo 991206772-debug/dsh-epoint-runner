@@ -66,7 +66,62 @@ export function resolvePomPlaceholders(value, { artifactId = '', properties = {}
   return result
 }
 
-export function parsePomMetadata(pomText) {
+function readPomProperties(scope) {
+  const block = scope.match(/<properties>([\s\S]*?)<\/properties>/)?.[1] || ''
+  return Object.fromEntries(Array.from(block.matchAll(/<([a-zA-Z0-9_.-]+)>([^<]*)<\/\1>/g), match => [match[1], match[2].trim()]))
+}
+
+function readPomDependencies(scope) {
+  const direct = scope
+    .replace(/<dependencyManagement>[\s\S]*?<\/dependencyManagement>/g, '')
+    .replace(/<build>[\s\S]*?<\/build>/g, '')
+    .replace(/<reporting>[\s\S]*?<\/reporting>/g, '')
+  const block = direct.match(/<dependencies>([\s\S]*?)<\/dependencies>/)?.[1] || ''
+  return Array.from(block.matchAll(/<dependency>([\s\S]*?)<\/dependency>/g), match => {
+    const dependency = match[1].replace(/<exclusions>[\s\S]*?<\/exclusions>/g, '')
+    return {
+      groupId: xmlTagValue(dependency, 'groupId'),
+      artifactId: xmlTagValue(dependency, 'artifactId'),
+      scope: (xmlTagValue(dependency, 'scope') || 'compile').toLowerCase(),
+    }
+  }).filter(dependency => dependency.groupId && dependency.artifactId)
+}
+
+function pomCoordinateContext(pom, properties) {
+  return {
+    artifactId: pom.artifactId,
+    properties: {
+      ...properties,
+      'project.groupId': pom.groupId,
+      'pom.groupId': pom.groupId,
+      'pom.artifactId': pom.artifactId,
+      'project.parent.groupId': pom.parentGroupId,
+      'parent.groupId': pom.parentGroupId,
+      'project.parent.artifactId': pom.parentArtifactId,
+      'parent.artifactId': pom.parentArtifactId,
+    },
+  }
+}
+
+function resolvePomDependencies(dependencies, context) {
+  return dependencies.map(dependency => ({
+    ...dependency,
+    groupId: resolvePomPlaceholders(dependency.groupId, context),
+    artifactId: resolvePomPlaceholders(dependency.artifactId, context),
+  }))
+}
+
+function dependencyCoordinates(pom, inheritedProperties, profile = '') {
+  const active = pom.profiles.filter(item => profile ? item.id === profile : item.activeByDefault)
+  const properties = Object.assign({}, inheritedProperties, pom.properties, ...active.map(item => item.properties))
+  const dependencies = [...pom.dependencies, ...active.flatMap(item => item.dependencies)]
+  const coordinates = resolvePomDependencies(dependencies, pomCoordinateContext(pom, properties))
+    .filter(item => item.scope !== 'test' && item.groupId && item.artifactId && !(item.groupId + item.artifactId).includes('${'))
+    .map(item => `${item.groupId}:${item.artifactId}`)
+  return [...new Set(coordinates)]
+}
+
+export function parsePomMetadata(pomText, { rawCoordinates = false } = {}) {
   const clean = stripXmlComments(pomText)
   if (!clean.trim()) return null
 
@@ -96,15 +151,7 @@ export function parsePomMetadata(pomText) {
     .replace(/<profiles>[\s\S]*?<\/profiles>/g, '')
     .replace(/<build>[\s\S]*?<\/build>/g, '')
     .replace(/<reporting>[\s\S]*?<\/reporting>/g, '')
-  const properties = {}
-  const propsMatch = topPropsScope.match(/<properties>([\s\S]*?)<\/properties>/)
-  if (propsMatch) {
-    const propTagPattern = /<([a-zA-Z0-9_.-]+)>([^<]*)<\/\1>/g
-    let propMatch
-    while ((propMatch = propTagPattern.exec(propsMatch[1])) !== null) {
-      properties[propMatch[1]] = propMatch[2].trim()
-    }
-  }
+  const properties = readPomProperties(topPropsScope)
 
   const modules = []
   const modulesMatch = topPropsScope.match(/<modules>([\s\S]*?)<\/modules>/)
@@ -117,26 +164,10 @@ export function parsePomMetadata(pomText) {
     }
   }
 
-  const topDepsScope = clean
-    .replace(/<dependencyManagement>[\s\S]*?<\/dependencyManagement>/g, '')
-    .replace(/<build>[\s\S]*?<\/build>/g, '')
-    .replace(/<profiles>[\s\S]*?<\/profiles>/g, '')
-    .replace(/<reporting>[\s\S]*?<\/reporting>/g, '')
-  const dependencies = []
-  const depsMatch = topDepsScope.match(/<dependencies>([\s\S]*?)<\/dependencies>/)
-  if (depsMatch) {
-    const depPattern = /<dependency>([\s\S]*?)<\/dependency>/g
-    let depMatch
-    while ((depMatch = depPattern.exec(depsMatch[1])) !== null) {
-      const depBlock = depMatch[1].replace(/<exclusions>[\s\S]*?<\/exclusions>/g, '')
-      const depGroupId = xmlTagValue(depBlock, 'groupId')
-      const depArtifactId = xmlTagValue(depBlock, 'artifactId')
-      const depScope = (xmlTagValue(depBlock, 'scope') || 'compile').toLowerCase()
-      if (depGroupId && depArtifactId) {
-        dependencies.push({ groupId: depGroupId, artifactId: depArtifactId, scope: depScope })
-      }
-    }
-  }
+  const coordinates = { groupId, artifactId, parentGroupId, parentArtifactId }
+  const resolveDependencies = (deps, props) => rawCoordinates
+    ? deps : resolvePomDependencies(deps, pomCoordinateContext(coordinates, props))
+  const dependencies = resolveDependencies(readPomDependencies(topPropsScope), properties)
 
   const profiles = []
   const profilesMatch = clean.match(/<profiles>([\s\S]*?)<\/profiles>/)
@@ -153,7 +184,12 @@ export function parsePomMetadata(pomText) {
       if (!id || !PROFILE_NAME.test(id)) continue
       const activeByDefault = /<activeByDefault>\s*true\s*<\/activeByDefault>/i.test(block)
       const bootClass = xmlTagValue(block, 'bootClass')
-      profiles.push({ id, activeByDefault, bootClass })
+      const profileProperties = readPomProperties(block.replace(/<build>[\s\S]*?<\/build>/g, ''))
+      const profileDependencies = readPomDependencies(block).filter(dep => dep.scope !== 'test')
+      profiles.push({
+        id, activeByDefault, bootClass, properties: profileProperties,
+        dependencies: resolveDependencies(profileDependencies, { ...properties, ...profileProperties }),
+      })
     }
   }
 
@@ -945,9 +981,75 @@ function buildDisplayName(directory, name, workspaceRoot) {
     ? `${parentName} / ${name}` : name
 }
 
+function scriptHasBootRunJvmArgs(scriptText) {
+  const clean = stripKotlinComments(scriptText)
+  return /\bBootRun\b[\s\S]*?\bjvmArgs\s*(?:\(|=)/.test(clean)
+    || /(?:"bootRun"|'bootRun'|\bbootRun\b\s*\{)[\s\S]*?\bjvmArgs\s*(?:\(|=)/.test(clean)
+}
+
+function parseGradlePluginIds(buildText) {
+  const clean = stripKotlinComments(buildText)
+  const ids = []
+  const pattern = /\bid\s*\(\s*["']([A-Za-z0-9._-]+)["']\s*\)/g
+  let match
+  while ((match = pattern.exec(clean)) !== null) {
+    if (!match[1].includes('..')) ids.push(match[1])
+  }
+  return [...new Set(ids)]
+}
+
+function parseIncludeBuildDirs(settingsText, settingsDir) {
+  const clean = stripKotlinComments(settingsText)
+  const dirs = []
+  const pattern = /\bincludeBuild\s*\(\s*["']([^"']+)["']\s*\)/g
+  let match
+  while ((match = pattern.exec(clean)) !== null) {
+    const rel = match[1].trim()
+    if (rel) dirs.push(resolve(settingsDir, rel))
+  }
+  return [...new Set(dirs)]
+}
+
+async function detectF10BootRunJvmArgs(directory, buildText, localSettingsText = '') {
+  if (scriptHasBootRunJvmArgs(buildText)) return true
+  const pluginIds = parseGradlePluginIds(buildText)
+  let current = directory
+  for (let depth = 0; depth <= 2; depth++) {
+    const isSelf = depth === 0
+    const settingsText = isSelf
+      ? localSettingsText
+      : (await textFile(join(current, 'settings.gradle.kts')) || await textFile(join(current, 'settings.gradle')))
+    if (!isSelf) {
+      const rootBuild = await textFile(join(current, 'build.gradle.kts')) || await textFile(join(current, 'build.gradle'))
+      if (rootBuild && scriptHasBootRunJvmArgs(rootBuild)) return true
+    }
+    if (settingsText) {
+      const logicDirs = [...new Set([...parseIncludeBuildDirs(settingsText, current), join(current, 'buildSrc')])]
+      for (const logicDir of logicDirs) {
+        for (const pluginId of pluginIds) {
+          for (const candidate of [
+            join(logicDir, 'src', 'main', 'kotlin', `${pluginId}.gradle.kts`),
+            join(logicDir, 'src', 'main', 'groovy', `${pluginId}.gradle`),
+          ]) {
+            const pluginScript = await textFile(candidate)
+            if (pluginScript && scriptHasBootRunJvmArgs(pluginScript)) return true
+          }
+        }
+      }
+      break
+    }
+    const parent = dirname(current)
+    if (!parent || parent === current) break
+    current = parent
+  }
+  return false
+}
+
 async function inspectF10Project(directory, { workspaceRoot = '', envContext = null } = {}) {
   const build = await textFile(join(directory, 'build.gradle.kts'))
-  if (!/^\s*epointWebPackaging\s*\{/m.test(build)) return null
+  const usesPackagingDsl = /^\s*epointWebPackaging\s*\{/m.test(build)
+  const configuresPackagingExtension = /^\s*extensions\.configure\s*<\s*(?:buildlogic\.)?WebPackagingExtension\s*>\s*\{/m.test(build)
+  if (!usesPackagingDsl && !configuresPackagingExtension) return null
 
   const [settings, entries, application, jdbcText, gradlePropsText, framePropsText, f10Toolchain] = await Promise.all([
     textFile(join(directory, 'settings.gradle.kts')),
@@ -983,8 +1085,11 @@ async function inspectF10Project(directory, { workspaceRoot = '', envContext = n
 
   const jdbcProps = parseProperties(jdbcText)
   const dbSummary = summarizeJdbcUrl(jdbcProps.url ?? '')
-  const frontend = await inspectFrontend(directory, port, envContext)
-  const hotload = await inspectHotload(directory, settings, gradlePropsText, framePropsText)
+  const [frontend, hotload, hasBootRunJvmArgs] = await Promise.all([
+    inspectFrontend(directory, port, envContext),
+    inspectHotload(directory, settings, gradlePropsText, framePropsText),
+    detectF10BootRunJvmArgs(directory, build, settings),
+  ])
 
   return {
     framework: 'f10',
@@ -1003,8 +1108,7 @@ async function inspectF10Project(directory, { workspaceRoot = '', envContext = n
     f10: {
       toolchain: f10Toolchain,
     },
-    hasBootRunJvmArgs: /\bBootRun\b[\s\S]*?\bjvmArgs\s*\(/.test(build)
-      || /"bootRun"\)[\s\S]*?\bjvmArgs\s*\(/.test(build),
+    hasBootRunJvmArgs,
   }
 }
 
@@ -1013,7 +1117,7 @@ async function inspectF9Project(directory, {
 } = {}) {
   const rawPom = pomText ?? await textFile(join(directory, 'pom.xml'))
   if (!rawPom) return null
-  const parsedPom = pom ?? parsePomMetadata(rawPom)
+  const parsedPom = pom ?? parsePomMetadata(rawPom, { rawCoordinates: true })
   if (!parsedPom || parsedPom.packaging !== 'war' || (!parsedPom.hasTomcat7Plugin && !parsedPom.parentArtifactId)) return null
 
   const webXmlPath = join(directory, 'src', 'main', 'webapp', 'WEB-INF', 'web.xml')
@@ -1092,11 +1196,11 @@ async function inspectF9Project(directory, {
   const dbSummary = summarizeJdbcUrl(jdbcProps.url ?? '')
   const frontend = await inspectFrontend(directory, port, envContext)
 
+  const coordinateContext = pomCoordinateContext(parsedPom, properties)
   const parentCoord = parsedPom.parentGroupId && parsedPom.parentArtifactId
-    ? `${parsedPom.parentGroupId}:${parsedPom.parentArtifactId}` : null
-  const dependencyCoords = parsedPom.dependencies
-    .filter(dep => dep.scope !== 'test')
-    .map(dep => `${dep.groupId}:${dep.artifactId}`)
+    ? resolvePomPlaceholders(`${parsedPom.parentGroupId}:${parsedPom.parentArtifactId}`, coordinateContext) : null
+  const dependencyCoords = dependencyCoordinates(parsedPom, parentModel.properties)
+  const dependencyCoordsByProfile = Object.fromEntries(profiles.map(id => [id, dependencyCoordinates(parsedPom, parentModel.properties, id)]))
 
   return {
     framework: 'f9',
@@ -1115,8 +1219,8 @@ async function inspectF9Project(directory, {
     hotload: null,
     hasBootRunJvmArgs: true,
     maven: {
-      groupId: parsedPom.groupId,
-      artifactId: name,
+      groupId: resolvePomPlaceholders(parsedPom.groupId, coordinateContext),
+      artifactId: resolvePomPlaceholders(name, coordinateContext),
       version: parsedPom.version,
       sourceDirectory: resolveMavenBuildPaths({
         ...parsedPom, properties, buildDirectory: parsedPom.buildDirectory || parentModel.buildDirectory,
@@ -1131,7 +1235,8 @@ async function inspectF9Project(directory, {
       hasApplicationMicroProps: hasAppMicroProps,
       hasRebelXml,
       parentCoord,
-      dependencyCoords: [...new Set(dependencyCoords)],
+      dependencyCoords,
+      dependencyCoordsByProfile,
       parentAggregator: null,
       relatedModules: [],
       toolchain,
@@ -1171,27 +1276,34 @@ async function scanWorkspaceForMaven(root, envContext, resolveParents) {
 
     const pomText = await textFile(join(dir, 'pom.xml'))
     if (pomText) {
-      const pom = parsePomMetadata(pomText)
+      const pom = parsePomMetadata(pomText, { rawCoordinates: true })
       if (pom && (rel || pom.packaging === 'pom')) {
         const f9 = rel && await inspectF9Project(dir, { workspaceRoot: root, pomText, pom, envContext, resolveParents })
         if (f9) {
           projects.push(f9)
           return
         }
-        const coord = pom.groupId && pom.artifactId ? `${pom.groupId}:${pom.artifactId}` : ''
+        const inherited = pomText.includes('${') && pom.parentArtifactId
+          ? await resolveParents(dir, pom, envContext.effective.f9 || {}) : null
+        const properties = { ...inherited?.properties, ...pom.properties }
+        const context = pomCoordinateContext(pom, properties)
+        const groupId = resolvePomPlaceholders(pom.groupId, context)
+        const artifactId = resolvePomPlaceholders(pom.artifactId, context)
+        const coord = groupId && artifactId ? `${groupId}:${artifactId}` : ''
         const isAggregator = pom.packaging === 'pom' && pom.modules.length > 0
         const hasRebelXml = !isAggregator && await pathExists(join(dir, 'src', 'main', 'resources', 'rebel.xml'))
         const node = {
           directory: dir,
           coord,
-          groupId: pom.groupId,
-          artifactId: pom.artifactId,
+          groupId,
+          artifactId,
           packaging: pom.packaging,
-          ...resolveMavenBuildPaths(pom, dir),
+          ...resolveMavenBuildPaths({ ...pom, artifactId, properties }, dir),
           isAggregator,
           hasRebelXml,
-          parentCoord: pom.parentGroupId && pom.parentArtifactId ? `${pom.parentGroupId}:${pom.parentArtifactId}` : null,
-          dependencyCoords: pom.dependencies.filter(d => d.scope !== 'test').map(d => `${d.groupId}:${d.artifactId}`),
+          parentCoord: pom.parentGroupId && pom.parentArtifactId
+            ? resolvePomPlaceholders(`${pom.parentGroupId}:${pom.parentArtifactId}`, context) : null,
+          dependencyCoords: dependencyCoordinates(pom, inherited?.properties),
           modules: pom.modules,
         }
         if (coord) {
@@ -1318,112 +1430,126 @@ function attachMavenTopology(f9Projects, { byCoord, aggregators }) {
 
   for (const war of f9Projects) {
     if (war.framework !== 'f9') continue
-    const warCoord = war.maven.groupId && war.maven.artifactId ? `${war.maven.groupId}:${war.maven.artifactId}` : ''
-    const reachable = new Map()
-    const seedQueue = [
-      ...(war.maven.parentCoord ? [war.maven.parentCoord] : []),
-      ...(war.maven.dependencyCoords || []),
-    ]
-
-    while (seedQueue.length > 0) {
-      const coord = seedQueue.shift()
-      if (!coord || coord === warCoord || reachable.has(coord)) continue
-      const node = pickClosestMavenNode(byCoord, coord, war.directory)
-      if (!node || node.directory === war.directory) continue
-      reachable.set(coord, node)
-      if (node.parentCoord) seedQueue.push(node.parentCoord)
-      for (const depCoord of node.dependencyCoords) seedQueue.push(depCoord)
+    const { dependencyCoordsByProfile, ...maven } = war.maven
+    const topologyFor = dependencies => findMavenTopology(war, dependencies, byCoord, aggregators, aggregatorsByModule)
+    war.maven = {
+      ...maven,
+      ...topologyFor(maven.dependencyCoords),
+      profileTopologies: Object.fromEntries(Object.entries(dependencyCoordsByProfile).map(([id, dependencies]) => [
+        id, topologyFor(dependencies),
+      ])),
     }
-
-    const moduleNodes = [...reachable.values()]
-    if (!moduleNodes.length) {
-      war.maven.relatedModules = []
-      war.maven.parentAggregator = null
-      continue
-    }
-
-    const moduleSet = new Set(moduleNodes.map(m => m.coord))
-    const inDegree = new Map()
-    const dependents = new Map()
-    for (const mod of moduleNodes) {
-      inDegree.set(mod.coord, 0)
-      dependents.set(mod.coord, [])
-    }
-    for (const mod of moduleNodes) {
-      const localRefs = new Set([
-        ...(mod.parentCoord ? [mod.parentCoord] : []),
-        ...mod.dependencyCoords,
-      ].filter(c => c !== mod.coord && moduleSet.has(c)))
-      inDegree.set(mod.coord, localRefs.size)
-      for (const refCoord of localRefs) {
-        dependents.get(refCoord).push(mod.coord)
-      }
-    }
-
-    const compareCoords = (a, b) => {
-      const aPom = reachable.get(a)?.packaging === 'pom' ? 0 : 1
-      const bPom = reachable.get(b)?.packaging === 'pom' ? 0 : 1
-      if (aPom !== bPom) return aPom - bPom
-      return a.localeCompare(b)
-    }
-
-    const ready = moduleNodes
-      .filter(mod => inDegree.get(mod.coord) === 0)
-      .map(mod => mod.coord)
-      .sort(compareCoords)
-    const orderedCoords = []
-    while (ready.length > 0) {
-      const current = ready.shift()
-      orderedCoords.push(current)
-      for (const nextCoord of dependents.get(current) || []) {
-        const nextDeg = inDegree.get(nextCoord) - 1
-        inDegree.set(nextCoord, nextDeg)
-        if (nextDeg === 0) {
-          ready.push(nextCoord)
-          ready.sort(compareCoords)
-        }
-      }
-    }
-    const hasDependencyCycle = orderedCoords.length < moduleNodes.length
-    if (hasDependencyCycle) {
-      const seen = new Set(orderedCoords)
-      for (const mod of moduleNodes.slice().sort((a, b) => a.artifactId.localeCompare(b.artifactId))) {
-        if (!seen.has(mod.coord)) orderedCoords.push(mod.coord)
-      }
-    }
-
-    const orderedModules = orderedCoords.map(coord => reachable.get(coord))
-    let parentAggregator = null
-    for (const agg of aggregators) {
-      const reactorModules = orderedModules[0] === agg ? orderedModules.slice(1) : orderedModules
-      if (reactorModules.length && reactorModules.every(mod => !mod.isAggregator && agg.moduleArgByDir?.has(mod.directory))) {
-        parentAggregator = {
-          directory: agg.directory,
-          name: basename(agg.directory),
-          moduleArgs: reactorModules.map(mod => agg.moduleArgByDir.get(mod.directory)),
-        }
-        break
-      }
-    }
-
-    war.maven.parentAggregator = parentAggregator
-    if (!parentAggregator && !hasDependencyCycle) {
-      const syncReactor = findSyncReactor(orderedModules, aggregatorsByModule)
-      if (syncReactor) war.maven.syncReactor = syncReactor
-    }
-    war.maven.relatedModules = orderedModules.map(mod => ({
-      name: mod.artifactId,
-      groupId: mod.groupId,
-      artifactId: mod.artifactId,
-      version: mod.version,
-      classesDirectory: mod.classesDirectory,
-      sourceDirectory: mod.sourceDirectory,
-      packaging: mod.packaging,
-      isAggregator: mod.isAggregator,
-      directory: mod.directory,
-      hasRebelXml: mod.hasRebelXml,
-    }))
   }
+}
+
+function findMavenTopology(war, dependencyCoords, byCoord, aggregators, aggregatorsByModule) {
+  const warCoord = war.maven.groupId && war.maven.artifactId ? `${war.maven.groupId}:${war.maven.artifactId}` : ''
+  const reachable = new Map()
+  const seedQueue = [
+    ...(war.maven.parentCoord ? [war.maven.parentCoord] : []),
+    ...dependencyCoords,
+  ]
+
+  while (seedQueue.length > 0) {
+    const coord = seedQueue.shift()
+    if (!coord || coord === warCoord || reachable.has(coord)) continue
+    const node = pickClosestMavenNode(byCoord, coord, war.directory)
+    if (!node || node.directory === war.directory) continue
+    reachable.set(coord, node)
+    if (node.parentCoord) seedQueue.push(node.parentCoord)
+    for (const depCoord of node.dependencyCoords) seedQueue.push(depCoord)
+  }
+
+  const moduleNodes = [...reachable.values()]
+  if (!moduleNodes.length) {
+    return { relatedModules: [], parentAggregator: null }
+  }
+
+  const moduleSet = new Set(moduleNodes.map(m => m.coord))
+  const inDegree = new Map()
+  const dependents = new Map()
+  for (const mod of moduleNodes) {
+    inDegree.set(mod.coord, 0)
+    dependents.set(mod.coord, [])
+  }
+  for (const mod of moduleNodes) {
+    const localRefs = new Set([
+      ...(mod.parentCoord ? [mod.parentCoord] : []),
+      ...mod.dependencyCoords,
+    ].filter(c => c !== mod.coord && moduleSet.has(c)))
+    inDegree.set(mod.coord, localRefs.size)
+    for (const refCoord of localRefs) {
+      dependents.get(refCoord).push(mod.coord)
+    }
+  }
+
+  const compareCoords = (a, b) => {
+    const aPom = reachable.get(a)?.packaging === 'pom' ? 0 : 1
+    const bPom = reachable.get(b)?.packaging === 'pom' ? 0 : 1
+    if (aPom !== bPom) return aPom - bPom
+    return a.localeCompare(b)
+  }
+
+  const ready = moduleNodes
+    .filter(mod => inDegree.get(mod.coord) === 0)
+    .map(mod => mod.coord)
+    .sort(compareCoords)
+  const orderedCoords = []
+  while (ready.length > 0) {
+    const current = ready.shift()
+    orderedCoords.push(current)
+    for (const nextCoord of dependents.get(current) || []) {
+      const nextDeg = inDegree.get(nextCoord) - 1
+      inDegree.set(nextCoord, nextDeg)
+      if (nextDeg === 0) {
+        ready.push(nextCoord)
+        ready.sort(compareCoords)
+      }
+    }
+  }
+  const hasDependencyCycle = orderedCoords.length < moduleNodes.length
+  if (hasDependencyCycle) {
+    const seen = new Set(orderedCoords)
+    for (const mod of moduleNodes.slice().sort((a, b) => a.artifactId.localeCompare(b.artifactId))) {
+      if (!seen.has(mod.coord)) orderedCoords.push(mod.coord)
+    }
+  }
+
+  const orderedModules = orderedCoords.map(coord => reachable.get(coord))
+  let parentAggregator = null
+  for (const agg of aggregators) {
+    const reactorModules = orderedModules[0] === agg ? orderedModules.slice(1) : orderedModules
+    if (reactorModules.length && reactorModules.every(mod => !mod.isAggregator && agg.moduleArgByDir?.has(mod.directory))) {
+      parentAggregator = {
+        directory: agg.directory,
+        name: basename(agg.directory),
+        moduleArgs: reactorModules.map(mod => agg.moduleArgByDir.get(mod.directory)),
+      }
+      break
+    }
+  }
+
+  const syncReactor = !parentAggregator && !hasDependencyCycle
+    ? findSyncReactor(orderedModules, aggregatorsByModule) : undefined
+  const relatedModules = orderedModules.map(mod => ({
+    name: mod.artifactId,
+    groupId: mod.groupId,
+    artifactId: mod.artifactId,
+    version: mod.version,
+    classesDirectory: mod.classesDirectory,
+    sourceDirectory: mod.sourceDirectory,
+    packaging: mod.packaging,
+    isAggregator: mod.isAggregator,
+    directory: mod.directory,
+    hasRebelXml: mod.hasRebelXml,
+  }))
+  return { relatedModules, parentAggregator, ...(syncReactor ? { syncReactor } : {}) }
+}
+
+export function withF9MavenProfile(project, profile) {
+  const profiles = project.maven?.profileTopologies
+  if (!profile || !profiles || !Object.hasOwn(profiles, profile)) return project
+  return { ...project, maven: { ...project.maven, syncReactor: undefined, ...profiles[profile] } }
 }
 
 export async function inspectProject(directory, options = {}) {

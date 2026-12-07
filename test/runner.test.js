@@ -632,6 +632,8 @@ test('F9 JRebel mounts resolved workspace JARs, reports monitored modules and re
   const [dependencyCheck, startup] = commands
   assert.ok(dependencyCheck.argv.includes('dependency:list'))
   assert.ok(dependencyCheck.argv.includes('-Pmicro'))
+  assert.ok(dependencyCheck.argv.includes('-o'))
+  assert.ok(!dependencyCheck.argv.includes('-U'))
   assert.doesNotMatch(dependencyCheck.env.MAVEN_OPTS, /agentpath|jdwp/)
   assert.ok(startup.argv.includes('tomcat7:run'))
   assert.ok(startup.argv.includes('-Pmicro'))
@@ -660,8 +662,13 @@ test('F9 JRebel mounts resolved workspace JARs, reports monitored modules and re
     + '<version>1</version></parent><artifactId>web</artifactId><packaging>war</packaging></project>'
   await writeFile(join(web, 'pom.xml'), childPom)
   const inheritedApp = { ...app, maven: { ...app.maven, tomcat7Inherited: true } }
-  await runner.restart(inheritedApp, { jrebel: true })
+  await runner.restart(inheritedApp, { jrebel: true, updateSnapshots: true })
+  const refreshedDependencyCheck = commands.at(-2).argv
+  assert.ok(refreshedDependencyCheck.includes('dependency:list'))
+  assert.ok(refreshedDependencyCheck.includes('-U'))
+  assert.ok(!refreshedDependencyCheck.includes('-o'))
   const inheritedArgs = commands.at(-1).argv
+  assert.ok(inheritedArgs.includes('-U'))
   assert.ok(inheritedArgs.includes('-f'))
   const inheritedLaunch = join(web, inheritedArgs[inheritedArgs.indexOf('-f') + 1])
   const inheritedXml = await readFile(inheritedLaunch, 'utf8')
@@ -851,6 +858,62 @@ test('F9 loose modules build sequentially in order, fail fast on prebuild error,
   await runner.dispose()
 })
 
+test('F9 clean uses the selected topology, leaves the app stopped, and excludes concurrent builds', async t => {
+  const { runner, processes, commands } = fixture({
+    checkMavenLauncher: async () => {}, checkJavaHome: async () => {}, checkFileExists: async () => {},
+  })
+  t.after(() => runner.dispose())
+  const root = join(f9Project.directory, '..')
+  const modules = [
+    { directory: root, packaging: 'pom', name: 'parent' },
+    { directory: join(root, 'micro shared'), packaging: 'jar', name: 'shared' },
+    { directory: join(root, 'micro service'), packaging: 'jar', name: 'service' },
+  ]
+  const app = { ...f9Project, maven: { ...f9Project.maven, profileTopologies: {
+    micro: { relatedModules: modules, parentAggregator: { directory: root, moduleArgs: ['micro shared', 'micro service'] } },
+  } } }
+  const building = runner.hotCompile(app, { mode: 'clean', profile: 'micro', updateSnapshots: true, moduleSyncMode: 'parallel' })
+  await tick()
+  assert.equal(runner.status(app.directory).compiling, true)
+  await assert.rejects(runner.start(app), /正在.*构建/)
+  await assert.rejects(runner.hotCompile(app, { mode: 'sync' }), /正在.*构建/)
+  assert.equal(commands[0].cwd, root)
+  assert.deepEqual(commands[0].argv.slice(-4), ['-U', '-N', 'install', '-DskipTests'])
+  processes[0].exit(0)
+  await tick()
+  assert.deepEqual(commands[1].argv.slice(-8), ['-U', '-pl', 'micro shared,micro service', '-T', '2', 'clean', 'install', '-DskipTests'])
+  processes[1].exit(0)
+  await tick()
+  assert.deepEqual(commands[2].argv.slice(-4), ['-Pmicro', '-U', 'clean', 'compile'])
+  processes[2].exit(0)
+  const result = await building
+  assert.equal(result.compileState.status, 'ok')
+  assert.equal(result.active, false)
+  assert.equal(commands.length, 3)
+
+  const single = runner.hotCompile(app, { mode: 'clean', profile: '' })
+  await tick()
+  assert.deepEqual(commands[3].argv.slice(-2), ['clean', 'compile'])
+  assert.ok(!commands[3].argv.some(arg => arg.startsWith('-P') || arg === '-U'))
+  processes[3].exit(7)
+  assert.match((await single).compileState.message, /epoint-web.*退出码 7/)
+
+  await runner.start(app, { profile: 'micro', syncModules: false })
+  await assert.rejects(runner.hotCompile(app, { mode: 'clean' }), /请先停止后端服务/)
+  const activeSync = runner.hotCompile(app, { mode: 'sync', profile: '' })
+  await tick()
+  await assert.rejects(runner.restart(app), /正在.*构建/)
+  for (let i = 5; i <= 6; i++) {
+    assert.ok(!commands[i].argv.includes('-Pmicro'))
+    processes[i].exit(0)
+    await tick()
+  }
+  assert.deepEqual(commands[7].argv.slice(-2), ['-Pmicro', 'compile'])
+  processes[7].exit(0)
+  assert.equal((await activeSync).compileState.status, 'ok')
+  await runner.stop(app.directory)
+})
+
 test('F9 parallel sync installs parent POMs before one reactor and stops on cancel or failure', async t => {
   const root = 'D:\\Workspace With Spaces\\bridge'
   const app = {
@@ -877,6 +940,10 @@ test('F9 parallel sync installs parent POMs before one reactor and stops on canc
   assert.equal(commands[0].cwd, app.maven.relatedModules[0].directory)
   assert.ok(commands[0].argv.includes('-N'))
   assert.ok(!commands[0].argv.includes('-T'))
+  const overlap = runner.hotCompile(app, { mode: 'sync' }).then(() => '', error => error.message)
+  await tick()
+  assert.equal(commands.length, 1)
+  assert.match(await overlap, /正在准备启动/)
   processes[0].exit(0)
   await tick()
   assert.equal(commands.length, 2)

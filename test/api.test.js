@@ -189,9 +189,12 @@ test('discovers F9 via API, updates pom.xml, and accepts authorized one-time dep
     '  <packaging>war</packaging>',
     '  <properties><maven.tomcat.port>8080</maven.tomcat.port><maven.tomcat.path>/${project.artifactId}</maven.tomcat.path></properties>',
     '  <build><plugins><plugin><groupId>org.apache.tomcat.maven</groupId><artifactId>tomcat7-maven-plugin</artifactId></plugin></plugins></build>',
+    '  <profiles><profile><id>micro</id><dependencies><dependency><groupId>${project.groupId}</groupId><artifactId>micro-lib</artifactId></dependency></dependencies></profile></profiles>',
     '</project>',
   ].join('\n'))
   await writeFile(join(warDir, 'src', 'main', 'resources', 'jdbc.properties'), 'url=jdbc:mysql://127.0.0.1:3306/f9\nusername=sa\npassword=secret-f9\n')
+  await mkdir(join(ws, 'micro-lib'))
+  await writeFile(join(ws, 'micro-lib', 'pom.xml'), '<project><groupId>com.epoint.frame</groupId><artifactId>micro-lib</artifactId><version>1</version></project>')
 
   const workspace = { id: 'f9-ws', title: 'F9 开发', path: ws }
   const routes = new Map()
@@ -220,6 +223,8 @@ test('discovers F9 via API, updates pom.xml, and accepts authorized one-time dep
   assert.equal(stateBody.projects.length, 1)
   assert.equal(stateBody.projects[0].framework, 'f9')
   assert.equal(stateBody.projects[0].port, 8080)
+  assert.deepEqual(stateBody.projects[0].maven.relatedModules, [])
+  assert.deepEqual(stateBody.projects[0].maven.profileTopologies.micro.relatedModules.map(mod => mod.name), ['micro-lib'])
   assert.doesNotMatch(JSON.stringify(stateBody), /secret-f9/)
 
   const projectPath = stateBody.projects[0].directory
@@ -283,6 +288,35 @@ test('discovers F9 via API, updates pom.xml, and accepts authorized one-time dep
     assert.equal((await sync.json()).updateSnapshotsApplied, updateSnapshots === true ? true : undefined)
   }
   assert.deepEqual(commands.map(argv => argv.includes('-U')), [true, false, false])
+
+  const mavenAction = (action, fields) => call('/api/f10-runner/action', 'POST', {
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({ action, workspace: 'f9-ws', project: projectPath, javaHome, mavenBin, ...fields }),
+  })
+  const badProfile = await mavenAction('clean-modules', { profile: 'missing' })
+  assert.equal(badProfile.status, 400)
+  assert.match((await badProfile.json()).error, /没有这个依赖配置/)
+  const scopedSync = await mavenAction('sync-modules', { profile: 'micro' })
+  assert.equal((await scopedSync.json()).runtime.compileState.status, 'ok')
+  assert.deepEqual(commands.slice(-2).map(argv => argv.slice(argv.indexOf('-B') + 1)), [
+    ['install', '-DskipTests'], ['-Pmicro', 'compile'],
+  ])
+  const commandCount = commands.length
+  const staleClean = await mavenAction('clean-modules', { profile: 'micro', expectedModules: [] })
+  assert.equal(staleClean.status, 400)
+  assert.match((await staleClean.json()).error, /重新确认清理范围/)
+  assert.equal(commands.length, commandCount)
+  const clean = await mavenAction('clean-modules', {
+    profile: 'micro', updateSnapshots: true,
+    expectedModules: stateBody.projects[0].maven.profileTopologies.micro.relatedModules.map(mod => mod.directory),
+  })
+  const cleaned = await clean.json()
+  assert.equal(cleaned.runtime.compileState.mode, 'clean')
+  assert.equal(cleaned.runtime.compileState.status, 'ok')
+  assert.equal(cleaned.runtime.active, false)
+  assert.deepEqual(commands.slice(-2).map(argv => argv.slice(argv.indexOf('-B') + 1)), [
+    ['-U', 'clean', 'install', '-DskipTests'], ['-Pmicro', '-U', 'clean', 'compile'],
+  ])
 
   await writeFile(join(ws, 'pom.xml'), '<project><groupId>com.epoint.frame</groupId><artifactId>epoint-frame-dependency</artifactId><version>9.5.0-sp3</version><packaging>pom</packaging></project>')
   const direct = await (await call('/api/f10-runner/state?session=web-only', 'GET')).json()

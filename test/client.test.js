@@ -35,10 +35,15 @@ async function loadPanel(fetch, initialPrefs = {}, schedule = () => 0, updateEff
   }
   const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
   let prefs = JSON.stringify(initialPrefs)
+  const windowListeners = new Map()
   runInNewContext(source, {
     window: {
       __ModuleLoader__: { load: ({ factory }) => { plugin = factory(() => react) } },
-      addEventListener() {},
+      addEventListener(type, listener) {
+        if (!windowListeners.has(type)) windowListeners.set(type, new Set())
+        windowListeners.get(type).add(listener)
+      },
+      removeEventListener(type, listener) { windowListeners.get(type)?.delete(listener) },
     },
     document: { createElement: () => ({}), head: { appendChild() {} } },
     localStorage: { getItem: () => prefs, setItem: (_key, value) => { prefs = value } },
@@ -69,7 +74,23 @@ async function loadPanel(fetch, initialPrefs = {}, schedule = () => 0, updateEff
     state.length = 0
     mounted = false
   }
+  render.dispatchWindowEvent = (type, event) => {
+    for (const listener of windowListeners.get(type) || []) listener(event)
+  }
   return render
+}
+
+function textContent(node) {
+  if (node == null || typeof node === 'boolean') return ''
+  if (typeof node === 'string' || typeof node === 'number') return String(node)
+  if (Array.isArray(node)) return node.map(textContent).join('')
+  return textContent(node.children)
+}
+
+function hasText(node, text) {
+  if (node === text) return true
+  if (!node || typeof node !== 'object') return false
+  return (node.children || []).some(child => hasText(child, text))
 }
 
 function findElement(node, match) {
@@ -282,61 +303,214 @@ test('environment quick fill saves typed paths and fills unchanged invalid entri
   assert.deepEqual(saved, [{ f10: { gradleLauncher: typedGradle }, f9: { mavenBin: detectedMaven } }])
 })
 
-test('F9 panel applies force refresh to the next Maven action only', async () => {
+test('F9 Maven menu follows the selected profiles and offers one-time refresh and confirmed cleaning', async () => {
   const project = {
     framework: 'f9', name: 'epoint-web', directory: 'D:\\ws\\epoint-web', port: 8080,
-    maven: { relatedModules: [{ name: 'parent', packaging: 'pom' }, { name: 'business', packaging: 'jar' }] },
+    profiles: ['micro'],
+    maven: { relatedModules: [], profileTopologies: { micro: {
+      relatedModules: [
+        { name: 'parent', packaging: 'pom', directory: 'D:\\ws' },
+        { name: 'business', packaging: 'jar', directory: 'D:\\ws\\business' },
+      ],
+    } } },
   }
   const actions = []
-  const runtime = { status: 'idle', active: false }
+  let runtime = { status: 'idle', active: false }
   const render = await loadPanel(async (url, options) => {
     if (url.startsWith('/api/f10-runner/state?')) {
       return Response.json({ projects: [project], selected: project.directory, runtime })
     }
+    if (url.startsWith('/api/f10-runner/system/ports?')) return Response.json({ ports: [] })
     if (url === '/api/f10-runner/action') {
-      actions.push(JSON.parse(options.body))
-      if (actions.length === 1) return Response.json({ error: '端口已被占用' }, { status: 409 })
-      return Response.json({
-        project,
-        runtime: actions.length === 2 ? { ...runtime, status: 'failed' } : runtime,
-        updateSnapshotsApplied: actions.length === 3,
-      })
+      const action = JSON.parse(options.body)
+      actions.push(action)
+      if (action.action === 'sync-modules') return Response.json({ error: '同步失败' }, { status: 400 })
+      if (action.action === 'start' && action.updateSnapshots) {
+        runtime = { status: 'running', active: true, selectedProfile: action.profile }
+      }
+      if (action.action === 'restart') runtime = { ...runtime, compiling: true }
+      return Response.json({ project, runtime })
     }
     assert.fail(`Unexpected request ${url}`)
-  }, { viewMode: 'app', selected: project.directory })
+  }, { viewMode: 'app', selected: project.directory }, () => 0, true)
   const tick = () => new Promise(resolve => setImmediate(resolve))
-  const refresh = () => findElement(render(), node => node.type === 'label' && node.children.includes('强制刷新依赖 (-U)'))?.children[0]
-  const click = label => {
-    const button = findElement(render(), node => node.type === 'button' && node.children.some(child => child?.children?.includes(label)))
-    assert.ok(button, `button ${label} is visible`)
-    button.props.onClick({ stopPropagation() {} })
+  const button = label => {
+    const tree = render()
+    const lookup = label === '启动' || label === '重启'
+      ? findElement(tree, node => node.props.className === 'f10-head-actions') : tree
+    return findElement(lookup, node => node.type === 'button' && hasText(node, label))
+  }
+  const click = label => { assert.ok(button(label), label); button(label).props.onClick({ stopPropagation() {} }) }
+  const dialog = () => findElement(render(), node => node.props['aria-labelledby'] === 'f10-maven-clean-title')
+
+  render()
+  await tick()
+  const trigger = button('依赖与重建 ▾')
+  assert.ok(findElement(trigger, node => node.type === 'svg'))
+  click('依赖与重建 ▾')
+  assert.equal(button('依赖与重建 ▾').props['aria-expanded'], true)
+  assert.ok(findElement(render(), node => node.props.id === 'f10-maven-menu'
+    && node.children.some(child => child?.props?.className === 'f10-maven-sep' && child?.props?.role === 'separator')))
+  assert.equal(button('拉取最新依赖并同步模块'), undefined)
+  assert.match(button('拉取最新依赖并启动').props.title, /Maven -U/)
+  click('清理缓存并重编…')
+  assert.ok(hasText(dialog(), '清理缓存并重新编译'))
+  assert.ok(hasText(dialog(), '仅清理编译缓存（target 目录），不会删除源码和配置文件；完成后需手动启动服务。'))
+  assert.ok(findElement(dialog(), node => node.type === 'code' && node.props.className === 'f10-maven-cmd' && node.children.includes('clean compile')))
+  assert.equal(findElement(dialog(), node => node.type === 'code' && node.children.includes('clean install -DskipTests')), undefined)
+  click('取消')
+  click('依赖与重建 ▾')
+  assert.equal(button('依赖与重建 ▾').props['aria-expanded'], true)
+  render.dispatchWindowEvent('keydown', { key: 'Escape', preventDefault() {} })
+  assert.equal(button('依赖与重建 ▾').props['aria-expanded'], false)
+  click('依赖与重建 ▾')
+  assert.equal(button('依赖与重建 ▾').props['aria-expanded'], true)
+  render.dispatchWindowEvent('pointerdown', { target: {} })
+  assert.equal(button('依赖与重建 ▾').props['aria-expanded'], false)
+
+  findElement(render(), node => node.props.id === 'f10-profile-select').props.onChange({ target: { value: 'micro' } })
+  assert.ok(findElement(render(), node => node.children.includes('含 1 个源码模块 (business)')))
+  assert.ok(findElement(render(), node => node.type === 'label' && node.children.includes('启动前同步模块')))
+  click('依赖与重建 ▾')
+  assert.match(button('拉取最新依赖并同步模块').props.title, /Maven -U/)
+  click('拉取最新依赖并同步模块')
+  await tick()
+  assert.equal(button('依赖与重建 ▾').props['aria-expanded'], false)
+  click('启动')
+  await tick()
+  click('依赖与重建 ▾')
+  click('清理缓存并重编…')
+  const items = []
+  ;(function collectLi(node) {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node)) { node.forEach(collectLi); return }
+    if (node.type === 'li') items.push(node)
+    ;(node.children || []).forEach(collectLi)
+  })(dialog())
+  assert.equal(items.length, 3)
+  assert.ok(textContent(items[0]).includes('parent') && textContent(items[0]).includes('安装父工程配置') && textContent(items[0]).includes('-N install -DskipTests'))
+  assert.ok(textContent(items[1]).includes('business') && textContent(items[1]).includes('清理并重装本地模块') && textContent(items[1]).includes('clean install -DskipTests'))
+  assert.ok(textContent(items[2]).includes('清理并重新编译') && textContent(items[2]).includes('micro') && textContent(items[2]).includes('clean compile'))
+  assert.ok(findElement(dialog(), node => node.type === 'label' && hasText(node, '同时强制联网拉取最新远程依赖（Maven -U）')))
+  const refresh = findElement(dialog(), node => node.type === 'input' && node.props.type === 'checkbox')
+  assert.equal(refresh.props.checked, false)
+  refresh.props.onChange({ target: { checked: true } })
+  click('确认重建')
+  await tick()
+  assert.equal(dialog(), undefined)
+  click('依赖与重建 ▾')
+  click('拉取最新依赖并启动')
+  await tick()
+  click('依赖与重建 ▾')
+  const cleanItem = button('清理缓存并重编…')
+  assert.equal(cleanItem.props['aria-disabled'], true)
+  assert.match(cleanItem.props.title, /需先停止服务/)
+  assert.ok(findElement(cleanItem, node => node.props.className === 'f10-maven-item-badge' && hasText(node, '需先停止服务')))
+  assert.match(button('拉取最新依赖并重启').props.title, /Maven -U/)
+  click('拉取最新依赖并重启')
+  await tick()
+  assert.equal(button('依赖与重建 ▾').props.disabled, true)
+  assert.equal(button('重启').props.disabled, true)
+  assert.equal(button('调试').props.disabled, false)
+  assert.deepEqual(actions.map(action => [action.action, action.profile, action.updateSnapshots]), [
+    ['sync-modules', 'micro', true], ['start', 'micro', undefined], ['clean-modules', 'micro', true],
+    ['start', 'micro', true], ['restart', undefined, true],
+  ])
+  assert.deepEqual(actions[2].expectedModules, ['D:\\ws', 'D:\\ws\\business'])
+})
+
+test('F9 clean runs in background for the target project without blocking sibling apps', async () => {
+  const f9 = {
+    framework: 'f9', name: 'epoint-web', directory: 'D:\\ws\\epoint-web', groupPath: 'D:\\ws', groupName: 'ws', port: 8080,
+    maven: { relatedModules: [{ name: 'business', packaging: 'jar', directory: 'D:\\ws\\business' }] },
+  }
+  const sibling = {
+    framework: 'frontend', name: 'web-ui', directory: 'D:\\ws\\web-ui', groupPath: 'D:\\ws', groupName: 'ws', port: 5173,
+    web: { depsInstalled: true },
+  }
+  const runtimes = {
+    [f9.directory]: { status: 'idle', active: false },
+    [sibling.directory]: { status: 'running', active: true },
+  }
+  let finishClean
+  const actions = []
+  const render = await loadPanel(async (url, options) => {
+    if (url.startsWith('/api/f10-runner/state?')) {
+      return Response.json({
+        projects: [
+          { ...f9, runtime: runtimes[f9.directory] },
+          { ...sibling, runtime: runtimes[sibling.directory] },
+        ],
+        selected: f9.directory,
+        runtime: runtimes[f9.directory],
+      })
+    }
+    if (url.startsWith('/api/f10-runner/system/ports?')) return Response.json({ ports: [] })
+    if (url === '/api/f10-runner/action') {
+      const action = JSON.parse(options.body)
+      actions.push(action)
+      if (action.action === 'clean-modules') {
+        await new Promise(resolve => { finishClean = resolve })
+        return Response.json({ project: f9, runtime: { status: 'idle', active: false, compileState: { status: 'ok', mode: 'clean' } } })
+      }
+      return Response.json({ project: sibling, runtime: { status: 'stopped', active: false } })
+    }
+    assert.fail(`Unexpected request ${url}`)
+  }, { viewMode: 'app', selected: f9.directory }, () => 0, true)
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+  const headButton = label => {
+    const actionsBar = findElement(render(), node => node.props.className === 'f10-head-actions')
+    return findElement(actionsBar, node => node.type === 'button' && hasText(node, label))
   }
 
   render()
   await tick()
-  assert.ok(findElement(render(), node => node.children.includes('含 1 个源码模块 (business)')))
-  assert.equal(refresh()?.props.checked, false)
-  refresh().props.onChange({ target: { checked: true } })
-  click('同步模块')
-  await tick()
-  assert.equal(refresh()?.props.checked, true)
-  click('启动')
-  await tick()
-  assert.equal(refresh()?.props.checked, true)
+  const mavenBtn = headButton('依赖与重建 ▾')
+  mavenBtn.props.ref.current = {
+    focus() {},
+    getBoundingClientRect: () => ({ right: 330 }),
+    closest: () => ({ getBoundingClientRect: () => ({ left: 10 }) }),
+  }
+  mavenBtn.props.onClick()
+  assert.doesNotMatch(findElement(render(), node => node.props.id === 'f10-maven-menu').props.className, /f10-maven-menu--left/)
+  mavenBtn.props.onClick()
+  mavenBtn.props.ref.current = {
+    focus() {},
+    getBoundingClientRect: () => ({ right: 270 }),
+    closest: () => ({ getBoundingClientRect: () => ({ left: 10 }) }),
+  }
+  mavenBtn.props.onClick()
+  assert.match(findElement(render(), node => node.props.id === 'f10-maven-menu').props.className, /f10-maven-menu--left/)
+  findElement(render(), node => node.type === 'button' && hasText(node, '清理缓存并重编…')).props.onClick()
+  findElement(render(), node => node.type === 'button' && hasText(node, '确认重建')).props.onClick()
+
+  assert.equal(headButton('重建中…')?.props.disabled, true)
+  assert.equal(headButton('启动')?.props.disabled, true)
+  assert.equal(headButton('调试')?.props.disabled, true)
+  assert.equal(headButton('同步模块')?.props.disabled, true)
+  assert.equal(headButton('同步中…'), undefined)
+  assert.equal(headButton('移出此应用')?.props.disabled, true)
 
   findElement(render(), node => node.props.title === '返回所属文件夹全局总览').props.onClick()
-  const card = findElement(render(), node => node.props.className === 'f10-ov-card')
-  const folderStart = findElement(card, node => node.type === 'button' && node.children.includes('启动'))
-  assert.ok(folderStart)
-  folderStart.props.onClick()
+  const cards = []
+  ;(function walk(node) {
+    if (!node || typeof node !== 'object') return
+    if (Array.isArray(node)) { for (const child of node) walk(child); return }
+    if (node.props?.className === 'f10-ov-card') cards.push(node)
+    for (const child of node.children || []) walk(child)
+  })(render())
+  const f9Card = cards.find(card => findElement(card, node => node.children.includes('epoint-web')))
+  const feCard = cards.find(card => findElement(card, node => node.children.includes('web-ui')))
+  assert.equal(findElement(f9Card, node => node.type === 'button' && node.children.includes('启动')).props.disabled, true)
+  const feStop = findElement(feCard, node => node.type === 'button' && node.children.includes('停止'))
+  assert.equal(feStop.props.disabled, false)
+  feStop.props.onClick()
   await tick()
-  findElement(render(), node => node.props.className === 'f10-ov-name').props.onClick()
-  assert.equal(refresh()?.props.checked, false)
-  click('启动')
-  await tick()
-  assert.deepEqual(actions.map(action => [action.action, action.updateSnapshots]), [
-    ['sync-modules', true], ['start', true], ['start', true], ['start', undefined],
+  assert.deepEqual(actions.map(action => [action.action, action.project]), [
+    ['clean-modules', f9.directory], ['stop', sibling.directory],
   ])
+  finishClean()
+  await tick()
 })
 
 test('F9 defaults to a serial reactor and sends the saved build mode from both app and folder views', async () => {
@@ -349,25 +523,36 @@ test('F9 defaults to a serial reactor and sends the saved build mode from both a
   }
   const actions = []
   const runtime = { status: 'idle', active: false }
+  const config = { framework: 'f9', application: {}, jdbc: {}, maven: {}, frame: {} }
   const render = await loadPanel(async (url, options) => {
     if (url.startsWith('/api/f10-runner/state?')) return Response.json({ projects: [project], selected: project.directory, runtime })
     if (url === '/api/f10-runner/action') {
       actions.push(JSON.parse(options.body))
       return Response.json({ project, runtime })
     }
+    if (url.startsWith('/api/f10-runner/config?')) return Response.json(config)
+    if (url.startsWith('/api/f10-runner/system/ports?')) return Response.json({ ports: [] })
+    if (url === '/api/f10-runner/config') return Response.json({ config })
     assert.fail('Unexpected request ' + url)
-  }, { viewMode: 'app', selected: project.directory })
+  }, { viewMode: 'app', selected: project.directory }, () => 0, true)
   const tick = () => new Promise(resolve => setImmediate(resolve))
   const mode = () => findElement(render(), node => node.type === 'select' && node.props.id === 'f10-module-sync-mode')
   render()
   await tick()
+  assert.equal(mode(), undefined)
+  findElement(render(), node => node.type === 'button' && node.children.includes('项目配置')).props.onClick()
+  render()
+  await tick()
   assert.equal(mode()?.props.value, 'reactor')
   mode().props.onChange({ target: { value: 'parallel' } })
+  findElement(render(), node => node.type === 'button' && node.children.includes('保存配置')).props.onClick()
+  await tick()
   const sync = findElement(render(), node => node.type === 'button' && node.children.some(child => child?.children?.includes('同步模块')))
   sync.props.onClick({ stopPropagation() {} })
   await tick()
   findElement(render(), node => node.props.title === '返回所属文件夹全局总览').props.onClick()
   const card = findElement(render(), node => node.props.className === 'f10-ov-card')
+  assert.equal(findElement(card, node => hasText(node, '依赖与重建 ▾')), undefined)
   findElement(card, node => node.type === 'button' && node.children.includes('启动')).props.onClick()
   await tick()
   assert.deepEqual(actions.map(action => [action.action, action.moduleSyncMode]), [['sync-modules', 'parallel'], ['start', 'parallel']])

@@ -69,6 +69,57 @@ test('identifies an F10 Web root from a workspace and reads only startup setting
   assert.doesNotMatch(JSON.stringify(project), /fixture-secret/)
 })
 
+test('discovers a convention-based F10 application alongside its Vite frontend', async t => {
+  const workspace = await mkdtemp(join(tmpdir(), 'dsh f10 modules '))
+  t.after(() => rm(workspace, { recursive: true, force: true }))
+  const app = join(workspace, 'management-web')
+  const resources = join(app, 'src', 'main', 'resources')
+  const frontend = join(workspace, 'management-vue')
+  const library = join(workspace, 'shared')
+  await mkdir(resources, { recursive: true })
+  await mkdir(frontend)
+  await mkdir(library)
+  await writeFile(join(workspace, 'settings.gradle.kts'), 'rootProject.name = "example"\ninclude("management-web", "shared")\n')
+  await writeFile(join(workspace, 'build.gradle.kts'), 'allprojects { repositories { mavenLocal() } }\n')
+  await writeFile(join(library, 'build.gradle.kts'), 'plugins { `java-library` }\n')
+  await writeFile(join(app, 'build.gradle.kts'), [
+    'import buildlogic.WebPackagingExtension',
+    'plugins { id("example.spring-boot-app") }',
+    'extensions.configure<WebPackagingExtension> {',
+    '  mainClass.set("example.ManagementApplication")',
+    '  packageProfile.set("online")',
+    '}',
+  ].join('\n'))
+  await writeFile(join(resources, 'application.properties'), 'server.port=9085\nserver.servlet.context-path=/management\n')
+  await writeFile(join(frontend, 'package.json'), JSON.stringify({ scripts: { dev: 'node scripts/cli.mjs dev' } }))
+  await writeFile(join(frontend, 'vite.config.js'), 'export default {}\n')
+
+  const envContext = { effective: { f10: {}, frontend: {} } }
+  const projects = await discoverProjects(workspace, { envContext })
+  assert.deepEqual(projects.map(({ framework, directory }) => [framework, directory]), [
+    ['f10', app], ['frontend', frontend],
+  ])
+  const backend = await inspectProject(app, { envContext })
+  assert.equal(backend?.framework, 'f10')
+  assert.equal(backend.mainClass, 'example.ManagementApplication')
+  assert.equal(backend.defaultProfile, 'online')
+  assert.equal(backend.url, 'http://localhost:9085/management/')
+  assert.equal(backend.hasBootRunJvmArgs, false)
+
+  const logicDir = join(workspace, 'build-logic', 'src', 'main', 'kotlin')
+  await mkdir(logicDir, { recursive: true })
+  await writeFile(
+    join(workspace, 'settings.gradle.kts'),
+    'pluginManagement { includeBuild("build-logic") }\nrootProject.name = "example"\ninclude("management-web", "shared")\n',
+  )
+  await writeFile(
+    join(logicDir, 'example.spring-boot-app.gradle.kts'),
+    'tasks.withType<JavaExec>().matching { it.name == "bootRun" }.configureEach { jvmArgs("--add-opens=java.base/java.lang=ALL-UNNAMED") }\n',
+  )
+  const withConvention = await inspectProject(app, { envContext })
+  assert.equal(withConvention?.hasBootRunJvmArgs, true)
+})
+
 test('does not invent a URL for dynamic ports or accept a redirected context path', async t => {
   const { root } = await fixture(t)
   const properties = join(root, 'src', 'main', 'resources', 'application.properties')
@@ -254,6 +305,38 @@ test('includes a workspace root parent even when it is the only F9 build prerequ
   const container = join(workspace, '..')
   const siblingProject = { ...project, directory: join(container, 'sibling', 'web') }
   assert.equal(isContainerWorkspace([project, siblingProject], container).isContainerRoot, true)
+})
+
+test('discovers F9 module coordinates using inherited properties and the selected profile', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-f9-profile-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const writePom = async (name, body) => {
+    const directory = join(root, name)
+    await mkdir(directory, { recursive: true })
+    await writeFile(join(directory, 'pom.xml'), `<project>${body}</project>`)
+  }
+  const parent = '<parent><groupId>example</groupId><artifactId>root</artifactId><version>1</version></parent>'
+  const dependency = (group, artifact, scope = '') => `<dependency><groupId>${group}</groupId><artifactId>${artifact}</artifactId>${scope ? `<scope>${scope}</scope>` : ''}</dependency>`
+  await writePom('', '<groupId>example</groupId><artifactId>root</artifactId><version>1</version><packaging>pom</packaging>'
+    + '<properties><shared.name>shared</shared.name></properties>'
+    + '<modules><module>web</module><module>shared</module><module>normal</module><module>micro</module><module>unused</module></modules>')
+  await writePom('shared', parent + '<artifactId>shared</artifactId>')
+  for (const id of ['normal', 'micro', 'unused']) await writePom(id, parent + `<artifactId>${id}</artifactId>`)
+  await writePom('web', parent + '<artifactId>epoint-web</artifactId><packaging>war</packaging>'
+    + '<build><plugins><plugin><artifactId>tomcat7-maven-plugin</artifactId></plugin></plugins></build>'
+    + `<dependencies>${dependency('${project.groupId}', '${shared.name}')}</dependencies>`
+    + `<dependencyManagement><dependencies>${dependency('example', 'unused')}</dependencies></dependencyManagement>`
+    + `<profiles><profile><id>normal</id><activation><activeByDefault>true</activeByDefault></activation><dependencies>${dependency('${parent.groupId}', 'normal')}</dependencies></profile>`
+    + `<profile><id>micro</id><properties><library>micro</library></properties><dependencies>${dependency('${project.parent.groupId}', '${library}')}${dependency('example', 'unused', 'test')}</dependencies></profile></profiles>`)
+  const options = { envContext: { effective: { f9: {}, frontend: {} } } }
+  const [app] = await discoverProjects(root, options)
+  const names = topology => topology.relatedModules.map(module => module.name).sort()
+  assert.deepEqual(names(app.maven), ['normal', 'root', 'shared'])
+  assert.deepEqual(names(app.maven.profileTopologies.normal), names(app.maven))
+  assert.deepEqual(names(app.maven.profileTopologies.micro), ['micro', 'root', 'shared'])
+  assert.deepEqual(app.maven.profileTopologies.micro.parentAggregator.moduleArgs, ['micro', 'shared'])
+  const direct = await inspectProject(join(root, 'web'), { ...options, workspaceRoot: root })
+  assert.deepEqual(direct.maven.profileTopologies, app.maven.profileTopologies)
 })
 
 test('finds a common F9 reactor across nested aggregation branches and selects only related sources', async t => {
