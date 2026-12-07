@@ -11,6 +11,7 @@ import {
 } from './config.js'
 import { computeFolderGroups, discoverProjects, inspectProject } from './project.js'
 import { createRunner } from './runner.js'
+import { searchProjectFiles } from './search.js'
 import { createSettingsStore } from './settings.js'
 import { createUpdateChecker } from './update.js'
 import {
@@ -889,6 +890,13 @@ export function apply(ctx, options = {}) {
       return json(await listSourceTree(found.project, moduleName))
     }
     return json(await listSourceFiles(found.project, query.get('q') || ''))
+  })
+
+  route('/search', 'GET', async request => {
+    const query = new URL(request.url, 'http://localhost').searchParams
+    const found = await findProjectInScope(query.get('session'), query.get('workspace'), query.get('project'))
+    if (found.error) return json({ error: found.error }, found.status)
+    return json(await searchProjectFiles(found.project.directory, query.get('q') || ''))
   })
 
   route('/debug/action', 'POST', async request => {

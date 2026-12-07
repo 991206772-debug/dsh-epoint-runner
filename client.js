@@ -215,6 +215,14 @@ window.__ModuleLoader__.load({
       '.f10-field-label{font-size:11.5px;color:var(--f10-faint);display:flex;align-items:center;justify-content:space-between;gap:6px}',
       '.f10-input-group{display:flex;gap:6px;align-items:center}',
       '.f10-input-group input{flex:1 1 auto;min-width:0}',
+      '.f10-grep-list{max-height:48vh;overflow:auto;border:1px solid var(--f10-line);border-radius:6px;background:var(--f10-surface)}',
+      '.f10-grep-file+.f10-grep-file{border-top:1px solid var(--f10-line)}',
+      '.f10-grep-file-head{display:flex;align-items:center;gap:6px;padding:5px 8px;background:var(--f10-raised);position:sticky;top:0;z-index:1}',
+      '.f10-grep-file-head .f10-path{flex:1 1 auto;min-width:0}',
+      '.f10-grep-hit{display:flex;align-items:baseline;gap:8px;padding:3px 10px 3px 14px;font-size:12px}',
+      '.f10-grep-hit:hover{background:var(--f10-hover-bg)}',
+      '.f10-grep-line{flex:none;min-width:36px;text-align:right;color:var(--f10-faint);font-size:11px;font-variant-numeric:tabular-nums}',
+      '.f10-grep-text{min-width:0;white-space:pre-wrap;word-break:break-all;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:11.5px}',
       '.f10-editor{flex:1 1 auto;min-height:260px;width:100%;resize:none;border:1px solid var(--f10-code-line);border-radius:8px;background:var(--f10-code-bg);color:var(--f10-code-ink);padding:12px;font:12px/1.6 "Cascadia Code",Consolas,"Microsoft YaHei",monospace;tab-size:4}',
       '.f10-empty-panel{margin:auto;max-width:480px;border:1px solid var(--f10-line);border-radius:10px;background:var(--f10-raised);padding:18px;display:flex;flex-direction:column;gap:10px}',
       '.f10-ov-card{border:1px solid var(--f10-line);border-radius:8px;background:var(--f10-raised);padding:11px 13px;display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;transition:border-color .15s}',
@@ -681,6 +689,10 @@ window.__ModuleLoader__.load({
       const [modalError, setModalError] = useState('')
       const [modalBusy, setModalBusy] = useState(false)
       const [picking, setPicking] = useState(false)
+      const [grepQuery, setGrepQuery] = useState('')
+      const [grepResult, setGrepResult] = useState(null)
+      const [grepBusy, setGrepBusy] = useState(false)
+      const grepRunRef = useRef(0)
       const [cleanChecked, setCleanChecked] = useState({})
       const [envData, setEnvData] = useState(null)
       const [envDraft, setEnvDraft] = useState(null)
@@ -836,6 +848,22 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (follow && consoleRef.current) consoleRef.current.scrollTop = consoleRef.current.scrollHeight
       }, [logs.length, logs.at(-1), follow, search, errorsOnly, activeTab, effectiveViewMode])
+
+      // IDEA 风格 Ctrl+Shift+F 全局搜索弹窗；捕获阶段监听，避免被宿主页面快捷键抢占
+      useEffect(() => {
+        function onKeyDown(event) {
+          if (event.ctrlKey && event.shiftKey && !event.altKey && !event.metaKey && event.key.toLowerCase() === 'f') {
+            event.preventDefault()
+            event.stopPropagation()
+            setModalError('')
+            setModalMode('grep')
+          } else if (event.key === 'Escape' && modalMode === 'grep') {
+            setModalMode('')
+          }
+        }
+        document.addEventListener('keydown', onKeyDown, true)
+        return () => document.removeEventListener('keydown', onKeyDown, true)
+      }, [modalMode])
 
       useEffect(() => {
         if (!project) return
@@ -1603,6 +1631,29 @@ window.__ModuleLoader__.load({
         }
       }
 
+      // 全局内容搜索：结果绑定最新一次请求，旧响应作废
+      async function runGlobalSearch() {
+        if (!project || !grepQuery.trim() || grepBusy) return
+        setGrepBusy(true)
+        const runId = ++grepRunRef.current
+        try {
+          const query = new URLSearchParams({
+            session: sessionId,
+            workspace,
+            project: project.directory,
+          })
+          query.set('q', grepQuery.trim())
+          const res = await json('/search?' + query)
+          if (grepRunRef.current === runId) setGrepResult(res)
+        } catch (error) {
+          if (grepRunRef.current === runId) {
+            setGrepResult({ query: grepQuery.trim(), elapsedMs: 0, totalMatches: 0, fileCount: 0, truncated: false, results: [], error: error.message })
+          }
+        } finally {
+          if (grepRunRef.current === runId) setGrepBusy(false)
+        }
+      }
+
       // 点选本地文件夹：与手动填写路径互通；桥不可用时提示改为手动输入
       async function browseFolder() {
         if (picking || modalBusy) return
@@ -2266,6 +2317,12 @@ window.__ModuleLoader__.load({
               onClick: () => { setModalError(''); setCleanChecked({}); setModalMode('clean') },
             }, '清理', hiddenTotal > 0 ? h('span', { className: 'f10-badge f10-badge--warn' }, String(hiddenTotal)) : null) : null,
             h('div', { className: 'f10-side-tools-right' },
+              project ? h('button', {
+                type: 'button',
+                className: 'f10-btn f10-btn--sm',
+                title: '全局搜索文件内容 (Ctrl+Shift+F)',
+                onClick: () => { setModalError(''); setModalMode('grep') },
+              }, icon('search'), '全局搜') : null,
               h('button', {
                 type: 'button',
                 className: 'f10-btn f10-btn--sm',
@@ -3693,6 +3750,49 @@ window.__ModuleLoader__.load({
               disabled: modalBusy || !addPathInput.trim(),
               onClick: () => { void addFolder() },
             }, modalBusy ? '扫描中…' : '扫描并加入列表'))))
+      } else if (modalMode === 'grep') {
+        const groups = grepResult?.results || []
+        modalNode = h('div', {
+          className: 'f10-modal-backdrop',
+          onClick: event => { if (event.target === event.currentTarget) setModalMode('') },
+        },
+        h('div', { className: 'f10-modal', role: 'dialog', 'aria-label': '全局搜索' },
+          h('div', { className: 'f10-modal-head' },
+            h('h3', null, '全局搜索'),
+            h('button', { type: 'button', className: 'f10-btn f10-btn--sm', onClick: () => setModalMode('') }, icon('close'), '关闭')),
+          h('div', { className: 'f10-modal-body' },
+            field(`在「${project ? (project.displayName || project.name) : '当前项目'}」中搜索文件内容（不区分大小写）`, h('div', { className: 'f10-input-group' },
+              h('input', {
+                type: 'text',
+                value: grepQuery,
+                placeholder: '输入内容关键字，例如方法名、配置项、中文文案…',
+                autoFocus: true,
+                onChange: event => setGrepQuery(event.target.value),
+                onKeyDown: event => { if (event.key === 'Enter') void runGlobalSearch() },
+              }),
+              h('button', {
+                type: 'button',
+                className: 'f10-btn f10-btn--primary',
+                disabled: grepBusy || !grepQuery.trim() || !project,
+                onClick: () => { void runGlobalSearch() },
+              }, grepBusy ? '扫描中…' : '搜索')), true),
+            !project ? h('div', { className: 'f10-notice' }, '请先在左侧选择一个项目，再进行全局搜索。') : null,
+            grepResult && !grepResult.error ? h('div', { style: { fontSize: '12px', color: 'var(--f10-faint)' } },
+              `共 ${grepResult.totalMatches || 0} 处匹配 · ${grepResult.fileCount || 0} 个文件 · 扫描 ${grepResult.filesScanned || 0} 个文件 / ${grepResult.elapsedMs || 0}ms`
+              + (grepResult.truncated ? ' · 结果过多已截断，请输入更精确的关键字' : '')) : null,
+            grepResult?.error ? h('div', { className: 'f10-notice f10-notice--error' }, grepResult.error) : null,
+            h('div', { className: 'f10-grep-list' },
+              groups.length ? groups.map(group => h('div', { key: group.path, className: 'f10-grep-file' },
+                h('div', { className: 'f10-grep-file-head', title: group.path },
+                  h('strong', { style: { fontSize: '12px' } }, group.name),
+                  group.truncated ? h('span', { className: 'f10-badge f10-badge--warn' }, '仅前 20 处') : h('span', { className: 'f10-badge' }, `${group.hits.length} 处`),
+                  h('span', { className: 'f10-path' }, group.relPath)),
+                group.hits.map(hit => h('div', { key: group.path + ':' + hit.line, className: 'f10-grep-hit' },
+                  h('span', { className: 'f10-grep-line' }, String(hit.line)),
+                  h('code', { className: 'f10-grep-text' }, highlightNeedle(hit.text, grepQuery.trim().toLowerCase(), group.path + ':' + hit.line))))))
+                : (grepResult && !grepBusy && !grepResult.error ? h('div', { style: { padding: '10px 8px', color: 'var(--f10-faint)', fontSize: '12px' } }, '没有匹配到文件内容。') : null))),
+          h('div', { className: 'f10-modal-foot' },
+            h('button', { type: 'button', className: 'f10-btn', onClick: () => setModalMode('') }, '关闭'))))
       } else if (modalMode === 'clean') {
         const selectedCleanPaths = assembledFolders
           .filter(f => f.activeCount === 0 && cleanChecked[normKey(f.path)])
