@@ -13,6 +13,22 @@ const output = {
   render: (_args, value) => [{ type: 'text', text: JSON.stringify(value) }],
 }
 
+function waitStep(ms, signal) {
+  if (signal?.aborted) return Promise.resolve()
+  return new Promise(resolve => {
+    const onAbort = () => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener?.('abort', onAbort)
+      resolve()
+    }, ms)
+    timer.unref?.()
+    signal?.addEventListener?.('abort', onAbort, { once: true })
+  })
+}
+
 export function registerRunnerTools(ctx, { runner, resolveProject, allowRestart, isDebugging = () => false, checkDb }) {
   const jobs = new Map()
 
@@ -86,8 +102,32 @@ export function registerRunnerTools(ctx, { runner, resolveProject, allowRestart,
     const tail = args.tailLogs ?? 0
     if (!Number.isInteger(tail) || tail < 0 || tail > 200) throw new Error('tailLogs 必须是 0 到 200 的整数。')
     if (args.checkDb !== undefined && typeof args.checkDb !== 'boolean') throw new Error('checkDb 必须是布尔值。')
+    const waitSeconds = args.waitSeconds ?? 0
+    if (!Number.isInteger(waitSeconds) || waitSeconds < 0 || waitSeconds > 30) {
+      throw new Error('waitSeconds 必须是 0 到 30 的整数。')
+    }
     const project = await target(args, exec)
-    const runtime = runner.status(project.directory, tail > 0)
+    let currentJob = jobs.get(project.directory)
+    const initialRunId = currentJob?.id ?? null
+    let runtime = runner.status(project.directory, tail > 0 && waitSeconds === 0)
+    const isStarting = (rt, job) => Boolean(job?.pending) || rt.status === 'starting'
+    if (waitSeconds > 0) {
+      if (isStarting(runtime, currentJob)) {
+        const deadline = Date.now() + waitSeconds * 1000
+        while (Date.now() < deadline) {
+          if (exec.signal?.aborted) throw new Error('查询状态已取消。')
+          const remaining = deadline - Date.now()
+          if (remaining <= 0) break
+          await waitStep(Math.min(200, remaining), exec.signal)
+          if (exec.signal?.aborted) throw new Error('查询状态已取消。')
+          currentJob = jobs.get(project.directory)
+          runtime = runner.status(project.directory, false)
+          if (!isStarting(runtime, currentJob)) break
+          if (initialRunId && currentJob?.id !== initialRunId) break
+        }
+      }
+      if (tail > 0) runtime = runner.status(project.directory, true)
+    }
     const result = snapshot(project, runtime, jobs.get(project.directory))
     if (tail) result.logs = (runtime.logs ?? []).slice(-tail).map(safeText)
     if (args.checkDb) {
@@ -98,13 +138,14 @@ export function registerRunnerTools(ctx, { runner, resolveProject, allowRestart,
   }
 
   for (const [name, description, properties, execute] of [
-    ['prepare', '准备当前项目的测试实例。启动或重启后立即返回，之后用 epoint_runner_status 查询。', {
+    ['prepare', '准备当前项目的测试实例。启动或重启后立即返回，之后用 epoint_runner_status（可传 waitSeconds）查询。', {
       forceRestart: { type: 'boolean', description: '默认在项目已授权且实例可重启时重新加载应用。' },
       profile: { type: 'string', description: '选用工程中已存在的依赖配置。' },
     }, prepare],
-    ['status', '查询当前项目测试实例的启动状态和实际访问地址。可按需查看日志尾部或探测数据库端口。', {
+    ['status', '查询当前项目测试实例的启动状态和实际访问地址。可传 waitSeconds 在启动中做有界等待（就绪或失败立即返回），也可按需查看日志尾部或探测数据库端口。', {
       tailLogs: { type: 'integer', minimum: 0, maximum: 200 },
       checkDb: { type: 'boolean' },
+      waitSeconds: { type: 'integer', minimum: 0, maximum: 30, description: '实例处于启动中时最多等待的秒数（0 到 30），脱离启动中即刻提前返回。' },
     }, status],
   ]) {
     ctx.effect(() => ctx.tools.register({

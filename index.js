@@ -449,9 +449,10 @@ export function apply(ctx, options = {}) {
     if (!selected) throw new Error(candidates.length ? '目录下有多个应用，请指定应用目录。' : '工作区中未找到这个应用。')
     if (!within(workspace, await realpath(selected.directory))) throw new Error('应用的实际位置超出当前 DSH 工作区。')
     if (!refresh) return selected
-    const project = await inspectProjectWithEnv(selected.directory, { workspaceRoot: selected.workspaceRoot })
+    const workspaceRoot = selected.workspaceRoot || workspace
+    const project = await inspectProjectWithEnv(selected.directory, { workspaceRoot })
     if (!project) throw new Error('读取应用启动配置失败。')
-    return project
+    return { ...project, workspaceRoot }
   }
 
   const installTools = toolCtx => registerRunnerTools(toolCtx, {
