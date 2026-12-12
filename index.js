@@ -395,11 +395,16 @@ export function apply(ctx, options = {}) {
     }))
 
     const byDir = new Map()
+    const moduleDirs = new Set()
     for (const list of [...customGroups, ...wsGroups]) {
       for (const project of list) {
-        if (!byDir.has(project.directory)) byDir.set(project.directory, project)
+        const previous = byDir.get(project.directory)
+        if (!previous || (project.f10Frontend && !previous.f10Frontend)) byDir.set(project.directory, project)
+        for (const child of project.f10Frontend?.modules || []) moduleDirs.add(child.directory)
       }
     }
+    // A nested workspace can also be registered separately. Keep existing runs recoverable below.
+    for (const dir of moduleDirs) byDir.delete(dir)
 
     for (const active of runner.list()) {
       if (active.active && !byDir.has(active.directory)) {

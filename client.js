@@ -115,6 +115,12 @@ window.__ModuleLoader__.load({
       '.f10-folder-count{font-size:11px;color:var(--f10-faint);white-space:nowrap;flex:none}',
       '.f10-folder-actions{display:flex;align-items:center;gap:3px;flex:none}',
       '.f10-folder-apps{margin:3px 5px 5px 15px;padding-left:10px;border-left:1px solid var(--f10-line-strong);display:flex;flex-direction:column;gap:2px}',
+      '.f10-app-branch{position:relative;min-width:0}',
+      '.f10-app-branch>.f10-folder-caret{position:absolute;left:-20px;top:5px;background:var(--f10-surface)}',
+      '.f10-app-branch>.f10-folder-caret:hover{color:var(--f10-accent)}',
+      '.f10-modules{list-style:none;margin:0 0 4px 10px;padding:0 0 0 9px;border-left:1px solid var(--f10-line-strong)}',
+      '.f10-modules li{display:flex;align-items:center;gap:5px;padding:3px 0;font-size:12px;color:var(--f10-faint);overflow-wrap:anywhere;user-select:text}',
+      '.f10-modules svg{flex:none;width:13px;height:13px}',
       '.f10-item{border:0;border-radius:5px;background:transparent;padding:5px 7px;cursor:pointer;display:flex;flex-direction:column;gap:2px;transition:background .15s,box-shadow .15s;text-align:left;width:100%;color:inherit;font:inherit;flex:none}',
       '.f10-item:hover{background:var(--f10-hover-bg)}',
       '.f10-item[data-selected=true]{background:color-mix(in srgb,var(--f10-accent) 13%,var(--f10-surface));box-shadow:inset 0 0 0 1px color-mix(in srgb,var(--f10-accent) 45%,transparent)}',
@@ -1522,10 +1528,16 @@ window.__ModuleLoader__.load({
         return backends[0] || null
       }
 
+      function pairCandidates(apps) {
+        const frontends = apps.filter(app => app.framework === 'frontend' && app.f10Frontend?.primary !== false)
+        const primary = frontends.filter(app => app.f10Frontend?.primary)
+        return primary.length ? primary : frontends
+      }
+
       function findPairedFrontendForF10(f10Proj) {
         if (!f10Proj || f10Proj.framework !== 'f10') return null
         const gKey = normKey(f10Proj.groupPath)
-        const frontends = projects.filter(p => p.framework === 'frontend' && normKey(p.groupPath) === gKey)
+        const frontends = pairCandidates(projects.filter(p => normKey(p.groupPath) === gKey))
         if (frontends.length === 1) return frontends[0]
         if (frontends.length > 1 && f10Proj.port) {
           const matched = frontends.filter(fe => fe.web?.matchedBackendPort === f10Proj.port)
@@ -1538,7 +1550,7 @@ window.__ModuleLoader__.load({
         if (!Array.isArray(folderApps) || folderApps.length < 2) return null
         const f10Backends = folderApps.filter(a => a.framework === 'f10')
         const otherBackends = folderApps.filter(a => a.framework !== 'frontend' && a.framework !== 'f10')
-        const frontends = folderApps.filter(a => a.framework === 'frontend')
+        const frontends = pairCandidates(folderApps)
         if (f10Backends.length === 1 && otherBackends.length === 0 && frontends.length === 1) {
           return { backend: f10Backends[0], frontend: frontends[0] }
         }
@@ -2257,6 +2269,11 @@ window.__ModuleLoader__.load({
         return () => window.removeEventListener?.('keydown', onKeyDown)
       }, [effectiveViewMode, activeTab, project?.directory, project?.framework, modalMode, openSource, debugState?.paused, debugBusy, debugKeymap, Boolean(hoverInspect)])
 
+      function appModules(item) {
+        if (item.framework === 'f10') return item.hotload?.includedBuilds || []
+        return item.f10Frontend?.modules || []
+      }
+
       const visibleFolderEntries = useMemo(() => {
         const needle = listSearch.trim().toLowerCase()
         return assembledFolders
@@ -2277,7 +2294,7 @@ window.__ModuleLoader__.load({
                 item.dbSummary?.label || '',
                 item.web?.packageManager || '',
               ].join(' ').toLowerCase()
-              return hay.includes(needle)
+              return hay.includes(needle) || appModules(item).some(child => child.name.toLowerCase().includes(needle))
             }).slice().sort((a, b) => {
               const aOrder = a.framework === 'frontend' ? 1 : 0
               const bOrder = b.framework === 'frontend' ? 1 : 0
@@ -3149,7 +3166,7 @@ window.__ModuleLoader__.load({
           subStateText = '未安装依赖'
         }
 
-        return h('div', {
+        const row = h('div', {
           key: item.directory,
           role: 'button',
           tabIndex: 0,
@@ -3204,6 +3221,28 @@ window.__ModuleLoader__.load({
             title: itemRuntime.error || undefined,
           }, subStateText) : null,
           subHint ? h('span', { className: 'f10-item-subpath', title: subHint }, subHint) : null) : null)
+
+        const modules = appModules(item)
+        if (!modules.length) return row
+        const needle = listSearch.trim().toLowerCase()
+        const matches = needle && modules.some(child => child.name.toLowerCase().includes(needle))
+        const key = 'modules:' + normKey(item.directory)
+        const searchKey = 'search:' + key
+        const expanded = matches ? expandedMap[searchKey] !== needle : Boolean(expandedMap[key])
+        return h('div', { key: item.directory, className: 'f10-app-branch' },
+          h('button', {
+            type: 'button', className: 'f10-folder-caret',
+            'data-open': expanded ? 'true' : 'false', 'aria-expanded': expanded,
+            'aria-label': `${expanded ? '收起' : '展开'} ${item.name} 的子工程`,
+            title: `${modules.length} 个子工程`,
+            onClick: () => setExpandedMap(prev => matches
+              ? { ...prev, [searchKey]: expanded ? needle : '' }
+              : { ...prev, [key]: !expanded }),
+          }, icon('chevron')),
+          row,
+          expanded ? h('ul', { className: 'f10-modules', 'aria-label': item.name + ' 的子工程' },
+            modules.map(child => h('li', { key: child.directory, title: child.directory },
+              icon('folder'), child.name))) : null)
       }
 
       const allFoldersExpanded = visibleFolderEntries.length > 0 && visibleFolderEntries.every(({ folder }) => {

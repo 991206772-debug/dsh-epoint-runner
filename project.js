@@ -1588,6 +1588,39 @@ function selectWorkspaceFrontends(backends, frontendCandidates, root) {
   return frontendCandidates
 }
 
+async function groupF10Frontends(backends, frontends) {
+  const roots = new Set(backends.filter(app => app.framework === 'f10').map(app => dirname(app.directory)))
+  const modules = new Set()
+  for (const root of roots) {
+    const members = frontends.filter(app => app.web.installDirectory === root)
+    if (!members.length) continue
+    const config = parsePackageJsonSafe(await textFile(join(root, 'eui.config.json')))
+    const entries = new Map()
+    for (const [key, entry] of Object.entries(config?.projects || {})) {
+      if (entry?.adapter === 'frontend' && typeof entry.path === 'string') {
+        entries.set(resolve(root, entry.path), key)
+      }
+    }
+    const host = members.find(app => entries.get(app.directory) === 'frontend')
+      || members.find(app => !entries.has(app.directory) && app.directory === join(root, 'frontend'))
+    if (!host) continue
+    const pkg = parsePackageJsonSafe(await textFile(join(host.directory, 'package.json')))
+    const children = []
+    for (const app of members) {
+      if (app === host) continue
+      // Explicit launch entries remain applications even if the host also imports them.
+      if (entries.has(app.directory)) {
+        app.f10Frontend = { primary: false, modules: [] }
+      } else if (app.packageName && String(pkg?.dependencies?.[app.packageName]).startsWith('workspace:')) {
+        children.push({ name: app.name, directory: app.directory })
+        modules.add(app)
+      }
+    }
+    host.f10Frontend = { primary: true, modules: children.sort((a, b) => a.name.localeCompare(b.name)) }
+  }
+  return frontends.filter(app => !modules.has(app))
+}
+
 export async function discoverProjects(cwd, options = {}) {
   if (!cwd || !isAbsolute(cwd)) return []
   const root = await realpath(cwd)
@@ -1619,7 +1652,7 @@ export async function discoverProjects(cwd, options = {}) {
   const selectedFrontends = selectWorkspaceFrontends(index.projects, index.frontendCandidates || [], root)
   const seenDirs = new Set(index.projects.map(p => p.directory))
   const combined = [...index.projects]
-  for (const fe of selectedFrontends) {
+  for (const fe of await groupF10Frontends(index.projects, selectedFrontends)) {
     if (!seenDirs.has(fe.directory)) {
       seenDirs.add(fe.directory)
       combined.push(fe)

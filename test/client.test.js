@@ -960,6 +960,55 @@ test('monitor counts failed services separately and closes when retry opens thei
   assert.deepEqual(actions.map(({ action, profile }) => [action, profile]), [['start', '']])
 })
 
+test('F10 module folders expand independently without actions and paired start excludes the portal', async () => {
+  const base = { groupPath: 'D:/suite', groupName: 'suite', runtime: { status: 'idle', active: false } }
+  const backend = { ...base, directory: 'D:/suite/server', framework: 'f10', name: 'server', port: 8080,
+    hotload: { includedBuilds: [{ name: 'orders-parent', directory: 'D:/suite/orders-parent' }] } }
+  const frontend = { ...base, directory: 'D:/suite/ui', framework: 'frontend', name: 'ui', port: 5173,
+    web: { depsInstalled: true }, f10Frontend: { primary: true, modules: [{ name: 'widgets', directory: 'D:/suite/orders-parent/widgets' }] } }
+  const portal = { ...frontend, directory: 'D:/suite/site', name: 'site', f10Frontend: { primary: false, modules: [] } }
+  const actions = []
+  const render = await loadPanel(async (url, options) => {
+    if (url.startsWith('/api/f10-runner/state?')) return Response.json({
+      projects: [backend, portal, frontend], selected: backend.directory, runtime: backend.runtime,
+    })
+    if (url === '/api/f10-runner/action') {
+      actions.push(JSON.parse(options.body).project)
+      return Response.json({ runtime: { status: 'starting', active: true } })
+    }
+    assert.fail(url)
+  }, { viewMode: 'app', selected: backend.directory })
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+  render()
+  await tick()
+  const box = () => findElement(render(), n => n.props.className === 'f10-folder-box')
+  const toggle = name => findElement(box(), n => n.props['aria-label'] === name).props.onClick({ stopPropagation() {} })
+  assert.doesNotMatch(textContent(box()), /orders-parent|widgets/)
+  toggle('展开 server 的子工程')
+  assert.match(textContent(box()), /orders-parent/)
+  assert.doesNotMatch(textContent(box()), /widgets/)
+  toggle('展开 ui 的子工程')
+  for (const child of ['orders-parent', 'widgets']) {
+    const row = findElement(box(), n => n.type === 'li' && textContent(n) === child)
+    assert.ok(row.props.title.endsWith('/' + child))
+    assert.equal(findElement(row, n => n.type === 'button' || n.type === 'a' || n.props.role === 'button'), undefined)
+  }
+  toggle('收起 ui 的子工程')
+  assert.doesNotMatch(textContent(box()), /widgets/)
+  const search = value => findElement(render(), n => n.props['aria-label'] === '搜索文件夹或应用').props.onChange({ target: { value } })
+  search('widgets')
+  assert.match(textContent(box()), /widgets/)
+  toggle('收起 ui 的子工程')
+  assert.doesNotMatch(textContent(box()), /widgets/)
+  search('')
+  assert.match(textContent(box()), /orders-parent/)
+  assert.doesNotMatch(textContent(box()), /widgets/)
+  assert.ok(findElement(render(), n => n.type === 'button' && n.children.includes('启动含前端')))
+  findElement(box(), n => n.type === 'button' && n.children.includes('联启')).props.onClick({ stopPropagation() {} })
+  await tick()
+  assert.deepEqual(actions, [backend.directory, frontend.directory])
+})
+
 test('supports F10 paired backend+frontend parallel start and skips multi-backend F9 groups', async () => {
   const f10App = {
     framework: 'f10',

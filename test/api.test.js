@@ -41,6 +41,50 @@ async function setup(t, extraWorkspaces = []) {
   return { project, workspace, routes, dispatch }
 }
 
+test('F10 workspace components are folders, while declared portals and unrelated Vite apps stay runnable', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'f10 suite-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const backend = join(root, 'server')
+  const component = join(root, 'orders', 'widgets')
+  const { dispatch } = await setup(t, [
+    { id: 'widgets', title: 'widgets', path: component },
+    { id: 'suite', title: 'suite', path: root },
+  ])
+  await mkdir(backend)
+  await writeFile(join(backend, 'build.gradle.kts'), 'epointWebPackaging {}')
+  await writeFile(join(backend, 'settings.gradle.kts'), 'includeBuildIfExists("../orders")')
+  await writeFile(join(root, 'pnpm-workspace.yaml'), 'packages:\n  - shell\n  - orders/*\n  - other\n')
+  await writeFile(join(root, 'eui.config.json'), JSON.stringify({ projects: {
+    frontend: { path: 'shell', adapter: 'frontend' },
+    portal: { path: 'orders/site', adapter: 'frontend' },
+  } }))
+  for (const name of ['shell', 'orders/widgets', 'orders/site', 'other']) {
+    await mkdir(join(root, name), { recursive: true })
+    await writeFile(join(root, name, 'package.json'), JSON.stringify({
+      name: '@suite/' + name.split('/').pop(), scripts: { dev: 'vite' },
+      dependencies: name === 'shell' ? { '@suite/widgets': 'workspace:*', '@suite/site': 'workspace:*', '@suite/other': '^1.0.0' } : {},
+    }))
+  }
+  await writeFile(join(root, 'orders', 'settings.gradle.kts'), 'rootProject.name = "orders"')
+  const state = dispatch('/api/f10-runner/state', 'GET')
+  const { projects, folders } = await (await state(new Request('http://localhost/api/f10-runner/state?workspace=suite'))).json()
+  assert.deepEqual(projects.map(p => p.name).sort(), ['other', 'server', 'shell', 'site'])
+  assert.equal(folders[0].appDirs.length, 4)
+  assert.equal(projects.find(p => p.name === 'server').hotload.includedBuilds[0].name, 'orders')
+  assert.deepEqual(projects.find(p => p.name === 'shell').f10Frontend, {
+    primary: true, modules: [{ name: 'widgets', directory: component }],
+  })
+  assert.equal(projects.find(p => p.name === 'site').f10Frontend.primary, false)
+  const action = dispatch('/api/f10-runner/action', 'POST')
+  const response = await action(new Request('http://localhost/api/f10-runner/action', {
+    method: 'POST', headers: { 'X-F10-Action': '1' },
+    body: JSON.stringify({ workspace: 'suite', project: component, action: 'start' }),
+  }))
+  assert.equal(response.status, 404)
+  const all = await (await state(new Request('http://localhost/api/f10-runner/state'))).json()
+  assert.ok(!all.projects.some(p => p.directory === component), 'overlapping workspaces must not re-add a module as an app')
+})
+
 test('standalone sidebar can select a registered workspace without a chat session', async t => {
   const { workspace, dispatch } = await setup(t)
   const state = dispatch('/api/f10-runner/state', 'GET')

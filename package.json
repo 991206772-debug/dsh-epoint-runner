@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-f10-runner",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "Epoint F10 / F9 Web 工程的 DSH 启动、配置与日志调试面板",
   "author": "991206772-debug",
   "license": "MIT",
