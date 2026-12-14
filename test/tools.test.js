@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -287,4 +287,230 @@ test('resolveRuntimeProject preserves workspaceRoot after refresh for allowAutoR
   const workspaceDenied = await callTool('prepare', { forceRestart: true })
   assert.equal(workspaceDenied.action, 'reused')
   assert.equal(spawnCount, 2)
+})
+
+async function freePort() {
+  return new Promise((resolve, reject) => {
+    const probe = createServer()
+    probe.once('error', reject)
+    probe.listen(0, '127.0.0.1', () => {
+      const address = probe.address()
+      probe.close(error => (error ? reject(error) : resolve(address.port)))
+    })
+  })
+}
+
+async function createF10RunnerFixture(t) {
+  const outer = await mkdtemp(join(tmpdir(), 'dsh-tools-f10-'))
+  t.after(() => rm(outer, { recursive: true, force: true }))
+  const workspacePath = join(outer, 'dual app workspace')
+  await mkdir(workspacePath, { recursive: true })
+  const workspace = await realpath(workspacePath)
+  const backend = join(workspace, 'backend')
+  const frontend = join(workspace, 'frontend')
+  const backendPort = await freePort()
+  let frontendPort = await freePort()
+  while (frontendPort === backendPort) frontendPort = await freePort()
+
+  await Promise.all([
+    mkdir(join(backend, 'gradle', 'package-profiles'), { recursive: true }),
+    mkdir(join(backend, 'src', 'main', 'resources'), { recursive: true }),
+    mkdir(join(frontend, 'src'), { recursive: true }),
+  ])
+  const gradleLauncher = join(outer, 'gradle-local.cmd')
+  const pnpmLauncher = join(outer, 'pnpm-local.cmd')
+  const settingsPath = join(outer, 'settings.json')
+  await Promise.all([
+    writeFile(gradleLauncher, '@echo off\r\n'),
+    writeFile(pnpmLauncher, '@echo off\r\n'),
+    writeFile(settingsPath, JSON.stringify({ f10: { gradleLauncher }, frontend: { pnpmBin: pnpmLauncher } })),
+    writeFile(join(backend, 'build.gradle.kts'), [
+      'epointWebPackaging {',
+      '  packageProfile.set("local-dev")',
+      '  mainClass.set("com.epoint.FrameEsfApplication")',
+      '}',
+    ].join('\n')),
+    writeFile(join(backend, 'settings.gradle.kts'), 'rootProject.name = "backend"\n'),
+    writeFile(join(backend, 'gradle', 'package-profiles', 'local-dev.gradle.kts'), ''),
+    writeFile(join(backend, 'src', 'main', 'resources', 'application.properties'),
+      `server.port=${backendPort}\nserver.servlet.context-path=/epoint-web\n`),
+    writeFile(join(frontend, 'package.json'), JSON.stringify({
+      name: 'frontend', private: true, scripts: { dev: 'vite --host' },
+    })),
+    writeFile(join(frontend, 'vite.config.js'), [
+      'export default {',
+      '  server: {',
+      `    port: ${frontendPort},`,
+      `    proxy: { '/api': { target: 'http://localhost:${backendPort}' } },`,
+      '  },',
+      '}',
+    ].join('\n')),
+    writeFile(join(frontend, 'src', 'config.js'), "const BASEPATH = '/';\n"),
+    writeFile(join(workspace, 'pnpm-workspace.yaml'), "packages:\n  - 'frontend'\n"),
+    writeFile(join(workspace, 'eui.config.json'), JSON.stringify({
+      projects: { frontend: { adapter: 'frontend', path: 'frontend' } },
+    })),
+  ])
+
+  const definitions = new Map()
+  const activeServers = new Set()
+  t.after(async () => {
+    for (const server of activeServers) await new Promise(resolve => server.close(resolve))
+  })
+  apply({
+    effect: callback => {
+      const cleanup = callback()
+      if (typeof cleanup === 'function') t.after(cleanup)
+    },
+    connection: { fetch: { register: () => {} } },
+    sessions: { get: id => (id === 'session-id' ? { header: { cwd: workspace } } : undefined) },
+    workspaceRegistry: { list: () => [], get: () => undefined },
+    tools: {
+      register(definition) {
+        definitions.set(definition.name, definition)
+        return () => definitions.delete(definition.name)
+      },
+    },
+    subprocess: {
+      async spawnTerminal(spec) {
+        const isFrontend = spec.argv.includes('--strictPort')
+        const port = isFrontend ? frontendPort : backendPort
+        const output = new PassThrough()
+        let exit
+        const done = new Promise(resolve => { exit = resolve })
+        const server = createServer(socket => socket.end())
+        await new Promise((resolve, reject) => {
+          server.once('error', reject)
+          server.listen(port, '127.0.0.1', resolve)
+        })
+        activeServers.add(server)
+        let closed = false
+        const closeChild = async exitCode => {
+          if (closed) return
+          closed = true
+          activeServers.delete(server)
+          await new Promise(resolve => server.close(resolve))
+          output.end()
+          exit({ exitCode })
+        }
+        const timer = setTimeout(() => {
+          if (closed) return
+          output.write(isFrontend
+            ? `  Local:   http://localhost:${frontendPort}/\r\n`
+            : 'Started FrameEsfApplication in 0.2 seconds\r\n')
+        }, 20)
+        timer.unref?.()
+        return {
+          output,
+          done,
+          exit: code => { void closeChild(code) },
+          signalForeground: () => closeChild(130),
+          terminate: () => closeChild(1),
+        }
+      },
+    },
+  }, {
+    storePath: join(outer, 'folders.json'),
+    settingsPath,
+    timingsPath: join(outer, 'timings.json'),
+  })
+
+  const call = (name, args = {}) => {
+    const definition = definitions.get('epoint_runner_' + name)
+    assert.ok(definition, '工具 ' + name + ' 未注册')
+    return definition.execute(args, { agent: { id: 'session-id' } })
+  }
+  return { workspace, backend, frontend, backendPort, frontendPort, call }
+}
+
+test('lists F10 backend and frontend apps with ports, URLs, state and a split-start hint', async t => {
+  const fixture = await createF10RunnerFixture(t)
+  const results = [
+    await fixture.call('list'),
+    await fixture.call('list', { projectDir: fixture.workspace }),
+  ]
+  for (const result of results) {
+    assert.deepEqual(result.apps.map(app => app.directory), [fixture.backend, fixture.frontend])
+    const [backend, frontend] = result.apps
+    assert.equal(backend.framework, 'f10')
+    assert.equal(backend.groupPath, fixture.workspace)
+    assert.equal(backend.port, fixture.backendPort)
+    assert.equal(backend.url, `http://localhost:${fixture.backendPort}/epoint-web/`)
+    assert.equal(backend.status, 'idle')
+    assert.equal(backend.active, false)
+    assert.equal(frontend.framework, 'frontend')
+    assert.equal(frontend.groupPath, fixture.workspace)
+    assert.equal(frontend.port, fixture.frontendPort)
+    assert.equal(frontend.url, `http://localhost:${fixture.frontendPort}/`)
+    assert.equal(frontend.status, 'idle')
+    assert.equal(frontend.active, false)
+    assert.equal(frontend.primaryFrontend, true)
+    assert.equal(frontend.matchedBackendPort, fixture.backendPort)
+    assert.match(result.hint, /epoint_runner_prepare/)
+    assert.match(result.hint, /前端/)
+  }
+})
+
+test('F10 backend prepare and status report the frontend companion, then stop warning once both run', async t => {
+  const fixture = await createF10RunnerFixture(t)
+  const prepared = await fixture.call('prepare', { projectDir: fixture.workspace })
+  assert.equal(prepared.action, 'started')
+  assert.equal(prepared.framework, 'f10')
+  const companion = prepared.companionApps?.find(app => app.directory === fixture.frontend)
+  assert.ok(companion)
+  assert.equal(companion.framework, 'frontend')
+  assert.equal(companion.port, fixture.frontendPort)
+  assert.equal(companion.active, false)
+  assert.match(prepared.hint, /前端.*epoint_runner_prepare/)
+
+  const starting = await fixture.call('status', { projectDir: fixture.workspace })
+  assert.equal(starting.status, 'starting')
+  assert.ok(starting.companionApps?.some(app => app.directory === fixture.frontend && !app.active))
+  assert.match(starting.hint, /前端/)
+
+  const backendReady = await fixture.call('status', { projectDir: fixture.workspace, waitSeconds: 5 })
+  assert.equal(backendReady.status, 'running')
+  assert.match(backendReady.hint, /前端/)
+
+  const frontendPrepared = await fixture.call('prepare', { projectDir: fixture.frontend })
+  assert.equal(frontendPrepared.action, 'started')
+  assert.equal(frontendPrepared.framework, 'frontend')
+  assert.ok(frontendPrepared.companionApps?.some(app => app.directory === fixture.backend && app.active))
+  assert.equal(frontendPrepared.hint, undefined)
+
+  const frontendReady = await fixture.call('status', { projectDir: fixture.frontend, waitSeconds: 5 })
+  assert.equal(frontendReady.status, 'running')
+  assert.equal(frontendReady.url, `http://localhost:${fixture.frontendPort}/`)
+  assert.equal(frontendReady.hint, undefined)
+
+  const backendStatus = await fixture.call('status', { projectDir: fixture.workspace })
+  assert.equal(backendStatus.status, 'running')
+  assert.ok(backendStatus.companionApps?.some(app => app.directory === fixture.frontend && app.active))
+  assert.equal(backendStatus.hint, undefined)
+
+  const listed = await fixture.call('list')
+  assert.ok(listed.apps.every(app => app.status === 'running' && app.active))
+})
+
+test('F10 frontend prepare and status warn while its backend companion is idle', async t => {
+  const fixture = await createF10RunnerFixture(t)
+  const prepared = await fixture.call('prepare', { projectDir: fixture.frontend })
+  assert.equal(prepared.action, 'started')
+  assert.equal(prepared.framework, 'frontend')
+  const backend = prepared.companionApps?.find(app => app.directory === fixture.backend)
+  assert.ok(backend)
+  assert.equal(backend.active, false)
+  assert.match(prepared.hint, /配套后端应用尚未启动/)
+
+  const ready = await fixture.call('status', { projectDir: fixture.frontend, waitSeconds: 5 })
+  assert.equal(ready.status, 'running')
+  assert.match(ready.hint, /配套后端应用尚未启动/)
+})
+
+test('runner list rejects an application directory outside the current workspace', async t => {
+  const fixture = await createF10RunnerFixture(t)
+  const outside = await mkdtemp(join(tmpdir(), 'dsh-tools-outside-'))
+  t.after(() => rm(outside, { recursive: true, force: true }))
+  await assert.rejects(() => fixture.call('list', { projectDir: outside }), /超出当前 DSH 工作区/)
+  await assert.rejects(() => fixture.call('list', { projectDir: 'relative-app' }), /绝对目录/)
 })

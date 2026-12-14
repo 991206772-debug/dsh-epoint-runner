@@ -457,12 +457,39 @@ export function apply(ctx, options = {}) {
     const workspaceRoot = selected.workspaceRoot || workspace
     const project = await inspectProjectWithEnv(selected.directory, { workspaceRoot })
     if (!project) throw new Error('读取应用启动配置失败。')
-    return { ...project, workspaceRoot }
+    return {
+      ...project,
+      workspaceRoot,
+      ...(selected.groupName ? { groupName: selected.groupName } : {}),
+      ...(selected.groupPath ? { groupPath: selected.groupPath } : {}),
+      ...(selected.web?.matchedBackendPort && project.web ? {
+        web: { ...project.web, matchedBackendPort: selected.web.matchedBackendPort },
+      } : {}),
+    }
+  }
+
+  async function listRuntimeProjects(session, directory) {
+    const cwd = ctx.sessions.get(session)?.header?.cwd
+    if (!cwd || (directory !== undefined && !isAbsolute(directory))) {
+      throw new Error('请在当前 DSH 会话中指定本地工程绝对目录。')
+    }
+    const requested = directory === undefined ? cwd : directory
+    const [workspace, target] = await Promise.all([realpath(cwd), realpath(requested)])
+    const within = (root, item) => {
+      const rel = relative(root, item)
+      return rel !== '..' && !rel.startsWith('..' + sep) && !isAbsolute(rel)
+    }
+    if (!within(workspace, target)) throw new Error('查询目录超出当前 DSH 工作区。')
+
+    const scope = await resolveScopedProjects(session, null, false)
+    if (scope.error) throw new Error(scope.error)
+    return scope.projects.filter(app => within(target, app.directory))
   }
 
   const installTools = toolCtx => registerRunnerTools(toolCtx, {
     runner,
     resolveProject: resolveRuntimeProject,
+    listProjects: listRuntimeProjects,
     async allowRestart(project) {
       const dirs = [...new Set([project.directory, project.workspaceRoot].filter(Boolean))]
       for (const directory of dirs) {
