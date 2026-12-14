@@ -4,7 +4,7 @@ import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { computeFolderGroups, discoverProjects, inspectFrontendProject, inspectProject, isContainerWorkspace } from '../project.js'
+import { computeFolderGroups, discoverProjects, inspectFrontendProject, inspectProject, isContainerWorkspace, parsePortArgs, readEuiDevPort } from '../project.js'
 
 test('recognizes a direct F9 project without opening its filesystem root for discovery', async t => {
   const root = process.platform === 'win32' ? 'X:\\' : '/'
@@ -806,4 +806,97 @@ test('F10 discovery prefers explicit Gradle settings over a wrapper', async t =>
   const [overriddenProject] = await discoverProjects(workspace, { envContext })
   assert.equal(overriddenProject.f10.toolchain.gradleLauncher, projectLauncher)
   assert.equal(overriddenProject.f10.toolchain.gradleSource, 'project')
+})
+
+test('parsePortArgs handles all port flag forms, last-wins duplicates, and invalid diagnostics', () => {
+  assert.deepEqual(parsePortArgs(['--host', '--port', '5174']), { present: true, port: 5174, rawValue: '5174', diagnostic: null })
+  assert.deepEqual(parsePortArgs(['--port=5175']), { present: true, port: 5175, rawValue: '5175', diagnostic: null })
+  assert.deepEqual(parsePortArgs(['-p', '5176']), { present: true, port: 5176, rawValue: '5176', diagnostic: null })
+  assert.deepEqual(parsePortArgs(['-p=5177']), { present: true, port: 5177, rawValue: '5177', diagnostic: null })
+  assert.deepEqual(parsePortArgs(['--port', '"5178"']), { present: true, port: 5178, rawValue: '"5178"', diagnostic: null })
+  assert.deepEqual(parsePortArgs(['--port', '5173', '--port=5174', '-p', '5179']), { present: true, port: 5179, rawValue: '5179', diagnostic: null })
+  assert.deepEqual(parsePortArgs(['--host', '0.0.0.0', '--strictPort']), { present: false, port: null, rawValue: null, diagnostic: null })
+
+  const invalidLast = parsePortArgs(['--port', '5174', '--port=70000'])
+  assert.equal(invalidLast.present, true)
+  assert.equal(invalidLast.port, null)
+  assert.match(invalidLast.diagnostic, /70000/)
+
+  const missingVal = parsePortArgs(['--host', '-p'])
+  assert.equal(missingVal.present, true)
+  assert.equal(missingVal.port, null)
+  assert.match(missingVal.diagnostic, /缺少/)
+})
+
+test('readEuiDevPort and frontend discovery enforce eui.config > scripts > bundler > default priority without climbing outside workspace', async t => {
+  const outer = await mkdtemp(join(tmpdir(), 'dsh-eui-port-'))
+  t.after(() => rm(outer, { recursive: true, force: true }))
+
+  // Outer eui.config.json outside workspaceRoot must never be read
+  await writeFile(join(outer, 'eui.config.json'), JSON.stringify({
+    projects: { leaked: { adapter: 'frontend', path: 'ws/frontend', dev: { args: ['--port', '5999'] } } },
+  }))
+
+  const ws = join(outer, 'ws')
+  const backend = join(ws, 'epoint-web')
+  const fe = join(ws, 'frontend')
+  const otherFe = join(ws, 'other-fe')
+  const vueWeb = join(ws, 'vue-web')
+  await Promise.all([
+    mkdir(join(backend, 'src', 'main', 'resources'), { recursive: true }),
+    mkdir(fe, { recursive: true }),
+    mkdir(otherFe, { recursive: true }),
+    mkdir(join(vueWeb, 'src'), { recursive: true }),
+  ])
+  await writeFile(join(backend, 'build.gradle.kts'), 'epointWebPackaging {}\n')
+  await writeFile(join(backend, 'src', 'main', 'resources', 'application.properties'), 'server.port=8380\n')
+  await writeFile(join(ws, 'pnpm-workspace.yaml'), "packages:\n  - 'frontend'\n  - 'other-fe'\n")
+  await writeFile(join(ws, 'eui.config.json'), '\uFEFF' + JSON.stringify({
+    projects: {
+      frontend: { adapter: 'frontend', path: './frontend', dev: { args: ['--host', '--port=5173', '--port', '5174'] } },
+      legacyVue: { adapter: 'frontend', path: 'vue-web', dev: { args: ['-p=5184'] } },
+    },
+  }))
+
+  // 1) eui.config.json 5174 overrides scripts.dev (5179) and vite.config.js (5178)
+  await writeFile(join(fe, 'package.json'), JSON.stringify({ name: 'frontend', scripts: { dev: 'vite --port 5179' } }))
+  await writeFile(join(fe, 'vite.config.js'), 'export default { server: { port: 5178 } }\n')
+  // 2) unmatched other-fe uses scripts.dev (5176) over vite.config.js (5178)
+  await writeFile(join(otherFe, 'package.json'), JSON.stringify({ name: 'other-fe', scripts: { dev: 'vite -p=5176' } }))
+  await writeFile(join(otherFe, 'vite.config.js'), 'export default { server: { port: 5178 } }\n')
+  // 3) legacy vue-web inside backend also honors workspace eui.config.json (5184)
+  await writeFile(join(vueWeb, 'package.json'), JSON.stringify({ name: 'vue-web', scripts: { dev: 'vite' } }))
+  await writeFile(join(vueWeb, 'vite.config.js'), 'export default { server: { port: 5173 } }\n')
+  await writeFile(join(vueWeb, 'src', 'config.js'), "const BASEPATH = '/epoint-web/home/';\n")
+
+  // Standalone readEuiDevPort without workspaceRoot must not climb into outer
+  assert.equal((await readEuiDevPort(fe, '')).present, false)
+  assert.equal((await readEuiDevPort(fe, ws)).port, 5174)
+
+  const projects = await discoverProjects(ws, { envContext: { effective: { f10: {}, frontend: {} } } })
+  const feProj = projects.find(p => p.directory.endsWith('frontend'))
+  const otherProj = projects.find(p => p.directory.endsWith('other-fe'))
+  const backendProj = projects.find(p => p.framework === 'f10')
+  assert.equal(feProj.port, 5174)
+  assert.equal(feProj.portSource, 'eui-config')
+  assert.equal(feProj.url, 'http://localhost:5174/')
+  assert.equal(otherProj.port, 5176)
+  assert.equal(otherProj.portSource, 'package-script')
+  assert.equal(backendProj.frontend?.port, 5184)
+  assert.equal(backendProj.frontend?.portSource, 'eui-config')
+
+  // Priority 5 & 6: vite.config.js -> framework default (5173 / 8080)
+  await writeFile(join(otherFe, 'package.json'), JSON.stringify({ name: 'other-fe', scripts: { dev: 'vite' } }))
+  assert.equal((await inspectFrontendProject(otherFe, { workspaceRoot: ws })).port, 5178)
+  await writeFile(join(otherFe, 'vite.config.js'), 'export default {}\n')
+  assert.equal((await inspectFrontendProject(otherFe, { workspaceRoot: ws })).port, 5173)
+
+  // Invalid port in eui.config.json records clear diagnostic and does NOT silently fall back to 5173
+  await writeFile(join(ws, 'eui.config.json'), JSON.stringify({
+    projects: { frontend: { adapter: 'frontend', path: './frontend', dev: { args: ['--port', '99999'] } } },
+  }))
+  const brokenFe = await inspectFrontendProject(fe, { workspaceRoot: ws })
+  assert.equal(brokenFe.port, null)
+  assert.equal(brokenFe.url, null)
+  assert.match(brokenFe.portDiagnostic, /99999/)
 })

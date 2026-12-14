@@ -902,3 +902,83 @@ test('system monitor HTTP endpoints report metrics, scan external port conflicts
   )).json()
   assert.equal(portsAfter.summary.conflictCount, 0)
 })
+
+test('eui.config.json port 5174 stays consistent across state listing, port scan, pre-start refresh, and launch', async t => {
+  const ws = await mkdtemp(join(tmpdir(), 'dsh-f10-eui-consistent-'))
+  t.after(() => rm(ws, { recursive: true, force: true }))
+  const fe = join(ws, 'frontend')
+  await mkdir(fe, { recursive: true })
+  await writeFile(join(ws, 'pnpm-workspace.yaml'), "packages:\n  - 'frontend'\n")
+  await writeFile(join(ws, 'eui.config.json'), JSON.stringify({
+    projects: { frontend: { adapter: 'frontend', path: './frontend', dev: { args: ['--port', '5174'] } } },
+  }))
+  await writeFile(join(fe, 'package.json'), JSON.stringify({ name: 'frontend', scripts: { dev: 'vite' } }))
+  await writeFile(join(fe, 'vite.config.js'), 'export default {}\n')
+
+  const launched = []
+  const routes = new Map()
+  const tools = new Map()
+  apply({
+    effect: cb => cb(),
+    connection: { fetch: { register: r => routes.set(r.path, { methods: new Set(r.methods), fetch: r.fetch }) } },
+    sessions: { get: id => (id === 'sess-eui' ? { header: { cwd: ws } } : undefined) },
+    workspaceRegistry: { list: () => [{ id: 'ws-eui', title: 'EUI', path: ws }], get: id => (id === 'ws-eui' ? { id: 'ws-eui', title: 'EUI', path: ws } : undefined) },
+    tools: { register: def => { tools.set(def.name, def); return () => tools.delete(def.name) } },
+    subprocess: {
+      async spawnTerminal(spec) {
+        launched.push(spec)
+        const output = new PassThrough()
+        let exit
+        const done = new Promise(resolve => { exit = resolve })
+        return {
+          output, done,
+          exit(code = 0) { output.end(); exit({ exitCode: code }) },
+          async signalForeground() { output.end(); exit({ exitCode: 130 }) },
+          async terminate() { output.end(); exit({ exitCode: 1 }) },
+        }
+      },
+    },
+  }, {
+    storePath: join(ws, 'folders.json'),
+    monitorOptions: {
+      platform: 'win32',
+      execFileFn: async () => ({ stdout: '' }),
+    },
+  })
+
+  // 1) State listing & epoint_runner_list report 5174
+  const stateJson = await (await routes.get('/api/f10-runner/state').fetch(
+    new Request('http://localhost/api/f10-runner/state?workspace=ws-eui'),
+  )).json()
+  const listedFe = stateJson.projects.find(p => p.framework === 'frontend')
+  assert.equal(listedFe.port, 5174)
+  assert.equal(listedFe.url, 'http://localhost:5174/')
+
+  const toolList = await tools.get('epoint_runner_list').execute({}, { agent: { id: 'sess-eui' } })
+  assert.equal(toolList.apps[0].port, 5174)
+
+  // 2) System port scan reports 5174
+  const portsJson = await (await routes.get('/api/f10-runner/system/ports').fetch(
+    new Request('http://localhost/api/f10-runner/system/ports?workspace=ws-eui'),
+  )).json()
+  assert.ok(portsJson.ports.some(p => p.port === 5174 && p.role === 'frontend'))
+
+  // 3) Pre-launch re-read (/action without explicit port) launches on 5174 (if win32); also verify explicit port override
+  if (process.platform === 'win32') {
+    const startRes = await routes.get('/api/f10-runner/action').fetch(new Request('http://localhost/api/f10-runner/action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+      body: JSON.stringify({ workspace: 'ws-eui', project: listedFe.directory, action: 'start' }),
+    }))
+    assert.equal(startRes.status, 200)
+    const startBody = await startRes.json()
+    assert.equal(startBody.runtime.port, 5174)
+    assert.deepEqual(launched[0].argv.slice(-4), ['dev', '--port', '5174', '--strictPort'])
+
+    await routes.get('/api/f10-runner/action').fetch(new Request('http://localhost/api/f10-runner/action', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+      body: JSON.stringify({ workspace: 'ws-eui', project: listedFe.directory, action: 'stop' }),
+    }))
+  }
+})

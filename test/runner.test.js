@@ -1710,3 +1710,40 @@ test('F9 does not mark running on early TCP bind before HTTP/ProtocolHandler rea
   assert.equal(secondReady.status, 'running')
   assert.equal(secondReady.previousTiming?.lastDurationMs, firstDuration)
 })
+
+test('runner fails loudly on invalid port diagnostics unless explicitly overridden, and restartFrontend respects port overrides', async t => {
+  const { runner, commands } = fixture({ checkFrontendLauncher: async () => {} })
+  t.after(() => runner.dispose())
+
+  const brokenFrontend = {
+    framework: 'frontend',
+    directory: 'D:\\ws\\broken-fe',
+    name: 'broken-fe',
+    port: null,
+    portDiagnostic: '前端启动参数 --port 声明了无效端口 "99999"（合法范围 1-65535）',
+    basePath: '/',
+    url: null,
+    web: { packageManager: 'pnpm', launcher: 'pnpm.cmd', devScript: 'dev', bundler: 'vite' },
+  }
+  await assert.rejects(runner.start(brokenFrontend), /99999/)
+  assert.equal(commands.length, 0)
+
+  // Explicit port override (Priority 1/2) bypasses diagnostic and launches with that port
+  await runner.start(brokenFrontend, { port: 5176 })
+  assert.deepEqual(commands[0].argv.slice(-4), ['dev', '--port', '5176', '--strictPort'])
+
+  const siblingProj = {
+    ...project,
+    frontend: {
+      directory: 'D:\\ws\\vue-web',
+      name: 'vue-web',
+      port: 5174,
+      basePath: '/epoint-web/home/',
+      url: 'http://localhost:5174/epoint-web/home/',
+    },
+  }
+  await runner.startFrontend(siblingProj)
+  assert.deepEqual(commands[1].argv.slice(-4), ['dev', '--port', '5174', '--strictPort'])
+  await runner.restartFrontend(siblingProj, { port: 5177 })
+  assert.deepEqual(commands[2].argv.slice(-4), ['dev', '--port', '5177', '--strictPort'])
+})

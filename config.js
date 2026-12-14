@@ -506,7 +506,9 @@ export async function readStructuredConfig(project) {
       framework: 'frontend',
       frontend: {
         directory: project.directory,
-        port: project.port || 5173,
+        port: project.port === undefined ? 5173 : project.port,
+        portSource: project.portSource || 'default',
+        ...(project.portDiagnostic ? { portDiagnostic: project.portDiagnostic } : {}),
         basePath: project.basePath || '/',
         backendServerUrl: backendServerUrl ?? (project.web?.backendServerUrl || ''),
         hasBackendUrlVar: Boolean(hasVar),
@@ -579,6 +581,7 @@ export async function readStructuredConfig(project) {
       frontend: project.frontend ? {
         directory: project.frontend.directory,
         port: project.frontend.port,
+        ...(project.frontend.portDiagnostic ? { portDiagnostic: project.frontend.portDiagnostic } : {}),
         basePath: project.frontend.basePath,
         backendServerUrl: backendServerUrl ?? '',
       } : null,

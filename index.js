@@ -120,6 +120,12 @@ export function apply(ctx, options = {}) {
     return inspectProject(directory, { ...opts, envContext })
   }
 
+  function reInspectProject(item, fallbackRoot = '') {
+    const workspaceRoot = item.workspaceRoot || fallbackRoot
+    const extraRoots = item.groupPath && normDirKey(item.groupPath) !== normDirKey(workspaceRoot) ? [item.groupPath] : []
+    return inspectProjectWithEnv(item.directory, { workspaceRoot, extraRoots })
+  }
+
   function buildEnvSummary(envContext, projects = []) {
     const res = envContext?.resolved || {}
     const eff = envContext?.effective || {}
@@ -455,7 +461,7 @@ export function apply(ctx, options = {}) {
     if (!within(workspace, await realpath(selected.directory))) throw new Error('应用的实际位置超出当前 DSH 工作区。')
     if (!refresh) return selected
     const workspaceRoot = selected.workspaceRoot || workspace
-    const project = await inspectProjectWithEnv(selected.directory, { workspaceRoot })
+    const project = await reInspectProject(selected, workspaceRoot)
     if (!project) throw new Error('读取应用启动配置失败。')
     return {
       ...project,
@@ -674,7 +680,7 @@ export function apply(ctx, options = {}) {
     }
 
     if (process.platform !== 'win32') return json({ error: '当前启动脚本适用于 Windows' }, 400)
-    const project = (await inspectProjectWithEnv(found.project.directory, { workspaceRoot: found.project.workspaceRoot })) ?? found.project
+    const project = (await reInspectProject(found.project)) ?? found.project
     const moduleSyncMode = ['reactor', 'parallel', 'legacy'].includes(body.moduleSyncMode) ? body.moduleSyncMode : undefined
     const updateSnapshots = body.updateSnapshots === true
     const mavenBuild = body.action === 'sync-modules' || body.action === 'clean-modules'
@@ -698,7 +704,7 @@ export function apply(ctx, options = {}) {
       } else if (body.action === 'stop') {
         await runner.stopFrontend(project.directory)
       } else if (body.action === 'restart') {
-        await runner.restartFrontend(project)
+        await runner.restartFrontend(project, { port: body.port })
       } else if (body.action === 'install') {
         await runner.installFrontendDeps(project)
         invalidateCache(project.directory)
@@ -973,7 +979,7 @@ export function apply(ctx, options = {}) {
       if (body.mode === 'raw') {
         const saved = await writeConfigFile(found.project, body.file, body.content)
         invalidateCache(found.project.directory)
-        const updatedProject = (await inspectProjectWithEnv(found.project.directory, { workspaceRoot: found.project.workspaceRoot })) ?? found.project
+        const updatedProject = (await reInspectProject(found.project)) ?? found.project
         return json({ project: updatedProject, file: saved.file, content: saved.content })
       }
 

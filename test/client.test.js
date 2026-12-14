@@ -77,6 +77,7 @@ async function loadPanel(fetch, initialPrefs = {}, schedule = () => 0, updateEff
   render.dispatchWindowEvent = (type, event) => {
     for (const listener of windowListeners.get(type) || []) listener(event)
   }
+  render.readPrefs = () => JSON.parse(prefs)
   return render
 }
 
@@ -1546,4 +1547,164 @@ test('notifies startup success toast with open link, compares against previousTi
   assert.equal(modRows.length, 3)
   assert.ok(findElement(modRows[2], node => node.children?.includes('epoint-aicode-common')), 'empty module is sorted last')
   assert.equal(findElement(dbgView, node => node.children?.includes('DemoApi.java')), undefined, 'api module packages are collapsed by default in multi-module project')
+})
+
+test('does not persist unmodified default frontend port on start/save, follows discovered 5174, and surfaces override mismatch with one-click reset', async () => {
+  const feDir = 'D:\\ws\\eui\\frontend'
+  let discoveredPort = 5173
+  const actions = []
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+
+  const render = await loadPanel(async (url, options) => {
+    if (url.startsWith('/api/f10-runner/state?')) {
+      const fe = {
+        framework: 'frontend',
+        name: 'frontend',
+        directory: feDir,
+        groupPath: 'D:\\ws\\eui',
+        groupName: 'eui',
+        port: discoveredPort,
+        url: `http://localhost:${discoveredPort}/`,
+        web: { depsInstalled: true, packageManager: 'pnpm', bundler: 'vite', devScript: 'dev' },
+        runtime: { status: 'idle', active: false },
+      }
+      return Response.json({ projects: [fe], selected: feDir, runtime: fe.runtime })
+    }
+    if (url.startsWith('/api/f10-runner/system/ports?')) return Response.json({ ports: [] })
+    if (url.startsWith('/api/f10-runner/config?')) {
+      return Response.json({
+        framework: 'frontend',
+        frontend: { directory: feDir, port: discoveredPort, basePath: '/', backendServerUrl: '', hasBackendUrlVar: false, packageManager: 'pnpm', bundler: 'vite', devScript: 'dev' },
+        files: [],
+      })
+    }
+    if (url === '/api/f10-runner/config') {
+      return Response.json({
+        project: { framework: 'frontend', name: 'frontend', directory: feDir, port: discoveredPort, url: `http://localhost:${discoveredPort}/`, web: { depsInstalled: true } },
+        config: { framework: 'frontend', frontend: { directory: feDir, port: discoveredPort, basePath: '/', backendServerUrl: '', hasBackendUrlVar: false, packageManager: 'pnpm', bundler: 'vite', devScript: 'dev' }, files: [] },
+      })
+    }
+    if (url === '/api/f10-runner/action') {
+      const body = JSON.parse(options.body)
+      actions.push(body)
+      return Response.json({ runtime: { status: 'starting', active: true, port: body.port } })
+    }
+    assert.fail(`Unexpected request ${url}`)
+  }, { viewMode: 'app', selected: feDir }, () => 0, true)
+
+  render()
+  await tick()
+
+  // 1) Starting with unmodified default 5173 sends 5173, and does NOT write frontendPort into localStorage
+  const startBtn = findElement(render(), n => n.type === 'button' && n.children.includes('启动'))
+  startBtn.props.onClick({ stopPropagation() {} })
+  await tick()
+  assert.equal(actions[0].port, 5173)
+  assert.equal(render.readPrefs().projectPrefs?.[feDir]?.frontendPort, undefined)
+
+  // Saving config without editing frontend port also leaves localStorage clean
+  const cfgTab = findElement(render(), n => n.type === 'button' && n.props?.role === 'tab' && n.children.includes('项目配置'))
+  cfgTab.props.onClick()
+  render()
+  await tick()
+  findElement(render(), n => n.type === 'button' && n.children.includes('保存配置')).props.onClick()
+  await tick()
+  assert.equal(render.readPrefs().projectPrefs?.[feDir]?.frontendPort, undefined)
+
+  // 2) When eui.config.json updates discoveredPort to 5174, panel automatically follows 5174!
+  discoveredPort = 5174
+  findElement(render(), n => n.type === 'button' && n.props?.title === '重新扫描工作区').props.onClick()
+  await tick()
+  render()
+  await tick()
+  const updatedTree = render()
+  assert.ok(findElement(updatedTree, n => n.children?.includes('端口 :5174')))
+
+  // Starting now uses 5174 without locking it as an override
+  findElement(updatedTree, n => n.type === 'button' && n.children.includes('启动')).props.onClick({ stopPropagation() {} })
+  await tick()
+  assert.equal(actions[1].port, 5174)
+  assert.equal(render.readPrefs().projectPrefs?.[feDir]?.frontendPort, undefined)
+
+  // Switch back to 配置 tab (start opened 日志 tab) and explicitly edit port to 5188
+  findElement(render(), n => n.type === 'button' && n.props?.role === 'tab' && n.children.includes('项目配置')).props.onClick()
+  render()
+  await tick()
+  const portInput = findElement(render(), n => n.type === 'input' && n.props?.type === 'number' && n.props?.value === '5174')
+  assert.ok(portInput)
+  portInput.props.onChange({ target: { value: '5188' } })
+  render()
+  findElement(render(), n => n.type === 'button' && n.children.includes('保存配置')).props.onClick()
+  await tick()
+  assert.equal(render.readPrefs().projectPrefs?.[feDir]?.frontendPort, 5188)
+  assert.equal(render.readPrefs().projectPrefs?.[feDir]?.customFrontendPort, true)
+
+  const mismatchTree = render()
+  assert.match(textContent(mismatchTree), /本地覆盖端口 :5188[\s\S]*:5174/)
+  const resetBtn = findElement(mismatchTree, n => n.type === 'button' && n.children.includes('切回工程端口 :5174'))
+  assert.ok(resetBtn)
+  resetBtn.props.onClick()
+  await tick()
+
+  const resetTree = render()
+  assert.equal(render.readPrefs().projectPrefs?.[feDir]?.customFrontendPort, false)
+  assert.equal(render.readPrefs().projectPrefs?.[feDir]?.frontendPort, '')
+  assert.ok(findElement(resetTree, n => n.children?.includes('端口 :5174')))
+})
+
+test('preserves legacy saved frontendPort override when it differs from discovered 5174 and exposes mismatch reset', async () => {
+  const feDir = 'D:\\ws\\legacy\\frontend'
+  const actions = []
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+  const render = await loadPanel(async (url, options) => {
+    if (url.startsWith('/api/f10-runner/state?')) {
+      const fe = {
+        framework: 'frontend',
+        name: 'frontend',
+        directory: feDir,
+        groupPath: 'D:\\ws\\legacy',
+        groupName: 'legacy',
+        port: 5174,
+        url: 'http://localhost:5174/',
+        web: { depsInstalled: true, packageManager: 'pnpm', bundler: 'vite', devScript: 'dev' },
+        runtime: { status: 'idle', active: false },
+      }
+      return Response.json({ projects: [fe], selected: feDir, runtime: fe.runtime })
+    }
+    if (url.startsWith('/api/f10-runner/system/ports?')) return Response.json({ ports: [] })
+    if (url === '/api/f10-runner/action') {
+      const body = JSON.parse(options.body)
+      actions.push(body)
+      if (body.action === 'stop') return Response.json({ runtime: { status: 'idle', active: false } })
+      return Response.json({ runtime: { status: 'starting', active: true, port: body.port } })
+    }
+    assert.fail(`Unexpected request ${url}`)
+  }, { viewMode: 'app', selected: feDir, projectPrefs: { [feDir]: { frontendPort: 5173 } } }, () => 0, true)
+
+  render()
+  await tick()
+  const tree = render()
+  // Legacy override 5173 is preserved (not silently wiped) and clear mismatch notice is shown
+  assert.equal(render.readPrefs().projectPrefs?.[feDir]?.frontendPort, 5173)
+  assert.match(textContent(tree), /本地覆盖端口 :5173[\s\S]*:5174/)
+
+  // Launching keeps honoring the preserved override 5173
+  findElement(tree, n => n.type === 'button' && n.children.includes('启动')).props.onClick({ stopPropagation() {} })
+  await tick()
+  assert.equal(actions[0].port, 5173)
+
+  // Clicking one-click reset clears override immediately, and after stop displays & launches on 5174
+  findElement(render(), n => n.type === 'button' && n.children.includes('切回工程端口 :5174')).props.onClick()
+  const whileRunningReset = render()
+  assert.equal(render.readPrefs().projectPrefs?.[feDir]?.customFrontendPort, false)
+  assert.doesNotMatch(textContent(whileRunningReset), /前端端口差异提示/)
+  assert.ok(findElement(whileRunningReset, n => n.children?.includes('端口 :5173')))
+
+  findElement(whileRunningReset, n => n.type === 'button' && n.children.includes('停止')).props.onClick({ stopPropagation() {} })
+  await tick()
+  const afterReset = render()
+  assert.ok(findElement(afterReset, n => n.children?.includes('端口 :5174')))
+  findElement(afterReset, n => n.type === 'button' && n.children.includes('启动')).props.onClick({ stopPropagation() {} })
+  await tick()
+  assert.equal(actions.at(-1).port, 5174)
 })

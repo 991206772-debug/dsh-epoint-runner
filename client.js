@@ -867,7 +867,8 @@ window.__ModuleLoader__.load({
 
       const [debugEnabledInput, setDebugEnabledInput] = useState(true)
       const [debugPortInput, setDebugPortInput] = useState('')
-      const [frontendPortInput, setFrontendPortInput] = useState('5173')
+      const [frontendPortInput, setFrontendPortInput] = useState('')
+      const [, setPrefsRevision] = useState(0)
       const [customVisitInput, setCustomVisitInput] = useState('')
       const [syncModulesInput, setSyncModulesInput] = useState(true)
       const [moduleSyncModeInput, setModuleSyncModeInput] = useState('reactor')
@@ -1169,13 +1170,42 @@ window.__ModuleLoader__.load({
         }
       }
 
+      function resolveProjectFrontendPref(projectDir, discoveredPort = null) {
+        const p = readPrefs().projectPrefs?.[projectDir] || {}
+        const portNum = Number(p.frontendPort)
+        const validSaved = Number.isInteger(portNum) && portNum >= 1 && portNum <= 65535 ? portNum : null
+        const disc = Number.isInteger(Number(discoveredPort)) && Number(discoveredPort) >= 1 && Number(discoveredPort) <= 65535
+          ? Number(discoveredPort) : null
+        const locked = Boolean(
+          validSaved && (p.customFrontendPort === true || (p.customFrontendPort === undefined && (!disc || validSaved !== disc))),
+        )
+        const mismatch = Boolean(locked && disc && validSaved !== disc)
+        return {
+          locked,
+          preferredPort: locked ? validSaved : disc,
+          savedPort: locked ? validSaved : null,
+          discoveredPort: disc,
+          mismatch,
+        }
+      }
+
+      function resetFrontendPortOverride(targetProject) {
+        if (!targetProject) return
+        saveProjectPref(targetProject.directory, { frontendPort: '', customFrontendPort: false })
+        if (project?.directory === targetProject.directory) {
+          setFrontendPortInput(targetProject.port ? String(targetProject.port) : '')
+        }
+        setPrefsRevision(n => n + 1)
+      }
+
       useEffect(() => {
         if (!project) return
         const prefs = readPrefs().projectPrefs?.[project.directory] || {}
         const dbgPref = resolveProjectDebugPref(project.directory, globalDefaultDebugPort)
+        const fePref = resolveProjectFrontendPref(project.directory, project.port)
         setDebugEnabledInput(dbgPref.debugEnabled)
         setDebugPortInput(dbgPref.locked ? String(dbgPref.preferredPort) : '')
-        setFrontendPortInput(String(prefs.frontendPort || project.port || 5173))
+        setFrontendPortInput(fePref.preferredPort ? String(fePref.preferredPort) : '')
         setCustomVisitInput(prefs.customVisitPath || '')
         setDebugState(null)
         setDebugError('')
@@ -2421,12 +2451,32 @@ window.__ModuleLoader__.load({
           if (opts.updateSnapshots === true && action !== 'hot-compile') payload.updateSnapshots = true
         }
         if (target === 'frontend' && (action === 'start' || action === 'restart')) {
-          const fePortVal = useForm
-            ? Number(frontendPortInput)
-            : (readPrefs().projectPrefs?.[targetProject.directory]?.frontendPort || targetProject.port)
-          if (Number.isInteger(Number(fePortVal)) && Number(fePortVal) >= 1 && Number(fePortVal) <= 65535) {
-            payload.port = Number(fePortVal)
-            if (useForm) saveProjectPref(targetProject.directory, { frontendPort: Number(fePortVal) })
+          const discoveredFePort = targetProject.framework === 'frontend'
+            ? targetProject.port
+            : targetProject.frontend?.port
+          const fePref = resolveProjectFrontendPref(targetProject.directory, discoveredFePort)
+          if (useForm && targetProject.framework === 'frontend') {
+            const rawFe = String(frontendPortInput ?? '').trim()
+            const typedPort = rawFe ? Number(rawFe) : null
+            const validTyped = Number.isInteger(typedPort) && typedPort >= 1 && typedPort <= 65535 ? typedPort : null
+            if (rawFe && !validTyped) {
+              return { error: '前端开发端口必须是 1-65535 之间的整数' }
+            }
+            const chosenPort = opts.port ?? (rawFe ? validTyped : fePref.discoveredPort)
+            if (chosenPort != null) payload.port = Number(chosenPort)
+            if (opts.port === undefined) {
+              if (validTyped && (!fePref.discoveredPort || validTyped !== fePref.discoveredPort)) {
+                const curPrefs = readPrefs().projectPrefs?.[targetProject.directory] || {}
+                if (validTyped !== fePref.savedPort || curPrefs.customFrontendPort !== true) {
+                  saveProjectPref(targetProject.directory, { frontendPort: validTyped, customFrontendPort: true })
+                }
+              } else if (fePref.locked && (!rawFe || validTyped === fePref.discoveredPort)) {
+                saveProjectPref(targetProject.directory, { frontendPort: '', customFrontendPort: false })
+              }
+            }
+          } else {
+            const chosenPort = opts.port ?? fePref.preferredPort
+            if (chosenPort != null) payload.port = Number(chosenPort)
           }
         }
         return { payload }
@@ -2465,7 +2515,9 @@ window.__ModuleLoader__.load({
         if (!isBackgroundAction) setBusy(true)
         setActionError('')
         try {
-          const { payload } = buildStartActionPayload(action, targetProject, target, opts)
+          const built = buildStartActionPayload(action, targetProject, target, opts)
+          if (built.error) throw new Error(built.error)
+          const { payload } = built
           const result = await json('/action', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
@@ -2952,7 +3004,8 @@ window.__ModuleLoader__.load({
         try {
           const rawDebug = String(debugPortInput || '').trim()
           const parsedDebug = Number(rawDebug)
-          const parsedFe = Number(frontendPortInput)
+          const rawFe = String(frontendPortInput ?? '').trim()
+          const parsedFe = Number(rawFe)
           const prefPatch = { customVisitPath: customVisitInput.trim() }
           if (project.framework !== 'frontend') {
             if (!rawDebug || (Number.isInteger(parsedDebug) && parsedDebug === globalDefaultDebugPort)) {
@@ -2966,7 +3019,19 @@ window.__ModuleLoader__.load({
               throw new Error('后端调试端口必须是 1-65535 之间的整数，或留空以自动顺延')
             }
           } else {
-            if (Number.isInteger(parsedFe) && parsedFe >= 1 && parsedFe <= 65535) prefPatch.frontendPort = parsedFe
+            const fePref = resolveProjectFrontendPref(project.directory, project.port)
+            if (!rawFe || (Number.isInteger(parsedFe) && parsedFe === fePref.discoveredPort)) {
+              if (fePref.locked || !rawFe) {
+                prefPatch.frontendPort = ''
+                prefPatch.customFrontendPort = false
+              }
+              if (fePref.discoveredPort) setFrontendPortInput(String(fePref.discoveredPort))
+            } else if (Number.isInteger(parsedFe) && parsedFe >= 1 && parsedFe <= 65535) {
+              prefPatch.frontendPort = parsedFe
+              prefPatch.customFrontendPort = true
+            } else {
+              throw new Error('前端开发端口必须是 1-65535 之间的整数，或留空以跟随工程配置')
+            }
           }
           const isF9 = project.framework === 'f9'
           const jvmMemoryOptions = writeF9MemoryForm(jvmMemoryForm)
@@ -3125,6 +3190,10 @@ window.__ModuleLoader__.load({
         const itemActive = Boolean(itemRuntime.active)
         const itemRunning = itemRuntime.status === 'running'
         const itemIsFe = item.framework === 'frontend'
+        const itemFePref = itemIsFe ? resolveProjectFrontendPref(item.directory, item.port) : null
+        const effectiveItemPort = itemIsFe
+          ? (itemRuntime.active && itemRuntime.port ? itemRuntime.port : (itemFePref.preferredPort ?? item.port))
+          : item.port
         const customPath = readPrefs().projectPrefs?.[item.directory]?.customVisitPath || ''
         const visitUrl = resolveEffectiveUrl(item, itemRuntime, customPath)
         const displayTitle = item.name
@@ -3132,7 +3201,7 @@ window.__ModuleLoader__.load({
 
         const elapsedMs = getRunElapsedMs(itemRuntime, nowMs)
         const elapsedStr = formatDurationLabel(elapsedMs)
-        const portConflict = (!itemActive && item.port) ? conflictByPort.get(item.port) : null
+        const portConflict = (!itemActive && effectiveItemPort) ? conflictByPort.get(effectiveItemPort) : null
         let subStateText = ''
         let subStateTone = ''
         const debugTag = (itemActive && !itemIsFe && itemRuntime.debug && itemRuntime.debugPort)
@@ -3158,7 +3227,13 @@ window.__ModuleLoader__.load({
           subStateText = parts.join(' · ')
           subStateTone = 'accent'
         } else if (portConflict) {
-          subStateText = `⚠ :${item.port} 被 ${portConflict.conflictProcess} 占用`
+          subStateText = `⚠ :${effectiveItemPort} 被 ${portConflict.conflictProcess} 占用`
+          subStateTone = 'warn'
+        } else if (itemFePref?.mismatch) {
+          subStateText = `偏好 :${itemFePref.savedPort} ≠ 工程 :${itemFePref.discoveredPort}`
+          subStateTone = 'warn'
+        } else if (itemIsFe && item.portDiagnostic && !itemFePref?.locked) {
+          subStateText = '⚠ 端口配置无效'
           subStateTone = 'warn'
         } else if (itemRuntime.status === 'stopped') {
           subStateText = '已停止'
@@ -3186,7 +3261,7 @@ window.__ModuleLoader__.load({
             h('span', { className: 'f10-item-name', title: item.directory }, displayTitle),
             h('span', { className: 'f10-badge ' + frameworkBadgeClass(item.framework) }, frameworkLabels[item.framework] || 'F10')),
           h('div', { className: 'f10-item-right' },
-            h('span', { className: 'f10-item-port' }, item.port ? `:${item.port}` : ':?'),
+            h('span', { className: 'f10-item-port' }, effectiveItemPort ? `:${effectiveItemPort}` : ':?'),
             itemRunning && visitUrl ? h('a', {
               className: 'f10-mini-btn f10-mini-btn--visit',
               href: visitUrl,
@@ -3720,6 +3795,8 @@ window.__ModuleLoader__.load({
                 const isAct = Boolean(rt.active)
                 const isRun = rt.status === 'running'
                 const isFe = app.framework === 'frontend'
+                const fePref = isFe ? resolveProjectFrontendPref(app.directory, app.port) : null
+                const displayAppPort = isFe ? (isAct && rt.port ? rt.port : (fePref.preferredPort ?? app.port)) : app.port
                 const needDeps = isFe && (!app.web?.depsInstalled || rt.missingDeps)
                 const installing = Boolean(rt.installing)
                 const customPath = readPrefs().projectPrefs?.[app.directory]?.customVisitPath || ''
@@ -3741,13 +3818,24 @@ window.__ModuleLoader__.load({
                       app.subPath ? h('span', { className: 'f10-badge' }, app.subPath) : null,
                       h('span', { className: 'f10-status' }, states[rt.status] || rt.status)),
                     h('div', { className: 'f10-chips' },
-                      h('span', { className: 'f10-chip' }, `:${app.port ?? '?'}`),
+                      h('span', { className: 'f10-chip' }, `:${displayAppPort ?? '?'}`),
                       visitUrl ? h('span', { className: 'f10-chip' }, visitUrl + (customPath ? '（自定义）' : '')) : null,
                       !isFe && app.dbSummary?.label ? h('span', { className: 'f10-chip' }, icon('db'), app.dbSummary.label) : null,
                       app.framework === 'f9' && app.maven?.relatedModules?.length > 0
                         ? h('span', { className: 'f10-chip' }, `关联 ${app.maven.relatedModules.length} 模块`) : null,
                       isFe ? h('span', { className: 'f10-chip' }, `${app.web?.packageManager || 'pnpm'} · ${app.web?.bundler || 'vite'}`) : null,
                       needDeps && !isAct ? h('span', { className: 'f10-badge f10-badge--warn' }, '未安装依赖') : null,
+                      fePref?.mismatch ? h('span', { className: 'f10-badge f10-badge--warn' },
+                        `本地覆盖 :${fePref.savedPort} ≠ 工程 :${fePref.discoveredPort}`) : null,
+                      fePref?.mismatch ? h('button', {
+                        type: 'button',
+                        className: 'f10-btn f10-btn--sm',
+                        onClick: () => resetFrontendPortOverride(app),
+                      }, `切回 :${fePref.discoveredPort}`) : null,
+                      isFe && app.portDiagnostic && !fePref?.locked ? h('span', {
+                        className: 'f10-badge f10-badge--warn',
+                        title: app.portDiagnostic,
+                      }, '端口配置无效') : null,
                       proxyBad ? h('span', { className: 'f10-badge f10-badge--warn' }, `代理指向 ${app.web.backendServerUrl}（同组 :${matchedSibPort}）`) : null)),
                   h('div', { className: 'f10-ov-actions' },
                     isRun && visitUrl ? h('a', {
@@ -3959,6 +4047,10 @@ window.__ModuleLoader__.load({
           : (data?.configFilesMap?.[project.framework] || fallbackConfigFiles)
         const currentRawMeta = configFiles.find(f => f.id === rawFileId)
         const activeCustomPath = readPrefs().projectPrefs?.[project.directory]?.customVisitPath || ''
+        const activeFePref = isFe ? resolveProjectFrontendPref(project.directory, project.port) : null
+        const effectiveDetailPort = isFe
+          ? (appActive && runtime?.port ? runtime.port : (activeFePref.preferredPort ?? project.port))
+          : project.port
         const effectiveUrl = resolveEffectiveUrl(project, runtime, getCustomVisitPath(project.directory))
         const headVisitUrl = resolveEffectiveUrl(project, runtime, activeCustomPath)
         const siblingBackend = isFe ? findSiblingBackendForFrontend(project) : null
@@ -4669,7 +4761,10 @@ window.__ModuleLoader__.load({
                 jrebelForRun && !jrebelInput
                   ? h('span', { className: 'f10-badge f10-badge--warn' }, 'JRebel · 重启后停用') : null) : null,
               h('div', { className: 'f10-chips' },
-                h('span', { className: 'f10-chip' }, `端口 :${project.port ?? '?'}`),
+                h('span', { className: 'f10-chip' }, `端口 :${effectiveDetailPort ?? '?'}`),
+                activeFePref?.mismatch
+                  ? h('span', { className: 'f10-badge f10-badge--warn' }, `覆盖 :${activeFePref.savedPort}（工程识别 :${activeFePref.discoveredPort}）`)
+                  : null,
                 headVisitUrl ? h('span', { className: 'f10-chip' },
                   '入口 ', headVisitUrl,
                   activeCustomPath ? h('span', { className: 'f10-badge f10-badge--accent' }, '自定义') : null) : null,
@@ -4714,10 +4809,10 @@ window.__ModuleLoader__.load({
                   onClick: () => setActiveTab('debug'),
                 }, icon('debug'), effectiveDebugSummary?.paused ? `已暂停 :${runtime.debugPort}` : effectiveDebugSummary?.connected ? `已挂载 :${runtime.debugPort}` : `调试端口 :${runtime.debugPort}`) : null)),
 
-            (!appActive && project.port && conflictByPort.has(project.port)) ? (() => {
-              const conflict = conflictByPort.get(project.port)
+            (!appActive && effectiveDetailPort && conflictByPort.has(effectiveDetailPort)) ? (() => {
+              const conflict = conflictByPort.get(effectiveDetailPort)
               return h('div', { className: 'f10-notice', role: 'alert' },
-                h('span', null, `⚠ 端口 :${project.port} 正被外部进程 ${conflict.conflictProcess} (PID ${conflict.conflictPid}) 占用，直接启动将会失败。`),
+                h('span', null, `⚠ 端口 :${effectiveDetailPort} 正被外部进程 ${conflict.conflictProcess} (PID ${conflict.conflictPid}) 占用，直接启动将会失败。`),
                 h('button', {
                   type: 'button',
                   className: 'f10-btn f10-btn--sm f10-btn--danger',
@@ -4877,6 +4972,16 @@ window.__ModuleLoader__.load({
               }, icon('settings'), '去配置运行环境 →')) : null,
             proxyBad ? h('div', { className: 'f10-notice' },
               h('span', null, `代理提示：当前前端代理指向 ${project.web.backendServerUrl}，同组后端端口为 :${matchedSibPort}，可在「项目配置」一键对齐。`)) : null,
+            isFe && activeFePref?.mismatch ? h('div', { className: 'f10-notice', role: 'status' },
+              h('span', null, `前端端口差异提示：当前保留本地覆盖端口 :${activeFePref.savedPort}，与工程识别端口 :${activeFePref.discoveredPort} 不一致（将按 :${activeFePref.savedPort} 启动）。`),
+              h('button', {
+                type: 'button',
+                className: 'f10-btn f10-btn--sm f10-btn--primary',
+                disabled: busy || pendingSelection,
+                onClick: () => resetFrontendPortOverride(project),
+              }, `切回工程端口 :${activeFePref.discoveredPort}`)) : null,
+            isFe && project.portDiagnostic && !activeFePref?.locked ? h('div', { className: 'f10-notice f10-notice--error', role: 'alert' },
+              h('span', null, project.portDiagnostic)) : null,
             (actionError || connectionError)
               ? h('div', { role: 'alert', className: 'f10-notice f10-notice--error' },
                 h('span', null, actionError || connectionError)) : null,
@@ -5013,10 +5118,21 @@ window.__ModuleLoader__.load({
                       onClick: () => { void act('install', { openLogs: true }) },
                     }, icon('download'), frontendInstalling ? '安装中…' : '重新安装依赖')),
                   h('div', { className: 'f10-form-grid' },
-                    field('前端开发端口（本面板偏好）', h('input', {
-                      type: 'number', min: 1, max: 65535, value: frontendPortInput,
-                      onChange: event => { setFrontendPortInput(event.target.value); setConfigDirty(true) },
-                    })),
+                    field('前端开发端口（本面板偏好）', h('div', { className: 'f10-input-group' },
+                      h('input', {
+                        type: 'number', min: 1, max: 65535, value: frontendPortInput,
+                        placeholder: activeFePref?.discoveredPort ? `跟随工程识别 :${activeFePref.discoveredPort}` : '如 5173',
+                        onChange: event => { setFrontendPortInput(event.target.value); setConfigDirty(true) },
+                      }),
+                      activeFePref?.mismatch ? h('button', {
+                        type: 'button',
+                        className: 'f10-btn f10-btn--sm',
+                        onClick: () => resetFrontendPortOverride(project),
+                      }, `切回 :${activeFePref.discoveredPort}`) : null)),
+                    activeFePref?.mismatch ? h('span', { className: 'f10-cfg-sub f10-field--full', style: { color: 'var(--f10-warn)' } },
+                      `本地覆盖端口 :${activeFePref.savedPort} 与工程识别端口 :${activeFePref.discoveredPort} 不一致；留空或点击「切回」即可跟随工程配置。`)
+                      : (activeFePref?.discoveredPort ? h('span', { className: 'f10-cfg-sub f10-field--full' },
+                        `当前工程识别端口 :${activeFePref.discoveredPort}（未修改时不写入本地覆盖偏好）`) : null),
                     field('启动脚本 / 构建器', h('div', { className: 'f10-chip', style: { minHeight: '29px' } },
                       `${feCfg.packageManager || 'pnpm'} run ${feCfg.devScript || 'dev'} (${feCfg.bundler || 'vite'})`)),
                     field('后端代理地址 (BACKEND_SERVER_URL)', h('div', { className: 'f10-input-group' },

@@ -126,7 +126,7 @@ export function registerRunnerTools(ctx, { runner, resolveProject, listProjects,
     }
     if (args.profile !== undefined && typeof args.profile !== 'string') throw new Error('profile 必须是文本。')
     const project = await target(args, exec, true)
-    if (!project.port || !project.url) throw new Error('请先配置应用端口与访问路径。')
+    if (!project.port || !project.url) throw new Error(project.portDiagnostic || '请先配置应用端口与访问路径。')
     const before = runner.status(project.directory)
     const canRestart = before.status === 'running' && args.forceRestart !== false && await allowRestart(project)
     const checked = runner.status(project.directory)

@@ -1340,7 +1340,8 @@ export function createRunner({
         key: project.directory,
         directory: project.directory,
         installDirectory: web.installDirectory || project.directory,
-        port: project.port || DEFAULT_FRONTEND_PORT,
+        port: project.port === undefined ? DEFAULT_FRONTEND_PORT : project.port,
+        portDiagnostic: project.portDiagnostic || null,
         basePath: project.basePath || '/',
         url: project.url || null,
         launcher: applyFrontendEnvOverride(rawLauncher, pm, envSnap),
@@ -1358,7 +1359,8 @@ export function createRunner({
         key: frontendKey(project.directory),
         directory: fe.directory,
         installDirectory: fe.installDirectory || fe.directory,
-        port: fe.port || DEFAULT_FRONTEND_PORT,
+        port: fe.port === undefined ? DEFAULT_FRONTEND_PORT : fe.port,
+        portDiagnostic: fe.portDiagnostic || null,
         basePath: fe.basePath || '/',
         url: fe.url || null,
         launcher: applyFrontendEnvOverride(rawLauncher, pm, envSnap),
@@ -1377,7 +1379,11 @@ export function createRunner({
     if (prevRun?.active) throw new Error('前端开发服务器已在运行')
     if (prevRun?.installing) throw new Error('正在安装前端依赖，请稍候')
 
-    const targetPort = validPort(port ?? spec.port ?? DEFAULT_FRONTEND_PORT, '前端端口')
+    const rawPort = port ?? spec.port
+    if (rawPort == null && spec.portDiagnostic) {
+      throw new Error(spec.portDiagnostic)
+    }
+    const targetPort = validPort(rawPort ?? DEFAULT_FRONTEND_PORT, '前端端口')
     assertPortsAvailable([[targetPort, '前端']])
     const basePath = spec.basePath || '/'
     const expectedUrl = 'http://localhost:' + targetPort + basePath
@@ -2200,14 +2206,15 @@ export function createRunner({
     return start(project, opts)
   }
 
-  async function restartFrontend(project) {
+  async function restartFrontend(project, overrides = {}) {
     const envSnap = await readEnvSnapshot()
     const spec = resolveFrontendSpec(project, envSnap)
     const key = spec?.key || frontendKey(project.directory)
     const run = runs.get(key)
     if (!run?.active || run.status === 'stopping') throw new Error('请先启动前端')
     await stopKey(key, 'frontend')
-    return spec?.isStandalone ? start(project, { port: run.port }) : startFrontend(project, { port: run.port })
+    const nextPort = overrides.port ?? run.port
+    return spec?.isStandalone ? start(project, { port: nextPort }) : startFrontend(project, { port: nextPort })
   }
 
   function clearLogs(directory, target = 'backend') {

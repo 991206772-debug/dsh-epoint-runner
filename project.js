@@ -644,6 +644,170 @@ function resolvePackageManagerLauncher(packageManager, envContext = null) {
   return fe.npmBin || 'npm.cmd'
 }
 
+function normalizePathKey(targetPath) {
+  const clean = resolve(String(targetPath || '')).replace(/[\\/]+$/, '') || resolve(String(targetPath || ''))
+  return process.platform === 'win32' ? clean.toLowerCase() : clean
+}
+
+function splitCommandArgs(command) {
+  const tokens = String(command || '').trim().match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) || []
+  return tokens.map(token => {
+    if ((token.startsWith('"') && token.endsWith('"')) || (token.startsWith("'") && token.endsWith("'"))) {
+      return token.slice(1, -1)
+    }
+    return token
+  })
+}
+
+function parsePortValue(value) {
+  if (value === undefined || value === null) return undefined
+  const text = String(value).trim().replace(/^["']|["']$/g, '')
+  if (!/^\d+$/.test(text)) return undefined
+  const port = Number(text)
+  return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : undefined
+}
+
+/**
+ * Parse `--port` / `-p` flags from a CLI argument list or command string.
+ * Repeated flags keep the last value; an explicitly invalid value produces a diagnostic instead of falling back.
+ */
+export function parsePortArgs(args) {
+  const list = Array.isArray(args) ? args : splitCommandArgs(args)
+  let present = false
+  let port
+  let rawValue
+  let lastFlag = ''
+  for (let index = 0; index < list.length; index += 1) {
+    const arg = typeof list[index] === 'string' ? list[index] : ''
+    let value
+    let flag = ''
+    if (arg === '--port' || arg === '-p') {
+      present = true
+      flag = arg
+      value = index + 1 < list.length ? list[index + 1] : undefined
+      index += 1
+    } else if (arg.startsWith('--port=')) {
+      present = true
+      flag = '--port'
+      value = arg.slice('--port='.length)
+    } else if (arg.startsWith('-p=')) {
+      present = true
+      flag = '-p'
+      value = arg.slice('-p='.length)
+    } else {
+      continue
+    }
+    lastFlag = flag
+    rawValue = value
+    port = parsePortValue(value)
+  }
+  if (!present) return { present: false, port: null, rawValue: null, diagnostic: null }
+  if (port !== undefined) return { present: true, port, rawValue: rawValue ?? String(port), diagnostic: null }
+  const cleanRaw = rawValue === undefined || rawValue === null ? '' : String(rawValue).trim()
+  const diagnostic = cleanRaw
+    ? `前端启动参数 ${lastFlag} 声明了无效端口 "${cleanRaw}"（合法范围 1-65535）`
+    : `前端启动参数 ${lastFlag} 缺少有效的端口号（合法范围 1-65535）`
+  return { present: true, port: null, rawValue: cleanRaw, diagnostic }
+}
+
+/**
+ * Read `dev.args` port for `directory` from `eui.config.json` in `directory` or recognized `workspaceRoot`.
+ */
+export async function readEuiDevPort(directory, workspaceRoot = '', extraRoots = []) {
+  if (!directory || typeof directory !== 'string') {
+    return { present: false, port: null, diagnostic: null, configPath: null, projectKey: null }
+  }
+  const candidateRoots = []
+  const seenRoots = new Set()
+  const addRoot = rootDir => {
+    if (!rootDir || typeof rootDir !== 'string') return
+    const resolved = resolve(rootDir)
+    const key = normalizePathKey(resolved)
+    if (seenRoots.has(key)) return
+    seenRoots.add(key)
+    candidateRoots.push(resolved)
+  }
+  addRoot(directory)
+  for (const extra of Array.isArray(extraRoots) ? extraRoots : []) addRoot(extra)
+  if (workspaceRoot) addRoot(workspaceRoot)
+
+  const targetKeys = new Set([normalizePathKey(directory)])
+  const realDir = await realpath(directory).catch(() => null)
+  if (realDir) targetKeys.add(normalizePathKey(realDir))
+
+  for (const rootDir of candidateRoots) {
+    const configPath = join(rootDir, 'eui.config.json')
+    const config = parsePackageJsonSafe(await textFile(configPath))
+    const projects = config?.projects
+    if (!projects || typeof projects !== 'object' || Array.isArray(projects)) continue
+    for (const [projectKey, entry] of Object.entries(projects)) {
+      if (!entry || typeof entry !== 'object' || typeof entry.path !== 'string' || !entry.path.trim()) continue
+      const candidate = resolve(rootDir, entry.path.trim())
+      let matched = targetKeys.has(normalizePathKey(candidate))
+      if (!matched) {
+        const candidateReal = await realpath(candidate).catch(() => null)
+        if (candidateReal) matched = targetKeys.has(normalizePathKey(candidateReal))
+      }
+      if (!matched) continue
+      const rawArgs = entry.dev?.args
+      const args = Array.isArray(rawArgs)
+        ? rawArgs.filter(item => typeof item === 'string')
+        : (typeof rawArgs === 'string' ? splitCommandArgs(rawArgs) : [])
+      const parsed = parsePortArgs(args)
+      if (!parsed.present) continue
+      return {
+        present: true,
+        port: parsed.port,
+        diagnostic: parsed.diagnostic ? `${parsed.diagnostic}（${configPath} -> projects.${projectKey}.dev.args）` : null,
+        configPath,
+        projectKey,
+      }
+    }
+  }
+  return { present: false, port: null, diagnostic: null, configPath: null, projectKey: null }
+}
+
+async function resolveFrontendPort({ directory, workspaceRoot = '', extraRoots = [], devCommand = '', configText = '', bundler = 'vite' }) {
+  const euiPort = await readEuiDevPort(directory, workspaceRoot, extraRoots)
+  if (euiPort.present) {
+    return {
+      port: euiPort.port,
+      portSource: 'eui-config',
+      portDiagnostic: euiPort.diagnostic,
+    }
+  }
+
+  const scriptPort = parsePortArgs(devCommand)
+  if (scriptPort.present) {
+    return {
+      port: scriptPort.port,
+      portSource: 'package-script',
+      portDiagnostic: scriptPort.diagnostic,
+    }
+  }
+
+  if (configText) {
+    const portMatch = configText.match(/\b(?:server|devServer)\s*:\s*\{[\s\S]*?\bport\s*:\s*(\d+)(?=\s*(?:[,}\r\n]|$))/)
+    if (portMatch) {
+      const n = Number(portMatch[1])
+      if (Number.isInteger(n) && n >= 1 && n <= 65535) {
+        return { port: n, portSource: 'bundler-config', portDiagnostic: null }
+      }
+      return {
+        port: null,
+        portSource: 'bundler-config',
+        portDiagnostic: `前端配置文件声明了无效端口 ${portMatch[1]}（合法范围 1-65535）`,
+      }
+    }
+  }
+
+  return {
+    port: bundler === 'vue-cli' ? 8080 : 5173,
+    portSource: 'default',
+    portDiagnostic: null,
+  }
+}
+
 async function inspectFrontend(backendDirectory, backendPort, envContext = null) {
   const candidate = join(dirname(backendDirectory), 'vue-web')
   let vueWebDir
@@ -668,18 +832,19 @@ async function inspectFrontend(backendDirectory, backendPort, envContext = null)
   const viteText = viteJsText || viteTsText
   if (!pkgText || !viteText) return null
 
-  let pkg
-  try {
-    pkg = JSON.parse(pkgText)
-  } catch {
-    return null
-  }
+  const pkg = parsePackageJsonSafe(pkgText)
+  if (!pkg) return null
   if (typeof pkg?.scripts?.dev !== 'string' || !pkg.scripts.dev.trim()) return null
 
   const backendServerUrl = await readViteBackendUrl(vueWebDir)
-  const portMatch = viteText.match(/\bserver\s*:\s*\{[\s\S]*?\bport\s*:\s*(\d+)/)
-  const rawPort = portMatch ? Number(portMatch[1]) : 5173
-  const port = Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 5173
+  const { port, portSource, portDiagnostic } = await resolveFrontendPort({
+    directory: vueWebDir,
+    workspaceRoot,
+    extraRoots: pm.installDirectory ? [pm.installDirectory] : [],
+    devCommand: pkg.scripts.dev,
+    configText: viteText,
+    bundler: 'vite',
+  })
 
   const baseMatch = configText.match(/\bconst\s+BASEPATH\s*=.*?\|\|\s*['"]([^'"]+)['"]/)
   const basePath = normalizeSafePath(baseMatch?.[1]) ?? '/epoint-web/home/'
@@ -688,11 +853,14 @@ async function inspectFrontend(backendDirectory, backendPort, envContext = null)
   )
 
   return {
+    framework: 'frontend',
     directory: vueWebDir,
     name: 'vue-web',
     port,
+    portSource,
+    ...(portDiagnostic ? { portDiagnostic } : {}),
     basePath,
-    url: 'http://localhost:' + port + basePath,
+    url: port ? 'http://localhost:' + port + basePath : null,
     backendServerUrl,
     proxyMismatch,
     depsInstalled: Boolean(hasLocalCmd || hasLocalBin || hasRootCmd || hasRootBin),
@@ -707,7 +875,7 @@ async function inspectFrontend(backendDirectory, backendPort, envContext = null)
 function parsePackageJsonSafe(text) {
   if (!text) return null
   try {
-    const parsed = JSON.parse(text)
+    const parsed = JSON.parse(String(text).replace(/^\uFEFF/, ''))
     return parsed && typeof parsed === 'object' ? parsed : null
   } catch {
     return null
@@ -760,13 +928,6 @@ async function hasInstalledFrontendDeps(directory, installDirectory) {
   return entries.some(name => name && !name.startsWith('.'))
 }
 
-function parseScriptPortFlag(devCommand) {
-  const match = String(devCommand || '').match(/(?:^|\s)(?:--port|-p)(?:\s+|=)(\d{1,5})(?:\s|$)/)
-  if (!match) return null
-  const num = Number(match[1])
-  return Number.isInteger(num) && num >= 1 && num <= 65535 ? num : null
-}
-
 function parseViteProxyTarget(configText) {
   if (!configText) return null
   const constMatch = configText.match(/\b(?:const|let|var)\s+BACKEND_SERVER_URL\s*=\s*(['"])(https?:\/\/[^'"]+)\1/)
@@ -805,7 +966,7 @@ async function hasMavenAncestorOrSelf(directory, workspaceRoot = '') {
   return false
 }
 
-export async function inspectFrontendProject(directory, { workspaceRoot = '', envContext = null, settings = null } = {}) {
+export async function inspectFrontendProject(directory, { workspaceRoot = '', extraRoots = [], envContext = null, settings = null } = {}) {
   if (await hasMavenAncestorOrSelf(directory, workspaceRoot)) return null
 
   const pkgText = await textFile(join(directory, 'package.json'))
@@ -846,15 +1007,14 @@ export async function inspectFrontendProject(directory, { workspaceRoot = '', en
     bundler = 'vue-cli'
   }
 
-  let port = parseScriptPortFlag(devCommand)
-  if (!port && configText) {
-    const portMatch = configText.match(/\b(?:server|devServer)\s*:\s*\{[\s\S]*?\bport\s*:\s*(\d{1,5})/)
-    if (portMatch) {
-      const n = Number(portMatch[1])
-      if (Number.isInteger(n) && n >= 1 && n <= 65535) port = n
-    }
-  }
-  if (!port) port = bundler === 'vue-cli' ? 8080 : 5173
+  const { port, portSource, portDiagnostic } = await resolveFrontendPort({
+    directory,
+    workspaceRoot,
+    extraRoots: [pm.installDirectory, ...(Array.isArray(extraRoots) ? extraRoots : [])].filter(Boolean),
+    devCommand,
+    configText,
+    bundler,
+  })
 
   const baseSrcMatch = srcConfigText.match(/\bconst\s+BASEPATH\s*=.*?\|\|\s*['"]([^'"]+)['"]/)
   const baseViteMatch = configText.match(/\b(?:base|publicPath)\s*:\s*['"]([^'"]+)['"]/)
@@ -873,9 +1033,11 @@ export async function inspectFrontendProject(directory, { workspaceRoot = '', en
     defaultProfile: null,
     profiles: [],
     port,
+    portSource,
+    ...(portDiagnostic ? { portDiagnostic } : {}),
     basePath,
     contextPath: basePath,
-    url: 'http://localhost:' + port + basePath,
+    url: port ? 'http://localhost:' + port + basePath : null,
     dbSummary: null,
     frontend: null,
     hotload: null,
@@ -1592,24 +1754,41 @@ async function groupF10Frontends(backends, frontends) {
   const roots = new Set(backends.filter(app => app.framework === 'f10').map(app => dirname(app.directory)))
   const modules = new Set()
   for (const root of roots) {
-    const members = frontends.filter(app => app.web.installDirectory === root)
-    if (!members.length) continue
     const config = parsePackageJsonSafe(await textFile(join(root, 'eui.config.json')))
     const entries = new Map()
+    const allEntries = new Map()
     for (const [key, entry] of Object.entries(config?.projects || {})) {
-      if (entry?.adapter === 'frontend' && typeof entry.path === 'string') {
-        entries.set(resolve(root, entry.path), key)
+      if (typeof entry?.path === 'string' && entry.path.trim()) {
+        const dirKey = normalizePathKey(resolve(root, entry.path.trim()))
+        allEntries.set(dirKey, key)
+        if (entry.adapter === 'frontend') entries.set(dirKey, key)
       }
     }
-    const host = members.find(app => entries.get(app.directory) === 'frontend')
-      || members.find(app => !entries.has(app.directory) && app.directory === join(root, 'frontend'))
+    const members = frontends.filter(app =>
+      app.web.installDirectory === root || allEntries.has(normalizePathKey(app.directory)),
+    )
+    if (!members.length) continue
+    for (const app of members) {
+      if (app.portSource !== 'eui-config' && allEntries.has(normalizePathKey(app.directory))) {
+        const euiPort = await readEuiDevPort(app.directory, root)
+        if (euiPort.present) {
+          app.port = euiPort.port
+          app.portSource = 'eui-config'
+          app.url = euiPort.port ? 'http://localhost:' + euiPort.port + (app.basePath || '/') : null
+          if (euiPort.diagnostic) app.portDiagnostic = euiPort.diagnostic
+          else delete app.portDiagnostic
+        }
+      }
+    }
+    const host = members.find(app => entries.get(normalizePathKey(app.directory)) === 'frontend')
+      || members.find(app => !entries.has(normalizePathKey(app.directory)) && normalizePathKey(app.directory) === normalizePathKey(join(root, 'frontend')))
     if (!host) continue
     const pkg = parsePackageJsonSafe(await textFile(join(host.directory, 'package.json')))
     const children = []
     for (const app of members) {
       if (app === host) continue
       // Explicit launch entries remain applications even if the host also imports them.
-      if (entries.has(app.directory)) {
+      if (entries.has(normalizePathKey(app.directory))) {
         app.f10Frontend = { primary: false, modules: [] }
       } else if (app.packageName && String(pkg?.dependencies?.[app.packageName]).startsWith('workspace:')) {
         children.push({ name: app.name, directory: app.directory })
