@@ -524,8 +524,12 @@ export async function findJdkByMajor(expectedMajor, extraCandidates = [], env = 
 }
 
 async function detectF10GradleLauncher(env = process.env, extraLaunchers = []) {
+  // GRADLE_HOME\bin 下若存在 gradle21.cmd（自带 JDK 21 的包装脚本），应优先于官方 gradle.bat：
+  // F10 启动不注入 JAVA_HOME，系统默认 JAVA_HOME 常是 JDK 8，直接跑 gradle.bat 会报 requires JVM 17+。
+  // 与下方 PATH 探测顺序（gradle21.cmd → gradle.bat → gradle.cmd）保持一致。
   const directCandidates = [
     env.F10_GRADLE_BIN,
+    env.GRADLE_HOME ? win32.join(env.GRADLE_HOME, 'bin', 'gradle21.cmd') : '',
     env.GRADLE_HOME ? win32.join(env.GRADLE_HOME, 'bin', 'gradle.bat') : '',
     env.GRADLE_HOME ? win32.join(env.GRADLE_HOME, 'bin', 'gradle.cmd') : '',
   ].filter(Boolean)

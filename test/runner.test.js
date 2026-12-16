@@ -241,6 +241,21 @@ test('a failed startup retains the error and permits a new start', async () => {
   await runner.dispose()
 })
 
+test('F10 Gradle launched by JDK 8 reports actionable JDK 21 launcher guidance', async () => {
+  const { runner, processes } = fixture()
+  await runner.start(project)
+  processes[0].output.write('FAILURE: Build failed with an exception.\r\n')
+  processes[0].output.write('Gradle requires JVM 17 or later to run. Your build is currently configured to use JVM 8.\r\n')
+  processes[0].exit(1)
+  await tick()
+  const result = runner.status(project.directory, true)
+  assert.equal(result.status, 'failed')
+  assert.match(result.error, /Gradle 已退出，退出码 1/)
+  assert.match(result.error, /JDK 21/)
+  assert.match(result.error, /gradle21\.cmd/)
+  await runner.dispose()
+})
+
 test('stopping during preflight cancels startup before any process is created', async () => {
   let continuePreflight
   const { runner, processes } = fixture({
