@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto'
 
+const MAX_WAIT_SECONDS = 120
+
 function safeText(value) {
   return String(value ?? '').slice(0, 1600)
     .replace(/((?:authorization|cookie|set-cookie)\s*[:=]\s*).*$/i, '$1[已隐藏]')
@@ -127,19 +129,21 @@ export function registerRunnerTools(ctx, { runner, resolveProject, listProjects,
     if (args.profile !== undefined && typeof args.profile !== 'string') throw new Error('profile 必须是文本。')
     const project = await target(args, exec, true)
     if (!project.port || !project.url) throw new Error(project.portDiagnostic || '请先配置应用端口与访问路径。')
+    const initialJob = jobs.get(project.directory)
     const before = runner.status(project.directory)
     const canRestart = before.status === 'running' && args.forceRestart !== false && await allowRestart(project)
     const checked = runner.status(project.directory)
     const portBusy = !checked.active && await runner.portInUse(project.port)
+    const debugging = Boolean(await isDebugging(project))
     if (exec.signal?.aborted) throw new Error('准备验收的请求已取消。')
 
+    // Keep the final checks and jobs.set synchronous so concurrent calls share one launch.
     const runtime = runner.status(project.directory)
     const previous = jobs.get(project.directory)
     const result = snapshot(project, runtime, previous)
-    if (previous?.pending || runtime.active && runtime.status !== 'running') {
+    if (previous !== initialJob || previous?.pending || runtime.active && runtime.status !== 'running') {
       return withCompanions({ ...result, action: 'waiting', message: '请继续查询同一次启动的状态。' }, project, exec)
     }
-    const debugging = Boolean(await isDebugging(project))
     if (runtime.active && (!canRestart || debugging || runtime.compiling)) {
       return withCompanions({
         ...result, action: 'reused', versionVerified: false,
@@ -171,8 +175,8 @@ export function registerRunnerTools(ctx, { runner, resolveProject, listProjects,
     if (!Number.isInteger(tail) || tail < 0 || tail > 200) throw new Error('tailLogs 必须是 0 到 200 的整数。')
     if (args.checkDb !== undefined && typeof args.checkDb !== 'boolean') throw new Error('checkDb 必须是布尔值。')
     const waitSeconds = args.waitSeconds ?? 0
-    if (!Number.isInteger(waitSeconds) || waitSeconds < 0 || waitSeconds > 30) {
-      throw new Error('waitSeconds 必须是 0 到 30 的整数。')
+    if (!Number.isInteger(waitSeconds) || waitSeconds < 0 || waitSeconds > MAX_WAIT_SECONDS) {
+      throw new Error(`waitSeconds 必须是 0 到 ${MAX_WAIT_SECONDS} 的整数。`)
     }
     const project = await target(args, exec)
     let currentJob = jobs.get(project.directory)
@@ -240,7 +244,7 @@ export function registerRunnerTools(ctx, { runner, resolveProject, listProjects,
     ['status', '查询当前后端或前端应用测试实例的启动状态和实际访问地址。前后端分离工程传入工作区根目录时默认查询后端；查询前端请传入前端应用目录（可先调用 epoint_runner_list 获取目录）。可传 waitSeconds 在启动中做有界等待（就绪或失败立即返回），也可按需查看日志尾部或探测数据库端口。', {
       tailLogs: { type: 'integer', minimum: 0, maximum: 200 },
       checkDb: { type: 'boolean' },
-      waitSeconds: { type: 'integer', minimum: 0, maximum: 30, description: '实例处于启动中时最多等待的秒数（0 到 30），脱离启动中即刻提前返回。' },
+      waitSeconds: { type: 'integer', minimum: 0, maximum: MAX_WAIT_SECONDS, description: `实例处于启动中时最多等待的秒数（0 到 ${MAX_WAIT_SECONDS}），脱离启动中即刻提前返回。` },
     }, status],
   ]) {
     ctx.effect(() => ctx.tools.register({

@@ -906,7 +906,7 @@ export function createRunner({
       finishRunStages(run, stopped ? 'stopped' : 'failed', run.endedAtMs)
       const exitLabel = run.target === 'frontend' ? '前端服务' : (run.framework === 'f9' ? 'Maven / Tomcat' : 'Gradle')
       if (!stopped) run.error = error ? message(error) : `${exitLabel} 已退出，退出码 ` + (run.exitCode ?? '未知')
-      recordEvent(run, stopped ? 'info' : 'error', run.error || `已停止（端口 :${run.port} 已释放）`)
+      recordEvent(run, stopped ? 'info' : 'error', run.error || '进程已退出。')
       append(run, `${logTag(run)} ` + (run.error ?? '进程已退出。'))
       await cleanupF9JrebelFiles(run)
     }
@@ -2160,12 +2160,29 @@ export function createRunner({
     return stopKey(frontendKey(directory), 'frontend')
   }
 
+  async function stopForRestart(key, run) {
+    await stopKey(key, run.target)
+    if (run.error) throw new Error(run.error)
+    if (!run.handle) return
+    const deadline = Date.now() + 5000
+    while (await portBusy(run.port)) {
+      const remaining = deadline - Date.now()
+      if (remaining <= 0) {
+        const error = `端口 :${run.port} 释放超时，等待 5 秒后仍被占用，已取消重启。`
+        recordEvent(run, 'error', error)
+        throw new Error(error)
+      }
+      await new Promise(resolve => setTimeout(resolve, Math.min(200, remaining)))
+    }
+    recordEvent(run, 'info', `已停止（端口 :${run.port} 已释放）`)
+  }
+
   async function restart(project, overrides = {}) {
     const run = runs.get(project.directory)
     if (!run?.active || run.status === 'stopping') throw new Error('请先启动项目')
     if (project.framework === 'f9' && run.compiling) throw new Error('项目正在执行构建，请稍候')
     if (project?.framework === 'frontend' || run.target === 'frontend') {
-      await stop(project.directory)
+      await stopForRestart(project.directory, run)
       return start(project, { port: overrides.port ?? run.port })
     }
     const toolchainOverrides = { ...(run.toolchainOverrides || {}) }
@@ -2202,7 +2219,7 @@ export function createRunner({
       throw new Error('项目运行状态已变化，请刷新后重试')
     }
     if (project.framework === 'f9' && run.compiling) throw new Error('项目正在执行构建，请稍候')
-    await stop(project.directory)
+    await stopForRestart(project.directory, run)
     return start(project, opts)
   }
 
@@ -2212,7 +2229,7 @@ export function createRunner({
     const key = spec?.key || frontendKey(project.directory)
     const run = runs.get(key)
     if (!run?.active || run.status === 'stopping') throw new Error('请先启动前端')
-    await stopKey(key, 'frontend')
+    await stopForRestart(key, run)
     const nextPort = overrides.port ?? run.port
     return spec?.isStandalone ? start(project, { port: nextPort }) : startFrontend(project, { port: nextPort })
   }

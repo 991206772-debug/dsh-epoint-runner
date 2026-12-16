@@ -172,6 +172,40 @@ test('launches debug on the app JVM, and restart preserves the selected dependen
   assert.equal(processes[1].signals, 1)
 })
 
+test('restart waits for the managed port to clear before reporting release and launching again', async t => {
+  let releaseAt
+  const { runner, processes } = fixture({
+    portBusy: async port => {
+      if (!processes.length) return false
+      assert.equal(port, project.port)
+      releaseAt ??= Date.now() + 300
+      if (Date.now() >= releaseAt) return false
+      assert.equal(processes.length, 1)
+      assert.ok(!runner.status(project.directory).recentEvents.some(event => event.text.includes('已释放')))
+      return true
+    },
+  })
+  t.after(() => runner.dispose())
+  await runner.start(project)
+  const result = await runner.restart(project)
+  assert.equal(result.status, 'starting')
+  assert.equal(processes.length, 2)
+  assert.ok(result.recentEvents.some(event => event.text === `已停止（端口 :${project.port} 已释放）`))
+})
+
+test('restart times out on a busy managed port without spawning or killing another process', async t => {
+  const { runner, processes } = fixture({ portBusy: async () => processes.length > 0 })
+  t.after(() => runner.dispose())
+  await runner.start(project)
+  await assert.rejects(runner.restart(project), /端口.*8380.*释放超时/)
+  assert.equal(processes.length, 1)
+  assert.equal(processes[0].signals, 1)
+  assert.equal(processes[0].forced, 0)
+  const status = runner.status(project.directory)
+  assert.equal(status.active, false)
+  assert.ok(!status.recentEvents.some(event => event.text.includes('已释放')))
+})
+
 test('port conflicts never start or stop a process and profile names are allowlisted', async () => {
   const { runner, processes } = fixture({ portBusy: async port => port === 5005 })
   await assert.rejects(runner.start(project, { profile: 'online & other' }), /没有这个依赖配置/)

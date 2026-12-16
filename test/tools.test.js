@@ -48,9 +48,10 @@ function setup(t, { runtime = {}, allowRestart = false, isDebugging = false, por
     isDebugging: async () => isDebugging,
     checkDb: async () => ({ ok: true, latencyMs: 2 }),
   })
-  const call = (name, options = {}) => definitions.get('epoint_runner_' + name)
-    .execute({ projectDir: project.directory, ...options }, { agent: { id: 'session-id' } })
+  const call = (name, options = {}, signal) => definitions.get('epoint_runner_' + name)
+    .execute({ projectDir: project.directory, ...options }, { agent: { id: 'session-id' }, signal })
   return {
+    definitions,
     call,
     calls,
     finish(nextState) { state = nextState; finish(nextState) },
@@ -74,6 +75,18 @@ test('runner tools start in background and repeated prepare follows the existing
   assert.equal(status.status, 'running')
   assert.equal(status.url, 'http://localhost:8080/test')
   assert.equal(status.runId, first.runId)
+})
+
+test('concurrent prepare calls share one start or restart and one runId', async t => {
+  for (const running of [false, true]) {
+    const tools = setup(t, { runtime: running ? { status: 'running', active: true } : {}, allowRestart: true })
+    const [first, second] = await Promise.all([tools.call('prepare'), tools.call('prepare')])
+    assert.equal(first.action, running ? 'restarted' : 'started')
+    assert.equal(second.action, 'waiting')
+    assert.equal(second.runId, first.runId)
+    assert.equal(tools.calls.length, 1)
+    tools.finish({ status: 'running', active: true })
+  }
 })
 
 test('a running instance is restarted only with its project permission', async t => {
@@ -124,8 +137,9 @@ test('status limits log output and checks the DB only on request', async t => {
 
 test('status waitSeconds validates arguments, returns early on ready/failed, and times out cleanly', async t => {
   const tools = setup(t)
-  for (const invalid of [-1, 31, 1.5, '5', true]) {
-    await assert.rejects(() => tools.call('status', { waitSeconds: invalid }), /waitSeconds 必须是 0 到 30 的整数/)
+  assert.equal(tools.definitions.get('epoint_runner_status').parameters.properties.waitSeconds.maximum, 120)
+  for (const invalid of [-1, 121, 1.5, '5', true]) {
+    await assert.rejects(() => tools.call('status', { waitSeconds: invalid }), /waitSeconds 必须是 0 到 120 的整数/)
   }
 
   const started = await tools.call('prepare')
@@ -135,7 +149,7 @@ test('status waitSeconds validates arguments, returns early on ready/failed, and
   }, 60)
   readyTimer.unref?.()
   const begin = Date.now()
-  const ready = await tools.call('status', { waitSeconds: 5, tailLogs: 1 })
+  const ready = await tools.call('status', { waitSeconds: 120, tailLogs: 1 })
   assert.ok(Date.now() - begin < 2000)
   assert.equal(ready.status, 'running')
   assert.equal(ready.runId, started.runId)
@@ -148,13 +162,17 @@ test('status waitSeconds validates arguments, returns early on ready/failed, and
   }, 60)
   failTimer.unref?.()
   const failedBegin = Date.now()
-  const failed = await failTools.call('status', { waitSeconds: 5 })
+  const failed = await failTools.call('status', { waitSeconds: 120 })
   assert.ok(Date.now() - failedBegin < 2000)
   assert.equal(failed.status, 'failed')
   assert.equal(failed.error, 'launch boom')
 
   const pendingTools = setup(t)
   await pendingTools.call('prepare')
+  const controller = new AbortController()
+  const waiting = pendingTools.call('status', { waitSeconds: 120 }, controller.signal)
+  setImmediate(() => controller.abort())
+  await assert.rejects(waiting, /查询状态已取消/)
   const timedOut = await pendingTools.call('status', { waitSeconds: 1 })
   assert.equal(timedOut.status, 'starting')
   pendingTools.finish({ status: 'running', active: true, startedAt: 'later' })
