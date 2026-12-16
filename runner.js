@@ -722,6 +722,11 @@ export function createRunner({
       run.hotloadCount = (run.hotloadCount || 0) + 1
       run.lastHotloadAt = new Date().toISOString()
     }
+    // F10 启动不注入 JAVA_HOME：若 Gradle 启动器用系统默认的 JDK 8 运行会报此错。
+    // 记下原因，退出时在错误信息里给出可操作的修复指引。
+    if (/Gradle requires JVM 17 or later/i.test(line)) {
+      run.javaTooOldHint = true
+    }
   }
 
   function formatDurationShort(ms) {
@@ -906,6 +911,9 @@ export function createRunner({
       finishRunStages(run, stopped ? 'stopped' : 'failed', run.endedAtMs)
       const exitLabel = run.target === 'frontend' ? '前端服务' : (run.framework === 'f9' ? 'Maven / Tomcat' : 'Gradle')
       if (!stopped) run.error = error ? message(error) : `${exitLabel} 已退出，退出码 ` + (run.exitCode ?? '未知')
+      if (!stopped && run.javaTooOldHint) {
+        run.error += '。当前 Gradle 启动脚本使用的是 JDK 8，F10 需要 JDK 21：请在「环境配置」把 F10 Gradle 启动脚本改为自带 set JAVA_HOME=<JDK21目录> 的 gradle21.cmd，或把 JAVA_HOME 指向 JDK 21 的包装脚本后重试'
+      }
       recordEvent(run, stopped ? 'info' : 'error', run.error || '进程已退出。')
       append(run, `${logTag(run)} ` + (run.error ?? '进程已退出。'))
       await cleanupF9JrebelFiles(run)

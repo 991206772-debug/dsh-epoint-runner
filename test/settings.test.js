@@ -299,3 +299,22 @@ test('scanShallowToolCandidates finds green tool folders shallowly and skips sys
   assert.ok(!scanned.f10Gradle.some(item => item.path.startsWith(skippedWin)))
   assert.ok(!scanned.f10Java21.some(item => item.path === skippedDeep))
 })
+
+test('detectMachineEnvironment prefers gradle21.cmd in GRADLE_HOME\\bin over gradle.bat', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-gradle21-launcher-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const gradleHome = join(root, 'gradle-9.5.1')
+  const binDir = join(gradleHome, 'bin')
+  await mkdir(binDir, { recursive: true })
+  await writeFile(join(binDir, 'gradle.bat'), '@echo off\r\n')
+  await writeFile(join(binDir, 'gradle21.cmd'), '@echo off\r\nset "JAVA_HOME=D:\\jdk21"\r\n')
+
+  // 有 gradle21.cmd 时优先选它（F10 不注入 JAVA_HOME，依赖包装脚本自带 JDK 21）
+  const withWrapper = await detectMachineEnvironment({ env: { GRADLE_HOME: gradleHome, PATH: '' }, forceRefresh: true })
+  assert.equal(withWrapper.f10.gradleLauncher, join(binDir, 'gradle21.cmd'))
+
+  // 没有包装脚本时仍回退到官方 gradle.bat
+  await rm(join(binDir, 'gradle21.cmd'))
+  const withoutWrapper = await detectMachineEnvironment({ env: { GRADLE_HOME: gradleHome, PATH: '' }, forceRefresh: true })
+  assert.equal(withoutWrapper.f10.gradleLauncher, join(binDir, 'gradle.bat'))
+})
