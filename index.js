@@ -11,6 +11,7 @@ import {
 } from './config.js'
 import { computeFolderGroups, discoverProjects, inspectProject } from './project.js'
 import { createRunner, createTimingsStore, validateJvmMemoryOptions } from './runner.js'
+import { withF9Startup } from './f9-startup.js'
 import { registerRunnerTools } from './runtime-tools.js'
 import { createSystemMonitor } from './monitor.js'
 import { createSettingsStore, scanShallowToolCandidates } from './settings.js'
@@ -60,10 +61,19 @@ export function apply(ctx, options = {}) {
   const timingsStore = createTimingsStore({ filePath: timingsFile })
   const systemMonitor = createSystemMonitor(options.monitorOptions)
   const getEnvironment = () => settingsStore.inspect()
-  const runner = createRunner({
+  const runner = withF9Startup(createRunner({
     spawnTerminal: spec => ctx.subprocess.spawnTerminal(spec),
     getEnvironment,
     timingsStore,
+  }), {
+    async inspect(item) {
+      const [root, target] = await Promise.all([realpath(item.workspaceRoot), realpath(item.directory)])
+      const rel = relative(root, target)
+      if (rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) {
+        throw new Error(item.name + ' 的实际位置超出当前工作区')
+      }
+      return reInspectProject(item)
+    },
   })
   const debuggerManager = createDebuggerManager({ getEnvironment })
   const getUpdate = createUpdateChecker({ fetchFn: options.fetchRelease })
@@ -439,7 +449,7 @@ export function apply(ctx, options = {}) {
     if (scope.error) return { error: scope.error, status: scope.status }
     const project = scope.projects.find(item => item.directory === projectDir)
     if (!project) return { error: '工作区中未找到这个工程', status: 404 }
-    return { project }
+    return { project, projects: scope.projects }
   }
 
   async function resolveRuntimeProject(session, directory, refresh) {
@@ -680,7 +690,12 @@ export function apply(ctx, options = {}) {
     }
 
     if (process.platform !== 'win32') return json({ error: '当前启动脚本适用于 Windows' }, 400)
-    const project = (await reInspectProject(found.project)) ?? found.project
+    const planned = body.f9Startup !== undefined && ['start', 'debug', 'restart'].includes(body.action)
+    if (planned && (target !== 'backend' || found.project.framework !== 'f9')) return json({ error: '启动依赖仅支持 F9 应用' }, 400)
+    const project = planned ? found.project : (await reInspectProject(found.project)) ?? found.project
+    const launchBackend = (options, restart = false) => planned
+      ? runner.startPlan({ project, entries: body.f9Startup, projects: found.projects, options, restart })
+      : restart ? runner.restart(project, options) : runner.start(project, options)
     const moduleSyncMode = ['reactor', 'parallel', 'legacy'].includes(body.moduleSyncMode) ? body.moduleSyncMode : undefined
     const updateSnapshots = body.updateSnapshots === true
     const mavenBuild = body.action === 'sync-modules' || body.action === 'clean-modules'
@@ -715,7 +730,7 @@ export function apply(ctx, options = {}) {
       if (typeof body.profile !== 'string') return json({ error: '依赖配置无效' }, 400)
       const wantDebug = body.action === 'debug' || Boolean(body.debug)
       const wantSuspend = typeof body.debugSuspend === 'boolean' ? body.debugSuspend : body.action === 'debug'
-      await runner.start(project, {
+      await launchBackend({
         profile: body.profile,
         debug: wantDebug,
         debugPort: body.debugPort,
@@ -752,7 +767,7 @@ export function apply(ctx, options = {}) {
         overrides.jvmMemoryOptions = body.jvmMemoryOptions
       }
       overrides.beforeStop = () => debuggerManager.detach(project.directory)
-      await runner.restart(project, overrides)
+      await launchBackend(overrides, true)
     } else if (body.action === 'hot-compile') {
       await runner.hotCompile(project, {
         mode: 'classes',

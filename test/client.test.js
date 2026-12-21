@@ -658,6 +658,239 @@ test('F9 defaults to a serial reactor and sends the saved build mode from both a
   assert.deepEqual(actions.map(action => [action.action, action.moduleSyncMode]), [['sync-modules', 'parallel'], ['start', 'parallel']])
 })
 
+async function startupPanel(initial = {}, customize = () => {}) {
+  const app = (name, port) => ({
+    name, port, framework: 'f9', maven: {}, directory: 'D:\\ws\\' + name,
+    groupPath: 'D:\\ws\\' + name, workspaceRoot: 'D:\\ws',
+  })
+  const web = app('web', 8080)
+  const base = app('base', 8081)
+  const soa = app('soa', 8082)
+  const audit = app('audit', 8083)
+  const foreign = { ...app('other', 8081), workspaceRoot: 'E:\\ws', directory: 'E:\\ws\\other' }
+  const projects = [web, base, soa, audit, foreign, { ...app('client', 5173), framework: 'frontend' }]
+  web.startupHints = [{ directory: base.directory, reason: '配置引用 /base' }]
+  base.startupHints = [{ directory: soa.directory, reason: '组织服务', warning: '代理端口不一致' }]
+  customize({ web, base, soa, audit, foreign })
+  const config = { framework: 'f9', application: { port: web.port }, jdbc: {}, maven: {}, frame: {} }
+  const actions = []
+  let runtime = { status: 'idle', active: false }
+  const render = await loadPanel(async (url, options) => {
+    if (url.startsWith('/api/f10-runner/state?')) return Response.json({ projects, selected: web.directory, runtime })
+    if (url.startsWith('/api/f10-runner/config?')) return Response.json(config)
+    if (url.startsWith('/api/f10-runner/system/ports?')) return Response.json({ ports: [] })
+    if (url === '/api/f10-runner/action') {
+      actions.push(JSON.parse(options.body))
+      runtime = { status: 'starting', active: true, startupMessage: '等待 base 就绪' }
+      return Response.json({ runtime })
+    }
+    assert.fail('Unexpected request ' + url)
+  }, { viewMode: 'app', selected: web.directory, projectPrefs: initial }, () => 0, true)
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+  const byLabel = label => findElement(render(), n => n.props['aria-label'] === label)
+  const button = label => {
+    const tree = render()
+    const scope = ['启动', '重启'].includes(label) ? findElement(tree, n => n.props.className === 'f10-head-actions') : tree
+    return findElement(scope, n => n.type === 'button' && hasText(n, label))
+  }
+  async function click(label) {
+    const item = button(label)
+    assert.ok(item && !item.props.disabled, label)
+    item.props.onClick({ stopPropagation() {} })
+    render()
+    await tick()
+  }
+  render()
+  await tick()
+  await click('项目配置')
+  return { render, actions, byLabel, button, click, tick, web, base, soa, audit }
+}
+
+test('F9 startup suggestions preview and save the chain locally, then start it from either entry', async () => {
+  const { web, base, soa, audit, render, actions, byLabel, click, tick } = await startupPanel({
+    'D:\\ws\\web': { startupProfile: 'local' },
+    'D:\\ws\\soa': { jrebel: true, debugEnabled: false, jvmMemoryOptions: '-Xmx2g', syncModules: false },
+    'D:\\ws\\base': { jrebel: false, debugPort: 5010, customDebugPort: true, startupProfile: 'dev' },
+  }, ({ web, base }) => { web.profiles = ['local']; base.profiles = ['dev'] })
+  assert.equal(byLabel('先启动 base')?.props.checked, false)
+  for (const name of ['other', 'client', 'web']) assert.equal(byLabel('先启动 ' + name), undefined)
+  await click('采用建议')
+  assert.equal(byLabel('先启动 base').props.checked, true)
+  assert.match(textContent(byLabel('启动顺序')), /soa.*base.*web/)
+  assert.match(textContent(render()), /代理端口不一致/)
+  assert.equal(render.readPrefs().projectPrefs[base.directory].f9Startup, undefined)
+  await click('重新加载')
+  assert.equal(byLabel('先启动 base').props.checked, false)
+  await click('采用建议')
+  byLabel('先启动 audit').props.onChange({ target: { checked: true } })
+  await click('保存配置')
+  const saved = render.readPrefs().projectPrefs
+  assert.deepEqual(saved[base.directory].f9Startup.dependsOn, [soa.directory])
+  assert.deepEqual(saved[web.directory].f9Startup.dependsOn, [base.directory, audit.directory])
+  assert.equal(saved[base.directory].debugPort, 5010)
+  assert.ok(byLabel('查看启动顺序'))
+  findElement(render(), node => node.props.title === '返回所属文件夹全局总览').props.onClick()
+  const card = findElement(render(), n => n.props.className === 'f10-ov-card' && hasText(n, 'web'))
+  findElement(card, n => n.type === 'button' && n.children.includes('启动')).props.onClick()
+  await tick()
+  const plan = actions[0].f9Startup
+  assert.equal(plan.length, 4)
+  assert.equal(actions[0].profile, 'local')
+  const options = dir => plan.find(item => item.directory === dir).options
+  assert.equal(options(soa.directory).jrebel, true)
+  assert.equal(options(soa.directory).debug, false)
+  assert.equal(options(soa.directory).syncModules, false)
+  assert.equal(options(soa.directory).jvmMemoryOptions, '-Xmx2g')
+  assert.equal(options(base.directory).profile, 'dev')
+  assert.equal(options(base.directory).debugPort, 5010)
+  assert.equal(options(base.directory).autoDebugPort, false)
+  findElement(render(), node => node.props.className === 'f10-ov-name').props.onClick()
+  assert.match(textContent(render()), /等待 base 就绪/)
+  await click('重启')
+  assert.deepEqual(actions.at(-1).f9Startup.map(node => node.dependsOn), plan.map(node => node.dependsOn))
+})
+
+test('F9 startup catches cycles, conflicts and unavailable dependencies, and allows removal', async () => {
+  const { byLabel, render, click, actions } = await startupPanel({
+    'D:\\ws\\web': { f9Startup: { dependsOn: ['D:\\ws\\removed'] } },
+    'D:\\ws\\base': { f9Startup: { dependsOn: ['D:\\ws\\web'] } },
+  }, ({ audit }) => { audit.port = 8080 })
+  assert.match(textContent(render()), /removed/)
+  await click('清空选择')
+  const toggle = (name, checked) => byLabel('先启动 ' + name).props.onChange({ target: { checked } })
+  toggle('base', true)
+  assert.match(textContent(render()), /循环依赖/)
+  assert.equal(byLabel('先启动 base').props.checked, false)
+  assert.deepEqual(render.readPrefs().projectPrefs['D:\\ws\\web'].f9Startup.dependsOn, ['D:\\ws\\removed'])
+  await click('保存配置')
+  assert.deepEqual(render.readPrefs().projectPrefs['D:\\ws\\web'].f9Startup.dependsOn, [])
+  toggle('audit', true)
+  assert.match(textContent(render()), /端口.*8080/)
+  await click('清空选择')
+  await click('保存配置')
+  await click('启动')
+  assert.equal(actions[0].f9Startup, undefined)
+})
+
+test('F9 startup graph moves cards, wires intermediate steps, rejects cycles and removes lines', async () => {
+  const { render, click, byLabel, web, base, soa, actions } = await startupPanel({}, ({ foreign }) => {
+    foreign.runtime = { status: 'running', active: true, port: 8081 }
+  })
+  const card = name => byLabel('配置 ' + name)
+  const board = () => byLabel('启动顺序')
+  function drag(from, to, pin = 'out') {
+    const start = card(from).props.style
+    const end = typeof to === 'string' ? card(to).props.style : to
+    const event = position => ({ clientX: position.left + 24, clientY: position.top + 24, pointerId: 7, button: 0,
+      preventDefault() {}, stopPropagation() {}, currentTarget: { setPointerCapture() {}, getBoundingClientRect: () => ({ left: 0, top: 0 }) },
+    })
+    const origin = pin ? byLabel('从 ' + from + ' 连线') : card(from)
+    origin.props.onPointerDown(event(start))
+    board().props.onPointerMove(event(end))
+    board().props.onPointerUp(event(end))
+  }
+  assert.ok(card('web'))
+  drag('soa', 'base')
+  assert.ok(card('soa').props.style.left < card('base').props.style.left)
+  assert.ok(card('base').props.style.left < card('web').props.style.left)
+  drag('base', 'web')
+  assert.match(textContent(render()), /8081.*other/)
+  drag('base', 'soa')
+  assert.match(textContent(render()), /循环依赖/)
+  assert.equal(byLabel('断开 base → soa'), undefined)
+  drag('soa', { left: 72, top: 124 }, '')
+  await click('保存配置')
+  await click('重新加载')
+  assert.equal(card('soa').props.style.left, 72)
+  assert.equal(card('soa').props.style.top, 124)
+  const prefs = () => render.readPrefs().projectPrefs
+  assert.deepEqual(prefs()[base.directory].f9Startup.dependsOn, [soa.directory])
+  assert.deepEqual(prefs()[web.directory].f9Startup.dependsOn, [base.directory])
+  await click('自动整理')
+  assert.notEqual(card('soa').props.style.left, 72)
+  byLabel('断开 soa → base').props.onClick()
+  await click('保存配置')
+  assert.deepEqual(prefs()[base.directory].f9Startup.dependsOn, [])
+  await click('启动')
+  assert.deepEqual(actions[0].f9Startup.map(n => n.directory), [base.directory, web.directory])
+})
+
+test('F9 startup keeps the canvas anchored during drag, and routes long edges above the middle card', async () => {
+  const { click, byLabel, soa, web, base, audit } = await startupPanel({}, ({ web, soa }) => {
+    web.startupHints.push({ directory: soa.directory, reason: '直接引用' })
+  })
+  await click('采用建议')
+  const edge = name => byLabel('断开 ' + name).children[0].props.d
+  const card = app => byLabel('配置 ' + app.name)
+  const board = () => byLabel('启动顺序')
+  assert.match(edge('soa → web'), /L/)
+  assert.doesNotMatch(edge('soa → base'), /L/)
+  assert.ok(card(audit).props.style.top > card(base).props.style.top)
+  assert.match(card(audit).props.className, /f10-flow-option/)
+  assert.equal(card(audit).props.style.height < card(base).props.style.height, true)
+  const origin = board().props.style.marginLeft
+  assert.equal(origin, '0px')
+  const event = { pointerId: 1, button: 0, clientX: 400, clientY: 50, preventDefault() {}, stopPropagation() {},
+    currentTarget: { setPointerCapture() {}, getBoundingClientRect: () => ({ left: 0, top: 0 }) } }
+  card(web).props.onPointerDown(event)
+  board().props.onPointerMove({ ...event, clientX: 510 })
+  assert.equal(board().props.style.marginLeft, origin)
+  board().props.onPointerUp({ ...event, clientX: 510 })
+  assert.equal(board().props.style.marginLeft, origin)
+  byLabel('断开 soa → web').props.onClick()
+  assert.ok(edge('soa → base'))
+  assert.ok(edge('base → web'))
+  assert.equal(byLabel('断开 soa → web'), undefined)
+  card(soa).props.onKeyDown({ key: 'Enter', preventDefault() {} })
+  const set = (name, value) => byLabel(name).props.onChange({ target: { value } })
+  set('检查路径', '/health')
+  set('成功响应包含', 'ok')
+  await click('保存配置')
+  await click('重新加载')
+  card(soa).props.onKeyDown({ key: 'Enter', preventDefault() {} })
+  assert.equal(byLabel('检查路径').props.value, '/health')
+})
+
+test('F9 startup only persists reachable changes, and ignores unsaved edits on launch', async () => {
+  const { render, click, byLabel, web, base, audit, actions } = await startupPanel()
+  await click('采用建议')
+  byLabel('先启动 base').props.onChange({ target: { checked: false } })
+  byLabel('先启动 audit').props.onChange({ target: { checked: true } })
+  await click('保存配置')
+  const saved = render.readPrefs().projectPrefs
+  assert.equal(saved[base.directory]?.f9Startup, undefined)
+  assert.deepEqual(saved[web.directory].f9Startup.dependsOn, [audit.directory])
+  await click('清空选择')
+  await click('启动')
+  assert.deepEqual(actions[0].f9Startup.map(n => n.directory), [audit.directory, web.directory])
+})
+
+test('F9 advanced readiness and exact skip rules are validated and never sent to project config', async () => {
+  const { byLabel, click, actions, render } = await startupPanel()
+  const set = (name, value) => byLabel(name).props.onChange({ target: { value } })
+  set('检查路径', 'https://other.invalid')
+  set('成功响应包含', '"ready":true')
+  await click('保存配置')
+  assert.match(textContent(render()), /检查路径.*\//)
+  set('检查路径', '/rest/health')
+  set('请求方式', 'POST')
+  set('本机代理端口', '80')
+  set('跳过注解扫描的 JAR', '*.jar')
+  await click('保存配置')
+  assert.match(textContent(render()), /完整.*文件名/)
+  set('跳过注解扫描的 JAR', 'lib-2.jar,lib-2.jar')
+  await click('保存配置')
+  await click('启动')
+  const entry = actions[0].f9Startup[0]
+  assert.deepEqual(entry.probe, { method: 'POST', path: '/rest/health', expect: '"ready":true', proxyPort: 80 })
+  assert.deepEqual(entry.skipJars, ['lib-2.jar'])
+  await click('项目配置')
+  set('跳过注解扫描的 JAR', '')
+  await click('保存配置')
+  await click('重启')
+  assert.deepEqual(actions[1].f9Startup[0].skipJars, [])
+})
+
 test('F9 saves JRebel from the launch bar and applies changes on startup or restart', async () => {
   const project = {
     framework: 'f9', name: 'epoint-web', directory: 'demo', port: 8081,

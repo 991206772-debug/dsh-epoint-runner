@@ -40,6 +40,9 @@ window.__ModuleLoader__.load({
       stop: 'M6.5 6.5h11v11h-11z',
       search: 'M11 4a7 7 0 1 0 0 14 7 7 0 0 0 0-14zM16 16l4 4',
       copy: 'M9 9h10v10H9zM5 15H4a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h10a1 1 0 0 1 1 1v1',
+      warning: 'M12 3 2 20h20L12 3zM12 9v5m0 2.8v.3',
+      workflow: 'M3 4h6v6H3zM15 14h6v6h-6zM9 7h5a4 4 0 0 1 4 4v3M3 17h7M7 14l3 3-3 3',
+      layout: 'M3 4h7v6H3zM14 4h7v6h-7zM3 14h7v6H3zM14 14h7v6h-7z',
       link: 'M9 12h6M7 8H6a4 4 0 0 0 0 8h1M17 8h1a4 4 0 0 1 0 8h-1',
       external: 'M14 5h5v5M10 14 19 5M19 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5',
       refresh: 'M4 12a8 8 0 0 1 14.9-4M20 4v5h-5M20 12a8 8 0 0 1-14.9 4M4 20v-5h5',
@@ -253,6 +256,44 @@ window.__ModuleLoader__.load({
       '.f10-cfg-card-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}',
       '.f10-cfg-title{font-size:12.5px;font-weight:700;display:inline-flex;align-items:center;gap:6px}',
       '.f10-cfg-sub{font:11.5px Consolas,monospace;color:var(--f10-faint)}',
+      '.f10-deps{font-size:12px;min-width:0;overflow-wrap:anywhere;--wire:var(--f10-accent);--flow-bg:color-mix(in srgb,var(--f10-surface) 28%,var(--f10-raised));--flow-node:var(--f10-surface);--flow-blue:#4078e0;--flow-violet:#8258cc}',
+      '.f10-panel[data-theme=dark] .f10-deps{--wire:#44c9c4;--flow-bg:color-mix(in srgb,var(--f10-surface) 86%,#000);--flow-node:color-mix(in srgb,var(--f10-surface) 45%,var(--f10-raised));--flow-blue:#81afff;--flow-violet:#b4a0ff}',
+      '.f10-deps small{font-size:11.5px;color:var(--f10-faint)}',
+      '.f10-deps .f10-cfg-title{gap:9px;font-size:14px}.f10-deps .f10-cfg-title>svg{width:17px;height:17px}.f10-deps .f10-cfg-title small{font-weight:400}',
+      '.f10-deps-tools,.f10-flow-foot{display:flex;align-items:center;flex-wrap:wrap;gap:8px;min-width:0}.f10-deps-tools .f10-btn:not(.f10-btn--primary){border-color:transparent;background:none;color:var(--f10-faint);font-weight:500}.f10-deps-tools .f10-btn:not(.f10-btn--primary):hover{background:var(--f10-hover-bg);color:var(--f10-ink)}',
+      '.f10-flow-scroll{position:relative;border:1px solid var(--f10-line);border-radius:12px;overflow:auto;max-height:clamp(310px,50vh,570px);background:var(--flow-bg);scrollbar-width:thin;overflow-anchor:none}',
+      '.f10-flow{position:relative;user-select:none;isolation:isolate}',
+      '.f10-panel .f10-flow-lines{position:absolute;inset:0;width:100%;height:100%;overflow:visible;stroke:var(--wire);stroke-width:1.8}',
+      '.f10-flow-edge{cursor:pointer;outline:none}.f10-flow-edge[data-kind=hint]{stroke-dasharray:4 6}.f10-flow-edge[data-kind=loose]{stroke:var(--f10-faint)}',
+      '.f10-flow-edge[data-bypass=true]{stroke:var(--f10-faint);stroke-width:1.35}.f10-flow-edge:is(:hover,:focus-visible){stroke:var(--f10-bad);stroke-width:3}.f10-flow-edge[data-kind=hint]:is(:hover,:focus-visible){stroke:var(--wire)}.f10-flow-edge :first-child{stroke:transparent;stroke-width:16;stroke-dasharray:none;pointer-events:stroke}',
+      '.f10-flow-node{position:absolute;display:flex;align-items:center;flex-direction:column;justify-content:center;gap:7px;padding:10px 12px;border:1px solid var(--f10-line-strong);border-radius:15px;box-shadow:0 3px 8px #10172c09,0 1px 2px #10172c06;background:var(--flow-node);color:var(--f10-ink);cursor:grab;touch-action:none;outline:none;transition:border-color .15s,box-shadow .15s}',
+      '.f10-flow-node[data-target=true]{border-color:color-mix(in srgb,var(--wire) 64%,transparent)}',
+      '.f10-flow-node:is(:focus-visible,:hover,[data-selected=true],[data-drop=true]){border-color:var(--wire);box-shadow:0 0 0 3px var(--f10-accent-soft),0 4px 12px #0001;z-index:1}.f10-panel[data-theme=dark] .f10-flow-node[data-selected=true]{border-color:var(--f10-ink);box-shadow:0 0 0 4px #0003,0 6px 15px #0002}',
+      '.f10-flow-node[data-drag=true]{cursor:grabbing;box-shadow:var(--f10-shadow);z-index:2}',
+      '.f10-flow-name{font-weight:600;font-size:14px;letter-spacing:-.2px;line-height:17px;text-align:center;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;max-width:100%}',
+      '.f10-flow-number{position:absolute;left:13px;top:11px;color:var(--f10-faint);font:12px Consolas,monospace;letter-spacing:.6px}.f10-flow-goal{position:absolute;top:10px;right:12px;font-size:11px;color:var(--wire);font-weight:500}',
+      '.f10-panel .f10-flow-symbol{width:33px;height:33px;stroke-width:1.75;color:var(--flow-blue)}.f10-flow-symbol[data-role=middle]{color:var(--flow-violet)}.f10-flow-symbol[data-role=target]{color:var(--wire)}',
+      '.f10-flow-meta{display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--f10-faint)}.f10-flow-meta code,.f10-flow-option code{font:12px Consolas,monospace;color:var(--f10-faint)}.f10-flow-meta code{border-left:1px solid var(--f10-line-strong);padding-left:9px;margin-left:3px}',
+      '.f10-flow-state{width:6px;height:6px;border-radius:50%;background:var(--f10-muted)}.f10-flow-state[data-status=running]{background:var(--f10-ok)}.f10-flow-state[data-status=failed]{background:var(--f10-bad)}.f10-flow-state[data-status=starting]{background:var(--f10-warn)}',
+      '.f10-panel .f10-flow-pin{position:absolute;top:50%;transform:translateY(-50%);display:grid;place-items:center;border:0;padding:0;background:none;width:24px;height:28px;touch-action:none;cursor:crosshair}',
+      '.f10-flow-pin[data-pin=in]{left:-13px}.f10-flow-pin[data-pin=out]{right:-13px}.f10-flow-pin::before{content:"";width:7px;height:7px;border-radius:50%;border:1.75px solid var(--wire);background:var(--flow-node)}',
+      '.f10-flow-pin[data-pin=out]::before,.f10-flow-pin:is(:hover,[aria-pressed=true])::before{background:var(--wire)}.f10-flow-pin:is(:hover,[aria-pressed=true])::before{box-shadow:0 0 0 5px var(--f10-accent-soft)}',
+      '.f10-flow-tray{position:absolute;left:18px;right:18px;display:flex;align-items:center;gap:10px;color:var(--f10-faint);font-weight:500;pointer-events:none}.f10-flow-tray:before,.f10-flow-tray:after{content:"";height:1px;background:var(--f10-line);flex:1}',
+      '.f10-flow-option{flex-direction:row;justify-content:flex-start;gap:7px;border-radius:8px;background:transparent;box-shadow:none;border-color:var(--f10-line);padding:0 12px;cursor:crosshair}.f10-flow-option .f10-flow-name{font-size:12px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;display:block}.f10-flow-option code{margin-left:auto}.f10-flow-option svg{color:var(--f10-faint)}.f10-flow-option .f10-flow-pin:before{width:6px;height:6px;border-color:var(--f10-faint);background:var(--flow-bg)}',
+      '.f10-flow[data-vertical=true] .f10-flow-node:not(.f10-flow-option){display:grid;grid-template-columns:auto 1fr;gap:4px 13px;padding:10px 17px}.f10-flow[data-vertical=true] .f10-flow-symbol{grid-row:1/3}.f10-flow[data-vertical=true] .f10-flow-name{text-align:left}.f10-flow[data-vertical=true] .f10-flow-number,.f10-flow[data-vertical=true] .f10-flow-goal{display:none}',
+      '.f10-flow[data-vertical=true] .f10-flow-node:not(.f10-flow-option) .f10-flow-pin{left:50%;transform:translate(-50%,-50%)}.f10-flow[data-vertical=true] .f10-flow-node:not(.f10-flow-option) [data-pin=in]{top:-1px}.f10-flow[data-vertical=true] .f10-flow-node:not(.f10-flow-option) [data-pin=out]{top:calc(100% + 1px)}',
+      '.f10-flow-foot{justify-content:space-between}.f10-flow-foot small{display:flex;align-items:center;gap:6px}.f10-flow-tip{display:flex;flex-wrap:wrap;align-items:center;gap:6px;color:var(--f10-faint);font-size:11.5px}.f10-flow-tip svg{color:var(--f10-warn)}.f10-deps .f10-flow-tools{display:flex;flex-wrap:wrap;gap:8px 22px;border-top:1px solid var(--f10-line);padding-top:10px}.f10-flow-tools details{min-width:0}.f10-flow-tools details[open]{width:100%}.f10-flow-tools strong{font-size:12px;font-weight:500;color:var(--f10-faint)}',
+      '.f10-deps details .f10-deps-list,.f10-deps details input[type=search]{margin-top:8px}',
+      '.f10-deps-list{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(238px,100%),1fr));gap:6px;max-height:202px;overflow:auto;padding:2px}',
+      '.f10-deps-item{display:flex;align-items:center;min-width:0;gap:9px;padding:8px 10px;background:var(--f10-surface);border:1px solid var(--f10-line);border-radius:6px;cursor:pointer}',
+      '.f10-deps-item:hover{border-color:var(--f10-line-strong);background:var(--f10-hover-bg)}',
+      '.f10-deps-item[data-checked=true]{border-color:var(--f10-accent);background:color-mix(in srgb,var(--f10-accent) 6%,var(--f10-surface))}',
+      '.f10-deps-item input{accent-color:var(--f10-accent);margin:0;flex:none;width:14px;height:14px}',
+      '.f10-deps-app{display:grid;min-width:0;flex:1;gap:2px}.f10-deps-app>*{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+      '.f10-deps-port{font:12px Consolas,monospace;color:var(--f10-faint)}',
+      '.f10-deps summary{color:var(--f10-faint);cursor:pointer;width:fit-content}',
+      '.f10-deps summary:hover,.f10-deps details[open] summary{color:var(--f10-ink)}.f10-deps summary:focus-visible{outline:2px solid var(--f10-accent);outline-offset:2px}',
+      '.f10-deps .f10-form-grid{margin-top:10px;grid-template-columns:repeat(auto-fit,minmax(min(200px,100%),1fr))}',
       '.f10-form-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px}',
       '.f10-field{display:flex;flex-direction:column;gap:4px;min-width:0}',
       '.f10-field--full{grid-column:1 / -1}',
@@ -458,6 +499,7 @@ window.__ModuleLoader__.load({
         if (typeof localStorage === 'undefined') return
         const next = { ...readPrefs(), ...patch }
         localStorage.setItem(PREFS_KEY, JSON.stringify(next))
+        return true
       } catch {
         // ignore storage failures
       }
@@ -646,6 +688,282 @@ window.__ModuleLoader__.load({
         jvmMemoryOptions: typeof proj.jvmMemoryOptions === 'string' ? proj.jvmMemoryOptions : '',
         jrebelJar,
       }
+    }
+
+    function f9StartupPlan(root, projects, edits = {}, suggest = false) {
+      const scope = app => normKey(app.workspaceRoot || app.workspaceId || app.groupPath).replaceAll('/', '\\')
+      const apps = new Map(projects.filter(app => app.framework === 'f9' && scope(app) === scope(root))
+        .map(app => [app.directory, app]))
+      const saved = readPrefs().projectPrefs || {}
+      const config = dir => edits[dir] || saved[dir]?.f9Startup || {}
+      const ports = new Map()
+      const depths = new Map()
+      const stack = []
+      const nodes = []
+      const stages = []
+      const warnings = new Set()
+      const additions = {}
+      let error = ''
+      function visit(app) {
+        const dir = app.directory
+        if (depths.has(dir)) return depths.get(dir)
+        if (stack.some(p => p.directory === dir)) throw new Error('循环依赖：' + [...stack, app].map(p => p.name).join(' → '))
+        const port = Number(app.port)
+        if (port && ports.has(port)) throw new Error('端口 ' + port + ' 冲突，' + ports.get(port) + ' 和 ' + app.name + ' 不能同时启动。')
+        if (port) ports.set(port, app.name)
+        stack.push(app)
+        const prefs = config(dir)
+        const dependsOn = new Set(prefs.dependsOn || [])
+        for (const hint of app.startupHints || []) {
+          if (suggest && apps.has(hint.directory) && !dependsOn.has(hint.directory)) {
+            dependsOn.add(hint.directory)
+            additions[dir] = { ...prefs, dependsOn: [...dependsOn] }
+          }
+          if (dependsOn.has(hint.directory) && hint.warning) warnings.add(hint.warning)
+        }
+        let depth = 0
+        for (const dependency of dependsOn) {
+          const child = apps.get(dependency)
+          if (!child) throw new Error(app.name + ' 的前置应用不在当前工作区，请移除或重新添加：' + dependency)
+          depth = Math.max(depth, visit(child) + 1)
+        }
+        stack.pop()
+        depths.set(dir, depth)
+        ;(stages[depth] ||= []).push(app)
+        const node = { directory: dir, dependsOn: [...dependsOn] }
+        const { path = '', method = 'GET', expect = '', proxyPort = '' } = prefs.probe || {}
+        if (path || expect || proxyPort) {
+          if (path.length > 512 || !/^\/[A-Za-z0-9_.~/-]*$/.test(path) || path.includes('//') || path.split('/').some(s => s === '.' || s === '..')) {
+            throw new Error(app.name + ' 的检查路径应以 / 开头，填写应用内路径，不含域名和查询参数。')
+          }
+          if (!expect.trim() || expect.length > 256) throw new Error('请为 ' + app.name + ' 填写成功响应包含的文本，最多 256 字。')
+          const proxy = Number(proxyPort)
+          if (proxyPort && (!Number.isInteger(proxy) || proxy < 1 || proxy > 65535 || proxy === port)) {
+            throw new Error('本机代理端口需为 1–65535 的整数，且不能与应用端口相同。')
+          }
+          node.probe = { path, method, expect, ...(proxyPort ? { proxyPort: proxy } : {}) }
+        }
+        if (prefs.jarText !== undefined || prefs.skipJars) {
+          node.skipJars = [...new Set((prefs.jarText ?? prefs.skipJars.join(',')).split(/[\s,，]+/).filter(Boolean))]
+          if (node.skipJars.some(jar => !/^[a-z0-9_][a-z0-9._+-]*\.jar$/i.test(jar))) {
+            throw new Error('请填写完整的 JAR 文件名，不支持路径或通配符。')
+          }
+        }
+        nodes.push(node)
+        return depth
+      }
+      try { visit(root) } catch (e) { error = e.message }
+      return { nodes, stages, warnings: [...warnings], additions, apps, config, current: config(root.directory),
+        layout: saved[root.directory]?.f9StartupLayout || {}, error }
+    }
+
+    function flowSymbol(role) {
+      const layer = 'M16 3 29 10 16 17 3 10Z'
+      return h('svg', { className: 'f10-flow-symbol', 'data-role': role, viewBox: '0 0 32 32', 'aria-hidden': true },
+        role === 'target' ? [
+          h('rect', { key: 'screen', x: 2.5, y: 5, width: 27, height: 22, rx: 4, fill: 'currentColor', fillOpacity: .1 }),
+          h('path', { key: 'bar', d: 'M3 12H29M7 8.5h.3m3 0h.3M14 16l6 3.5L14 23Z', fill: 'currentColor' }),
+        ] : role === 'middle' ? [
+          h('path', { key: 'layers', d: 'M3 16 16 23 29 16M3 22 16 29 29 22' }),
+          h('path', { key: 'top', d: layer, fill: 'currentColor', fillOpacity: .32 }),
+        ] : [5, 18].map(y => h('g', { key: y, transform: 'translate(3 ' + y + ')' },
+          h('rect', { width: 26, height: 9, rx: 3, fill: 'currentColor', fillOpacity: .16 }),
+          h('path', { d: 'M5 4.5h.3m3.2 0h.3M17 4.5h4' }))))
+    }
+
+    // 位置只控制当前视图。启动仍按实际连线计算，未接入目标的应用不会提交。
+    function startupCanvas(root, plan, preview, edits, layout, flow, setFlow, move, connect, disconnect, viewport, scrollRef) {
+      const vertical = viewport < 600
+      const w = vertical ? Math.max(176, Math.min(280, viewport - 64)) : Math.max(158, Math.min(204, Math.floor((viewport - 156) / 3)))
+      const hgt = vertical ? 72 : 118
+      const row = hgt + (vertical ? 48 : 34), col = w + Math.min(90, Math.max(39, Math.floor((viewport - 3 * w - 42) / 2)))
+      const target = root.directory
+      const positions = new Map()
+      const stages = new Map()
+      const edges = []
+      const apps = plan.apps
+      const grouped = [], loose = []
+      // 用户可以从中间层开始连线。尚未连到目标的子图也按顺序排版。
+      const depths = new Map()
+      function collect(dir, groups) {
+        if (depths.has(dir)) return depths.get(dir)
+        depths.set(dir, 0)
+        const actual = plan.config(dir).dependsOn || []
+        const sources = preview.additions[dir]?.dependsOn || actual
+        let depth = 0
+        for (const from of sources) {
+          if (!apps.has(from)) continue
+          depth = Math.max(depth, collect(from, groups) + 1)
+          const kind = !actual.includes(from) ? 'hint' : groups === grouped ? 'linked' : 'loose'
+          edges.push({ from, to: dir, kind })
+        }
+        depths.set(dir, depth)
+        if (groups === grouped) stages.set(dir, depth)
+        ;(groups[depth] ||= []).push(dir)
+        return depth
+      }
+      collect(target, grouped)
+      for (const dir of Object.keys(edits)) if (apps.has(dir) && edits[dir].dependsOn?.length) collect(dir, loose)
+      const cols = grouped.length === 1 ? loose.length + 1 : Math.max(grouped.length, loose.length)
+      const rows = groups => Math.max(1, ...groups.map(stage => stage?.length || 0))
+      const skips = edges.filter(e => depths.get(e.to) - depths.get(e.from) > 1)
+      const pad = (vertical ? 26 : 38) + Math.max(0, skips.length - 1) * 14
+      const nominal = vertical ? Math.max(viewport, (Math.max(rows(grouped), rows(loose)) - 1) * col + w + 2 * pad)
+        : Math.max(viewport, (cols - 1) * col + w + 36)
+      const place = (groups, offset) => groups.forEach((stage, i) => stage.forEach((dir, j) => {
+        const x = vertical ? (j - (stage.length - 1) / 2) : (i - (groups.length - 1) / 2)
+        const y = vertical ? i : (rows(groups) - stage.length) / 2 + j
+        positions.set(dir, layout[dir] || { left: Math.round((nominal - w) / 2 + col * x), top: pad + row * (offset + y) })
+      }))
+      // 尚未接入的关系与启动目标分开展示，保留中间步骤的相对位置。
+      if (grouped.length === 1 && loose.length && !vertical) {
+        place([...loose, [target]], 0)
+      } else {
+        place(grouped, 0)
+        place(loose, vertical ? grouped.length : rows(grouped))
+      }
+      const drag = flow.drag
+      if (drag && !drag.pin && drag.point) positions.set(drag.dir, drag.point)
+      const tray = [...apps.keys()].filter(dir => !positions.has(dir))
+      const trayY = Math.max(...[...positions.values()].map(p => p.top + hgt)) + (vertical ? 22 : 30)
+      const batchSize = Math.max(1, Math.floor((nominal - 22) / 195))
+      const tileWidth = Math.min(208, Math.floor((nominal - 36) / batchSize) - 14)
+      tray.forEach((dir, index) => positions.set(dir, {
+        left: Math.round((nominal - Math.min(tray.length, batchSize) * (tileWidth + 14) + 14) / 2) + index % batchSize * (tileWidth + 14),
+        top: trayY + 27 + Math.floor(index / batchSize) * 44,
+      }))
+      const width = Math.max(nominal, ...[...positions].map(([dir, p]) => p.left + (tray.includes(dir) ? tileWidth : w) + 18))
+      const height = tray.length ? trayY + 36 + Math.ceil(tray.length / batchSize) * 44 : trayY + 5
+      function anchor(dir, output) {
+        const point = positions.get(dir)
+        if (tray.includes(dir)) return { x: point.left + tileWidth, y: point.top + 17 }
+        return vertical ? { x: point.left + w / 2, y: point.top + (output ? hgt : 0) }
+          : { x: point.left + (output ? w : 0), y: point.top + hgt / 2 }
+      }
+      function curve(a, b, lane = -1) {
+        // 竖向布局交换主轴与次轴，跨级连线从卡片外侧绕行。
+        const [x, y, endX, endY] = vertical ? [a.y, a.x, b.y, b.x] : [a.x, a.y, b.x, b.y]
+        const pt = (u, v) => vertical ? v + ' ' + u : u + ' ' + v
+        const lead = vertical ? 17 : Math.min(34, Math.round((col - w) * .43))
+        if (lane >= 0 || x >= endX) {
+          const outside = !vertical && y > endY ? trayY - 15 - 14 * lane : 14 + 14 * lane
+          const side = lane >= 0 ? outside : Math.max(7, Math.min(y, endY) - (vertical ? w : hgt) / 2 - 16)
+          const first = Math.min((vertical ? height : width) - 4, x + lead)
+          const last = Math.max(4, endX - lead)
+          const bend = Math.min(12, Math.abs(last - first) / 3) * Math.sign(last - first)
+          return 'M' + pt(x, y) + ' C' + pt(first, y) + ' ' + pt(first, side) + ' ' + pt(first + bend, side) +
+            ' L' + pt(last - bend, side) + ' C' + pt(last, side) + ' ' + pt(last, endY) + ' ' + pt(endX, endY)
+        }
+        const mid = (x + endX) / 2
+        return 'M' + pt(x, y) + ' C' + pt(mid, y) + ' ' + pt(mid, endY) + ' ' + pt(endX, endY)
+      }
+      function start(e, dir, pin) {
+        if (e.button !== 0) return
+        e.stopPropagation()
+        e.preventDefault()
+        e.currentTarget.setPointerCapture(e.pointerId)
+        setFlow({ ...flow, drag: { dir, pin, id: e.pointerId, x: e.clientX, y: e.clientY } })
+      }
+      function activate(dir, pin) {
+        if (!flow.pin && pin === 'add') return connect(dir, flow.selected || target)
+        if (flow.pin && flow.pin.dir !== dir) {
+          const first = flow.pin
+          return first.pin === 'out' ? connect(first.dir, dir) : connect(dir, first.dir)
+        }
+        setFlow({ ...flow, drag: null, error: '', selected: dir, pin: pin && !flow.pin ? { dir, pin } : null })
+      }
+      function update(e, finish) {
+        if (!drag || e.pointerId !== drag.id) return
+        const dx = e.clientX - drag.x, dy = e.clientY - drag.y
+        if (Math.abs(dx) + Math.abs(dy) < 4) {
+          if (finish) activate(drag.dir, drag.pin)
+          return
+        }
+        const rect = e.currentTarget.getBoundingClientRect()
+        const x = e.clientX - rect.left, y = e.clientY - rect.top
+        if (drag.pin) {
+          const hit = [...positions].find(([dir, p]) => {
+            const candidate = tray.includes(dir)
+            return x >= p.left - 12 && x <= p.left + (candidate ? tileWidth : w) + 12 &&
+              y >= p.top - 10 && y <= p.top + (candidate ? 34 : hgt) + 10
+          })?.[0]
+          if (!finish) return setFlow({ ...flow, drag: { ...drag, point: { x, y }, hit } })
+          if (hit) return drag.pin !== 'in' ? connect(drag.dir, hit) : connect(hit, drag.dir)
+          setFlow({ ...flow, drag: null, pin: null })
+        } else {
+          const origin = drag.origin || positions.get(drag.dir)
+          const point = { left: Math.max(20, Math.round(origin.left + dx)), top: Math.max(12, Math.round(origin.top + dy)) }
+          if (!finish) return setFlow({ ...flow, drag: { ...drag, origin, point } })
+          move(drag.dir, point)
+        }
+      }
+      const cancel = () => setFlow({ ...flow, pin: null, drag: null, error: '' })
+      const keyboard = (e, fn) => {
+        if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); fn() }
+      }
+      return h('div', { className: 'f10-flow-scroll', ref: scrollRef },
+        h('div', { className: 'f10-flow', role: 'group', 'aria-label': '启动顺序', 'data-vertical': vertical, style: { width, height, marginLeft: '0px' },
+          onPointerMove: e => update(e, false), onPointerUp: e => update(e, true), onPointerCancel: cancel,
+          onKeyDown: e => { if (e.key === 'Escape') cancel() },
+          onPointerDown: e => { if (!e.target.closest('.f10-flow-node,.f10-flow-edge')) cancel() },
+        },
+        h('svg', { className: 'f10-flow-lines' },
+          edges.map(edge => {
+            const { from, to, kind } = edge
+            const a = anchor(from, true), b = anchor(to, false)
+            if (vertical) b.y -= 10
+            else b.x -= 10
+            const d = curve(a, b, skips.indexOf(edge))
+            const hint = kind === 'hint'
+            const label = (hint ? '连接 ' : '断开 ') + apps.get(from).name + ' → ' + apps.get(to).name
+            const toggle = () => hint ? connect(from, to) : disconnect(from, to)
+            return h('g', { key: from + '>' + to, role: 'button', className: 'f10-flow-edge', tabIndex: 0,
+              'data-kind': kind, 'data-bypass': skips.includes(edge), 'aria-label': label, onClick: toggle,
+              onKeyDown: e => !hint && e.key === 'Delete' ? toggle() : keyboard(e, toggle),
+            }, h('path', { d }), h('title', null, label), h('path', { d }),
+            h('path', { transform: 'translate(' + b.x + ' ' + b.y + ')', d: vertical ? 'M-4 -6l4 6 4-6' : 'M-6 -4l6 4-6 4', strokeDasharray: 'none' }))
+          }),
+          drag?.pin && drag.point ? h('path', { strokeDasharray: '4 4', pointerEvents: 'none',
+            d: drag.pin === 'in' ? curve(drag.point, anchor(drag.dir, false))
+              : 'M' + anchor(drag.dir, true).x + ' ' + anchor(drag.dir, true).y + ' L' + drag.point.x + ' ' + drag.point.y,
+          }) : null),
+        tray.length ? h('div', { className: 'f10-flow-tray', style: { top: trayY } }, '可添加应用') : null,
+        [...positions].map(([dir, point]) => {
+          const app = dir === target ? root : apps.get(dir)
+          const status = app.runtime?.status || 'idle'
+          const stage = stages.get(dir)
+          const pin = side => h('button', {
+            className: 'f10-flow-pin', 'data-pin': side, type: 'button',
+            'aria-pressed': flow.pin?.dir === dir && flow.pin.pin === side,
+            'aria-label': side === 'out' ? '从 ' + app.name + ' 连线' : '连入 ' + app.name,
+            title: side === 'out' ? '拖到要后启动的应用' : '拖到要先启动的应用',
+            onPointerDown: e => start(e, dir, side),
+            onKeyDown: e => { e.stopPropagation(); if (e.key === 'Escape') cancel() },
+            onClick: e => { if (!e.detail) activate(dir, side) },
+          })
+          if (tray.includes(dir)) {
+            const add = () => flow.pin ? activate(dir) : connect(dir, flow.selected || target)
+            return h('div', { key: dir, className: 'f10-flow-node f10-flow-option', tabIndex: 0, role: 'group',
+              title: '点击加入所选应用的前置步骤，或拖到要后启动的应用 · ' + dir,
+              'aria-label': '配置 ' + app.name, 'data-drop': drag?.hit === dir,
+              style: { ...point, width: tileWidth, height: 34 },
+              onPointerDown: e => start(e, dir, 'add'), onKeyDown: e => keyboard(e, add),
+            }, icon('plus'), h('span', { className: 'f10-flow-name' }, app.name), h('code', null, ':' + app.port), pin('out'))
+          }
+          return h('div', { key: dir, className: 'f10-flow-node', tabIndex: 0, role: 'group', title: dir,
+            'aria-label': '配置 ' + app.name, 'data-selected': (flow.selected || target) === dir, 'data-target': dir === target,
+            'data-linked': stages.has(dir), 'data-drag': drag?.dir === dir && !drag.pin, 'data-drop': drag?.hit === dir,
+            style: { ...point, width: w, height: hgt },
+            onPointerDown: e => start(e, dir), onKeyDown: e => keyboard(e, () => activate(dir)),
+          },
+          stage != null ? h('span', { className: 'f10-flow-number', 'aria-label': '第 ' + (stage + 1) + ' 步' }, String(stage + 1).padStart(2, '0')) : null,
+          dir === target ? h('span', { className: 'f10-flow-goal' }, '目标') : null,
+          flowSymbol(dir === target ? 'target' : stage ? 'middle' : 'source'),
+          h('div', { className: 'f10-flow-name' }, app.name),
+          h('div', { className: 'f10-flow-meta' }, h('i', { className: 'f10-flow-state', 'data-status': status }),
+            status === 'idle' ? '未启动' : states[status] || status, h('code', null, ':' + (app.port || '?'))),
+          pin('in'), dir !== target ? pin('out') : null)
+        })))
     }
 
     function readF9MemoryForm(options = '') {
@@ -894,6 +1212,18 @@ window.__ModuleLoader__.load({
       const [configData, setConfigData] = useState(null)
       const [configDraft, setConfigDraft] = useState(null)
       const [configDirty, setConfigDirty] = useState(false)
+      const [startupDraft, setStartupDraft] = useState(null)
+      const [startupFilter, setStartupFilter] = useState('')
+      const [flow, setFlow] = useState({})
+      const flowScroll = useRef(null)
+      const [flowWidth, setFlowWidth] = useState(760)
+      useEffect(() => {
+        const scroll = flowScroll.current
+        if (!scroll || typeof ResizeObserver === 'undefined') return
+        const observer = new ResizeObserver(() => { if (scroll.clientWidth) setFlowWidth(scroll.clientWidth) })
+        observer.observe(scroll)
+        return () => observer.disconnect()
+      }, [activeTab, configProject, configDraft != null, data?.projects?.length])
       const [configLoading, setConfigLoading] = useState(false)
       const [configSaving, setConfigSaving] = useState(false)
       const [configNotice, setConfigNotice] = useState(null)
@@ -1149,6 +1479,7 @@ window.__ModuleLoader__.load({
         : null
       const appStatus = runtime?.status || 'idle'
       const appActive = Boolean(runtime?.active)
+      const startupEdits = startupDraft?.directory === project?.directory ? startupDraft?.edits : null
       const mavenProfile = appActive ? (runtime?.selectedProfile ?? runtime?.profile ?? '') : profile
       const profileTopologies = project?.maven?.profileTopologies
       const mavenTopology = profileTopologies && Object.hasOwn(profileTopologies, mavenProfile)
@@ -1277,6 +1608,7 @@ window.__ModuleLoader__.load({
         }
         if (project.framework === 'f9') {
           const f9Prefs = readF9Prefs(project.directory, project)
+          setProfile(project.profiles?.includes(prefs.startupProfile) ? prefs.startupProfile : '')
           setSyncModulesInput(f9Prefs.syncModules)
           setModuleSyncModeInput(f9Prefs.moduleSyncMode)
           setJrebelInput(f9Prefs.jrebel)
@@ -1651,6 +1983,9 @@ window.__ModuleLoader__.load({
           setConfigData(cfg)
           setConfigDraft(JSON.parse(JSON.stringify(cfg)))
           setConfigDirty(false)
+          setStartupDraft(null)
+          setStartupFilter('')
+          setFlow({})
           if (force && targetProject.framework === 'f9') {
             const saved = readF9Prefs(targetProject.directory)
             setModuleSyncModeInput(saved.moduleSyncMode)
@@ -2444,7 +2779,8 @@ window.__ModuleLoader__.load({
           project: targetProject.directory,
         }
         if (target === 'backend' && (action === 'start' || action === 'debug')) {
-          payload.profile = opts.profile ?? (useForm ? profile : '')
+          const savedProfile = !useForm && targetProject.framework === 'f9' && readPrefs().projectPrefs?.[targetProject.directory]?.startupProfile
+          payload.profile = opts.profile ?? (useForm ? profile : savedProfile && targetProject.profiles?.includes(savedProfile) ? savedProfile : '')
           const dbgPref = resolveProjectDebugPref(targetProject.directory, globalDefaultDebugPort)
           const wantDebug = action === 'debug'
             || (typeof opts.debug === 'boolean' ? opts.debug : (useForm ? debugEnabledInput : dbgPref.debugEnabled))
@@ -2460,10 +2796,8 @@ window.__ModuleLoader__.load({
               : (useForm
                 ? (!dbgPref.locked && (!validTyped || validTyped === globalDefaultDebugPort))
                 : !dbgPref.locked)
-            saveProjectPref(targetProject.directory, { debugEnabled: true })
-          } else {
-            saveProjectPref(targetProject.directory, { debugEnabled: false })
           }
+          if (!opts.asDependency) saveProjectPref(targetProject.directory, { debugEnabled: payload.debug })
         }
         if (target === 'backend' && action === 'restart') {
           if (typeof opts.debug === 'boolean') payload.debug = opts.debug
@@ -2497,6 +2831,23 @@ window.__ModuleLoader__.load({
           if (action === 'sync-modules' || action === 'clean-modules') payload.profile = opts.profile ?? (useForm ? mavenProfile : '')
           if (action === 'clean-modules') payload.expectedModules = opts.expectedModules
           if (opts.updateSnapshots === true && action !== 'hot-compile') payload.updateSnapshots = true
+          if (!opts.asDependency && ['start', 'debug', 'restart'].includes(action)) {
+            const plan = f9StartupPlan(targetProject, projects)
+            if (plan.error) return { error: plan.error }
+            if (plan.nodes.some(n => n.dependsOn.length || n.probe || n.skipJars?.length || (action === 'restart' && n.skipJars))) {
+              const saved = readPrefs().projectPrefs || {}
+              payload.f9Startup = plan.nodes.map(node => {
+                const app = plan.apps.get(node.directory)
+                const savedProfile = saved[node.directory]?.startupProfile
+                const source = app.directory === targetProject.directory ? payload
+                  : buildStartActionPayload('start', app, 'backend', {
+                      useForm: false, asDependency: true, profile: app.profiles?.includes(savedProfile) ? savedProfile : '',
+                    }).payload
+                const { action, target, workspace, project, session, ...options } = source
+                return { ...node, options }
+              })
+            }
+          }
         }
         if (target === 'frontend' && (action === 'start' || action === 'restart')) {
           const discoveredFePort = targetProject.framework === 'frontend'
@@ -3045,11 +3396,173 @@ window.__ModuleLoader__.load({
         }
       }
 
+      function startupCard() {
+        const root = { ...project, port: configDraft.application.port || project.port, runtime }
+        const target = root.directory
+        const edits = startupEdits || {}
+        const plan = f9StartupPlan(root, projects, edits)
+        const { apps, error, config } = plan
+        const selected = apps.get(flow.selected) || root
+        const current = config(selected.directory)
+        const { dependsOn = [], probe = {} } = current
+        const layout = startupEdits && startupDraft.layout || plan.layout
+        const compact = flowWidth < 600
+        const points = compact ? layout.compact || {} : layout
+        const suggested = f9StartupPlan(root, projects, edits, true)
+        const canSuggest = !suggested.error && Object.keys(suggested.additions).length > 0
+        const candidates = [...apps.values()].filter(p => p.directory !== selected.directory && p.directory !== target)
+        const hints = new Map((selected.startupHints || []).map(hint => [hint.directory, hint]))
+        candidates.sort((a, b) => Number(hints.has(b.directory)) - Number(hints.has(a.directory)))
+        const query = candidates.length > 6 ? startupFilter.trim().toLowerCase() : ''
+        const filtered = candidates.filter(p => !query || [p.name, p.port, p.directory].join(' ').toLowerCase().includes(query))
+        const preview = !plan.current.dependsOn?.length && !Object.values(edits).some(item => item.dependsOn) && canSuggest ? suggested : plan
+        const warnings = new Set(preview.warnings)
+        const linked = new Set(plan.nodes.map(n => n.directory))
+        const changed = Object.keys(edits).filter(dir => dir !== target && apps.has(dir))
+        for (const app of preview.stages.flat()) {
+          const port = Number(app.port)
+          if (!port || app.runtime?.active) continue
+          const owner = projects.find(p => p.directory !== app.directory && p.runtime?.active && Number(p.runtime.port || p.port) === port)
+          const process = conflictByPort.get(port)
+          if (owner || process) warnings.add(app.name + ' 的端口 ' + port + ' 已被 ' +
+            (owner ? owner.name + '（' + owner.directory + '）' : process.conflictProcess + '（PID ' + process.conflictPid + '）') + ' 占用。')
+        }
+        const appName = app => app.name || app.displayName
+        const setEdits = (next, positions = layout) => {
+          setFlow({ selected: selected.directory })
+          setStartupDraft({ directory: target, edits: next, layout: positions })
+          setConfigNotice(null)
+        }
+        const patch = fields => setEdits({ ...edits, [selected.directory]: { ...current, ...fields } })
+        const setProbe = (key, value) => patch({ probe: { ...probe, [key]: value } })
+        const disconnect = (from, to) => {
+          const old = config(to)
+          setEdits({ ...edits, [to]: { ...old, dependsOn: old.dependsOn.filter(dir => dir !== from) } })
+          setFlow({ selected: to })
+        }
+        const connect = (from, to) => {
+          const fail = message => setFlow({ selected: selected.directory, error: message })
+          if (from === to) return fail('不能连接应用自身。')
+          const seen = new Set()
+          function loops(dir) {
+            if (dir === to) return true
+            if (seen.has(dir)) return false
+            seen.add(dir)
+            return (config(dir).dependsOn || []).some(loops)
+          }
+          if (loops(from)) return fail('这条连线会造成循环依赖，请先断开原来的连线。')
+          if (from === target) return fail(root.name + ' 是启动目标，请把其他应用连向它。')
+          const old = config(to)
+          const deps = old.dependsOn || []
+          if (deps.includes(from)) return fail('这两个应用已经连接。')
+          setEdits({ ...edits, [to]: { ...old, dependsOn: [...deps, from] } })
+        }
+        return h('section', { key: 'startup', className: 'f10-cfg-card f10-deps', 'aria-label': '启动依赖' },
+          h('div', { className: 'f10-cfg-card-head' },
+            h('span', { className: 'f10-cfg-title' }, icon('workflow'), '启动顺序',
+              h('small', null, preview === suggested ? '待确认' : plan.nodes.length > 1 ? (plan.nodes.length - 1) + ' 个前置应用' : '独立启动')),
+            h('div', { className: 'f10-deps-tools' },
+              apps.size > 1 ? h('button', {
+                type: 'button', className: 'f10-btn f10-btn--sm', onClick: () => setEdits(edits, {}),
+              }, icon('layout'), '自动整理') : null,
+              dependsOn.length ? h('button', {
+                type: 'button', className: 'f10-btn f10-btn--sm', title: '断开 ' + selected.name + ' 的所有前置应用',
+                onClick: () => patch({ dependsOn: [] }),
+              }, '清空选择') : null,
+              canSuggest ? h('button', {
+                type: 'button', className: 'f10-btn f10-btn--sm f10-btn--primary',
+                title: '补全建议依赖，保存后生效：' + suggested.stages.map(group => group.map(appName).join(' + ')).join(' → '),
+                onClick: () => { setEdits({ ...edits, ...suggested.additions }); setStartupFilter('') },
+              }, icon('bolt'), '采用建议') : null)),
+          apps.size > 1 ? startupCanvas(root, plan, preview, edits, points, flow, setFlow,
+            (dir, point) => setEdits(edits, compact ? { ...layout, compact: { ...points, [dir]: point } } : { ...layout, [dir]: point }),
+            connect, disconnect, flowWidth, flowScroll) : null,
+          apps.size > 1 ? h('div', { className: 'f10-flow-foot' },
+            h('small', null, flow.pin ? '点击另一张卡片完成连线，按 Esc 取消' :
+              '拖动卡片排版，拖动圆点连线。' + (preview === suggested ? '点击虚线采用该连接。' : '点击连线断开。')),
+            h('small', null, preview.stages.some(stage => stage.length > 1) ? '同一步并行启动，已就绪的应用直接复用' : '已就绪的应用直接复用')) :
+            h('small', null, '当前工作区没有其他 F9 应用，可在本机添加工程后配置。'),
+          error || flow.error ? h('div', { role: 'alert', className: 'f10-notice f10-notice--error' }, error || flow.error) : null,
+          ...[...warnings].map(warning => h('div', { key: warning, className: 'f10-flow-tip' }, icon('warning'), h('span', { style: { color: 'var(--f10-warn)' } }, warning))),
+          changed.map(dir => h('small', { key: dir }, linked.has(dir) ? '保存时也会更新 ' + apps.get(dir).name + ' 的启动设置。' :
+            apps.get(dir).name + ' 尚未连到 ' + root.name + '，本次不会保存它的启动设置。')),
+          h('div', { className: 'f10-flow-tools' },
+          h('strong', null, selected.name),
+          candidates.length ? h('details', { key: 'choose' },
+          h('summary', null, '勾选前置应用（' + dependsOn.length + '）'),
+          candidates.length > 6 ? h('input', {
+            type: 'search', 'aria-label': '筛选前置应用', placeholder: '搜索应用名、路径或端口', value: startupFilter,
+            onChange: event => setStartupFilter(event.target.value),
+          }) : null,
+          candidates.length ? h('div', { className: 'f10-deps-list' },
+            !filtered.length ? h('small', null, '没有匹配的应用') : null,
+            filtered.map(app => {
+              const dir = app.directory
+              const checked = dependsOn.includes(dir)
+              const hint = hints.get(dir)
+              return h('label', { key: dir, className: 'f10-deps-item', 'data-checked': checked, title: dir },
+                h('input', {
+                  type: 'checkbox', checked, 'aria-label': '先启动 ' + appName(app),
+                  onChange: event => event.target.checked ? connect(dir, selected.directory) : disconnect(dir, selected.directory),
+                }),
+                h('span', { className: 'f10-deps-app' },
+                  h('strong', null, appName(app)),
+                  h('small', null, dir),
+                  hint ? h('small', { title: hint.reason }, '建议 · ' + hint.reason) : null),
+                h('span', { className: 'f10-deps-port' }, ':' + (app.port || '?')))
+            })) : null) : null,
+          h('details', { key: 'checks' },
+            h('summary', null, '就绪检查与 JAR 扫描'),
+            h('div', { className: 'f10-form-grid' },
+              h('small', { className: 'f10-field--full' }, '点选卡片切换应用。默认检查应用首页是否返回 2xx。需要确认业务可用时，填写只读接口和成功文本。POST 发送空对象，请勿填写凭据。'),
+              field('检查路径', h('input', {
+                'aria-label': '检查路径', type: 'text', maxLength: 512, placeholder: '/rest/health', value: probe.path || '',
+                onChange: e => setProbe('path', e.target.value),
+              })),
+              field('请求方式', h('select', {
+                'aria-label': '请求方式', value: probe.method || 'GET', onChange: e => setProbe('method', e.target.value),
+              }, h('option', { value: 'GET' }, 'GET'), h('option', { value: 'POST' }, 'POST'))),
+              field('成功响应包含', h('input', {
+                'aria-label': '成功响应包含', type: 'text', maxLength: 256, placeholder: '例如 "ready":true', value: probe.expect || '',
+                onChange: e => setProbe('expect', e.target.value),
+              })),
+              field('本机代理端口', h('input', {
+                'aria-label': '本机代理端口', type: 'number', min: 1, max: 65535, placeholder: '可选，用于同时检查代理', value: probe.proxyPort || '',
+                onChange: e => setProbe('proxyPort', e.target.value),
+              })),
+              field('跳过注解扫描的 JAR', h('input', {
+                'aria-label': '跳过注解扫描的 JAR', type: 'text', placeholder: '完整文件名，多个用逗号分隔',
+                value: current.jarText ?? (current.skipJars || []).join(', '), onChange: e => patch({ jarText: e.target.value }),
+              }), true),
+              h('small', { className: 'f10-field--full' }, '仅排除已确认无需 Tomcat 扫描的依赖。误填可能导致接口或组件未加载。')))))
+      }
+
+      function saveStartupPlan(plan) {
+        const projectPrefs = { ...readPrefs().projectPrefs }
+        for (const { directory, ...settings } of plan.nodes) {
+          if (!startupEdits[directory]) continue
+          projectPrefs[directory] = { ...projectPrefs[directory], f9Startup: settings }
+        }
+        if (startupDraft.layout) {
+          projectPrefs[project.directory] = { ...projectPrefs[project.directory], f9StartupLayout: startupDraft.layout }
+        }
+        if (!writePrefs({ projectPrefs })) throw new Error('无法保存启动依赖，请检查本地存储是否可用。')
+        setStartupDraft(null)
+        setFlow({})
+      }
+
       async function saveConfig() {
         if (!project || !configDraft || configProject !== project.directory || configSaving) return
         setConfigSaving(true)
         setConfigNotice(null)
         try {
+          const plan = startupEdits && f9StartupPlan({ ...project, port: configDraft.application.port || project.port }, projects, startupEdits)
+          if (plan?.error) throw new Error(plan.error)
+          if (plan && !configDirty && writeF9MemoryForm(jvmMemoryForm) === jvmMemoryForm.saved) {
+            saveStartupPlan(plan)
+            setConfigNotice({ type: 'ok', text: '启动设置已保存到本机，下次启动时生效。', local: true })
+            return
+          }
           const rawDebug = String(debugPortInput || '').trim()
           const parsedDebug = Number(rawDebug)
           const rawFe = String(frontendPortInput ?? '').trim()
@@ -3099,6 +3612,7 @@ window.__ModuleLoader__.load({
             }),
           })
           saveProjectPref(project.directory, prefPatch)
+          if (plan) saveStartupPlan(plan)
           if (isF9) {
             saveF9Prefs(project.directory, {
               syncModules: syncModulesInput, javaHome: javaHomeInput.trim(),
@@ -3324,7 +3838,7 @@ window.__ModuleLoader__.load({
               disabled: busy || itemRuntime.status === 'stopping' || Boolean(itemRuntime.installing),
               onClick: event => {
                 event.stopPropagation()
-                void act(itemActive ? 'stop' : 'start', { project: item, profile: '', openLogs: !itemActive })
+                void act(itemActive ? 'stop' : 'start', { project: item, openLogs: !itemActive })
               },
             }, itemActive ? '停止' : '启动'),
             !sessionId ? h('button', {
@@ -3865,6 +4379,7 @@ window.__ModuleLoader__.load({
                       h('span', { className: 'f10-badge ' + frameworkBadgeClass(app.framework) }, frameworkLabels[app.framework] || 'F10'),
                       app.subPath ? h('span', { className: 'f10-badge' }, app.subPath) : null,
                       h('span', { className: 'f10-status' }, states[rt.status] || rt.status)),
+                    rt.startupMessage ? h('div', { className: 'f10-cfg-sub', role: 'status' }, rt.startupMessage) : null,
                     h('div', { className: 'f10-chips' },
                       h('span', { className: 'f10-chip' }, `:${displayAppPort ?? '?'}`),
                       visitUrl ? h('span', { className: 'f10-chip' }, visitUrl + (customPath ? '（自定义）' : '')) : null,
@@ -3902,7 +4417,7 @@ window.__ModuleLoader__.load({
                       type: 'button',
                       className: 'f10-btn f10-btn--sm' + (needDeps ? '' : ' f10-btn--primary'),
                       disabled: busy || installing || (app.framework === 'f9' && Boolean(rt.compiling || pendingF9BuildModes[app.directory])),
-                      onClick: () => { void act('start', { project: app, profile: '' }) },
+                      onClick: () => { void act('start', { project: app }) },
                     }, icon('play'), '启动') : null,
                     isAct ? h('button', {
                       type: 'button',
@@ -4759,7 +5274,10 @@ window.__ModuleLoader__.load({
                   'aria-label': isF9 ? 'Maven Profile' : '打包依赖配置',
                   disabled: appActive || busy || pendingSelection || f9Building,
                   value: displayedProfile,
-                  onChange: event => setProfile(event.target.value),
+                  onChange: event => {
+                    setProfile(event.target.value)
+                    if (isF9) saveProjectPref(project.directory, { startupProfile: event.target.value })
+                  },
                 },
                 h('option', { value: '' }, project.defaultProfile ? '默认 · ' + project.defaultProfile : '工程默认配置'),
                 (project.profiles || []).map(value => h('option', { key: value, value }, value)))) : null,
@@ -4809,6 +5327,13 @@ window.__ModuleLoader__.load({
                 jrebelForRun && !jrebelInput
                   ? h('span', { className: 'f10-badge f10-badge--warn' }, 'JRebel · 重启后停用') : null) : null,
               h('div', { className: 'f10-chips' },
+                isF9 && (project.startupHints?.length || readPrefs().projectPrefs?.[project.directory]?.f9Startup?.dependsOn?.length) ? h('button', {
+                  className: 'f10-btn f10-btn--sm', type: 'button', 'aria-label': '查看启动顺序',
+                  onClick: () => {
+                    setActiveTab('config')
+                    flowScroll.current?.scrollIntoView({ block: 'center' })
+                  },
+                }, icon('workflow'), '启动顺序') : null,
                 h('span', { className: 'f10-chip' }, `端口 :${effectiveDetailPort ?? '?'}`),
                 activeFePref?.mismatch
                   ? h('span', { className: 'f10-badge f10-badge--warn' }, `覆盖 :${activeFePref.savedPort}（工程识别 :${activeFePref.discoveredPort}）`)
@@ -5030,6 +5555,8 @@ window.__ModuleLoader__.load({
               }, `切回工程端口 :${activeFePref.discoveredPort}`)) : null,
             isFe && project.portDiagnostic && !activeFePref?.locked ? h('div', { className: 'f10-notice f10-notice--error', role: 'alert' },
               h('span', null, project.portDiagnostic)) : null,
+            isF9 && runtime?.startupMessage ? h('div', { className: 'f10-notice f10-notice--info', role: 'status' },
+              h('span', null, runtime.startupMessage)) : null,
             (actionError || connectionError)
               ? h('div', { role: 'alert', className: 'f10-notice f10-notice--error' },
                 h('span', null, actionError || connectionError)) : null,
@@ -5069,7 +5596,7 @@ window.__ModuleLoader__.load({
                 type: 'button', role: 'tab', className: 'f10-tab',
                 'aria-selected': activeTab === 'config' ? 'true' : 'false',
                 onClick: () => setActiveTab('config'),
-              }, '项目配置', configDirty || jvmMemoryDirty ? h('span', { className: 'f10-dirty-dot', title: '有未保存的修改' }) : null),
+              }, '项目配置', configDirty || jvmMemoryDirty || startupEdits ? h('span', { className: 'f10-dirty-dot', title: '有未保存的修改' }) : null),
               h('button', {
                 type: 'button', role: 'tab', className: 'f10-tab',
                 'aria-selected': activeTab === 'raw' ? 'true' : 'false',
@@ -5121,7 +5648,7 @@ window.__ModuleLoader__.load({
           activeTab === 'config' ? h('div', { className: 'f10-body f10-body--scroll' },
             h('div', { className: 'f10-cfg-bar' },
               h('span', { style: { fontSize: '12px', color: 'var(--f10-faint)' } },
-                configLoading ? '正在读取配置文件…' : (configDirty || jvmMemoryDirty ? '有未保存的配置修改' : '工程配置按行原地写回源文件（保留原有注释）；访问入口偏好存在本地浏览器')),
+                configLoading ? '正在读取配置文件…' : (configDirty || jvmMemoryDirty || startupEdits ? '有未保存的配置修改' : '工程配置写回源文件，启动依赖与访问入口仅保存在本机。')),
               h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
                 h('button', {
                   type: 'button', className: 'f10-btn f10-btn--sm', disabled: configLoading || configSaving,
@@ -5138,7 +5665,7 @@ window.__ModuleLoader__.load({
               role: configNotice.type === 'error' ? 'alert' : 'status',
             },
             h('span', null, configNotice.text),
-            configNotice.type === 'ok' && appActive
+            configNotice.type === 'ok' && appActive && !configNotice.local
               ? btn('重启生效', 'restart', appStatus === 'stopping', 'f10-btn--sm', 'restart') : null) : null,
 
             configDraft && configProject === project.directory ? (() => {
@@ -5159,6 +5686,7 @@ window.__ModuleLoader__.load({
                     field('最终跳转地址预览', h('div', { className: 'f10-chip', style: { minHeight: '29px' } }, effectiveUrl || '请先完善端口与上下文路径')))),
               ]
 
+              if (cfgIsF9) cards.unshift(startupCard())
               if (cfgIsFe) {
                 const feCfg = configDraft.frontend || {}
                 cards.push(h('section', { key: 'fe', className: 'f10-cfg-card' },

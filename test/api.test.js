@@ -343,7 +343,7 @@ test('discovers F9 via API, updates pom.xml, and accepts authorized one-time dep
   const scopedSync = await mavenAction('sync-modules', { profile: 'micro' })
   assert.equal((await scopedSync.json()).runtime.compileState.status, 'ok')
   assert.deepEqual(commands.slice(-2).map(argv => argv.slice(argv.indexOf('-B') + 1)), [
-    ['install', '-DskipTests'], ['-Pmicro', 'compile'],
+    ['-nsu', 'install', '-DskipTests'], ['-Pmicro', 'compile'],
   ])
   const commandCount = commands.length
   const staleClean = await mavenAction('clean-modules', { profile: 'micro', expectedModules: [] })
@@ -515,6 +515,67 @@ test('folders API add/remove/restore, stop-folder, and frontend config work clea
     body: JSON.stringify({ action: 'stop-folder', folderPath: scannedFolderPath }),
   })).json()
   assert.equal(stopRes.stoppedCount, 0)
+})
+
+test('F9 action validates startup dependencies in the selected workspace before launching', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'f9-chain-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const { dispatch } = await setup(t, [{ id: 'chain', path: root, title: 'chain' }])
+  const project = join(root, 'web')
+  await mkdir(project)
+  await writeFile(join(project, 'pom.xml'),
+    '<project><groupId>com.epoint.test</groupId><artifactId>web</artifactId><packaging>war</packaging><build><plugins><plugin><artifactId>tomcat7-maven-plugin</artifactId></plugin></plugins></build></project>')
+  const foreign = join(tmpdir(), 'foreign')
+  const action = dispatch('/api/f10-runner/action', 'POST')
+  const response = await action(new Request('http://localhost/api/f10-runner/action', {
+    method: 'POST', headers: { 'X-F10-Action': '1' },
+    body: JSON.stringify({
+      project, workspace: 'chain', action: 'start', profile: '', javaHome: join(root, 'missing JDK'),
+      f9Startup: [{ directory: project, dependsOn: [foreign] }, { directory: foreign, dependsOn: [] }],
+    }),
+  }))
+  assert.equal(response.status, 400)
+  assert.match((await response.json()).error, /工作区/)
+})
+
+test('F9 关联启动通过面板接口传递应用自身选项，模拟 Maven 失败可在日志里定位前置应用', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'f9-api-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const workspace = { id: 'apps', path: root, title: 'apps' }
+  const { dispatch } = await setup(t, [workspace])
+  const [target, dependency] = await Promise.all(['target-app', 'prerequisite'].map(async (name, i) => {
+    const dir = join(root, name)
+    await mkdir(dir)
+    await writeFile(join(dir, 'pom.xml'), '<project><groupId>com.epoint.test</groupId><artifactId>' + name
+      + '</artifactId><packaging>war</packaging><properties><maven.tomcat.port>' + (32156 + i)
+      + '</maven.tomcat.port></properties><build><plugins><plugin><artifactId>tomcat7-maven-plugin</artifactId></plugin></plugins></build></project>')
+    return dir
+  }))
+  const response = await dispatch('/api/f10-runner/action', 'POST')(new Request('http://localhost/api/f10-runner/action', {
+    method: 'POST', headers: { 'X-F10-Action': '1' },
+    body: JSON.stringify({
+      project: target, workspace: 'apps', action: 'start', profile: '',
+      f9Startup: [
+        { directory: target, dependsOn: [dependency] },
+        { directory: dependency, dependsOn: [], options: { mavenBin: join(root, 'missing Maven', 'mvn.cmd') } },
+      ],
+    }),
+  }))
+  const started = await response.json()
+  assert.equal(response.status, 200, started.error)
+  assert.equal(started.runtime.status, 'starting')
+  assert.match(started.runtime.startupMessage, /prerequisite/)
+  const state = dispatch('/api/f10-runner/state', 'GET')
+  let result
+  for (let attempt = 0; attempt < 40; attempt++) {
+    result = await (await state(new Request('http://localhost/api/f10-runner/state?workspace=apps&project=' + encodeURIComponent(target)))).json()
+    if (!result.runtime.active) break
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  assert.equal(result.runtime.status, 'failed')
+  assert.match(result.runtime.error, /prerequisite/)
+  assert.match(result.runtime.logs.join('\n'), /prerequisite/)
+  assert.equal(result.activeRuns.length, 0)
 })
 
 test('remove-app hides individual apps, drops empty folders, and restore-app/all brings them back', async t => {

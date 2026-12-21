@@ -3,6 +3,7 @@ import { homedir } from 'node:os'
 import { basename, dirname, isAbsolute, join, parse, relative, resolve, sep, win32 } from 'node:path'
 import { parseProperties, readViteBackendUrl, summarizeJdbcUrl } from './config.js'
 import { readDeclaredTomcat, readLocalRepository } from './maven-xml.js'
+import { attachF9StartupHints } from './f9-routing.js'
 import {
   collectProjectToolHints,
   detectJrebelAgent,
@@ -1827,6 +1828,7 @@ export async function discoverProjects(cwd, options = {}) {
   const index = await scanWorkspaceForMaven(root, envContext, resolveParents)
   const f9Projects = index.projects.filter(p => p.framework === 'f9')
   if (f9Projects.length > 0) attachMavenTopology(f9Projects, index)
+  await attachF9StartupHints(f9Projects)
 
   const selectedFrontends = selectWorkspaceFrontends(index.projects, index.frontendCandidates || [], root)
   const seenDirs = new Set(index.projects.map(p => p.directory))

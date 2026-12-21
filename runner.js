@@ -8,6 +8,7 @@ import { stripVTControlCharacters } from 'node:util'
 import { detectJrebelAgent, inspectEffectiveEnvironment } from './settings.js'
 import { javaArchitecture, renderRebelXml, resolveJrebelJvmOption, watchJavaChanges, withTomcatRebelClasspath } from './jrebel.js'
 import { withF9MavenProfile } from './project.js'
+import { jrebelCacheKey, normalizeSkipJars, prepareTomcatConfig } from './f9-speed.js'
 
 export { resolveJrebelJvmOption } from './jrebel.js'
 
@@ -198,6 +199,7 @@ export function buildMavenArguments({
   if (settings) argv.push('-s', settings)
   if (profile) argv.push('-P' + profile)
   if (updateSnapshots === true) argv.push('-U')
+  else if (goals.includes('tomcat7:run') || goals.includes('install')) argv.push('-nsu')
   if (Array.isArray(extraArgs) && extraArgs.length) argv.push(...extraArgs)
   argv.push(...goals)
   return argv
@@ -515,6 +517,7 @@ export function createRunner({
     ? checkLauncher
     : (launcher => checkExecutable(launcher))
   const runs = new Map()
+  const jrebelCache = new Map()
   let closed = false
 
   function logTag(run) {
@@ -827,7 +830,7 @@ export function createRunner({
       debugPort: run.debug ? run.debugPort : null,
       debugSuspend: run.debug ? run.debugSuspend !== false : null,
       profile: run.effectiveProfile,
-      ...(run.framework === 'f9' ? { selectedProfile: run.selectedProfile } : {}),
+      ...(run.framework === 'f9' ? { selectedProfile: run.selectedProfile, port: run.port, url: run.project.url } : {}),
       debugAddress: run.active && run.debug && run.debugPort ? '127.0.0.1:' + run.debugPort : null,
       startedAt: run.startedAt,
       startedAtMs: run.startedAtMs || null,
@@ -908,7 +911,7 @@ export function createRunner({
       if (!stopped) run.error = error ? message(error) : `${exitLabel} 已退出，退出码 ` + (run.exitCode ?? '未知')
       recordEvent(run, stopped ? 'info' : 'error', run.error || '进程已退出。')
       append(run, `${logTag(run)} ` + (run.error ?? '进程已退出。'))
-      await cleanupF9JrebelFiles(run)
+      await cleanupF9LaunchFiles(run)
     }
     run.completion = handle.done.then(
       outcome => finish(outcome),
@@ -1112,6 +1115,53 @@ export function createRunner({
     if (failure) append(run, '[JRebel] 清理临时启动文件失败。' + message(failure.reason), false)
   }
 
+  async function cleanupF9LaunchFiles(run) {
+    await cleanupF9JrebelFiles(run)
+    if (run.cleanupTomcatConfig) {
+      await run.cleanupTomcatConfig().catch(error => append(run, '[F9] 清理临时 Tomcat 配置失败。' + message(error), false))
+      run.cleanupTomcatConfig = null
+    }
+  }
+
+  async function resolveF9Dependencies(run, toolchain, env, updateSnapshots, modules, report) {
+    const fingerprint = () => jrebelCacheKey(run, toolchain, mavenJvmOptions(env), modules).catch(() => null)
+    const key = await fingerprint()
+    const cached = jrebelCache.get(run.cwd)
+    if (key && !updateSnapshots && cached?.key === key) {
+      append(run, '[JRebel] 运行依赖版本命中缓存，重新生成本次监控配置。', false)
+      return cached.dependencies
+    }
+    jrebelCache.delete(run.cwd)
+    if (run.controller.signal.aborted) return new Set()
+    const code = await runMavenStartupStep(run, {
+      cwd: run.cwd,
+      label: '解析 JRebel 模块',
+      argv: buildMavenArguments({
+        mavenBin: toolchain.mavenBin,
+        settings: toolchain.mavenSettings,
+        profile: run.selectedProfile,
+        updateSnapshots,
+        goals: ['dependency:list'],
+        extraArgs: [
+          ...(updateSnapshots === true ? [] : ['-o']),
+          '-DincludeScope=runtime', '-DincludeTypes=jar', '-DoutputFile=' + report,
+          '-DincludeArtifactIds=' + [...new Set(modules.map(module => module.artifactId))].join(','),
+        ],
+      }),
+    }, env)
+    if (code !== 0) throw new Error('Maven 运行依赖解析失败（退出码 ' + code + '）')
+    const dependencies = new Set()
+    for (const line of (await readFile(report, 'utf8')).split(/\r?\n/)) {
+      const match = /^([^:\s]+):([^:\s]+):jar:([^:\s]+):(?:compile|runtime)$/.exec(line.trim())
+      if (match) dependencies.add(match.slice(1).join(':'))
+    }
+    if (key && !run.controller.signal.aborted && modules.every(module =>
+      dependencies.has([module.groupId, module.artifactId, module.version].join(':'))) && key === await fingerprint()) {
+      jrebelCache.set(run.cwd, { key, dependencies })
+    }
+    return dependencies
+  }
+
   async function prepareF9Jrebel(run, toolchain, env, updateSnapshots) {
     const { signal } = run.controller
     const related = run.project.maven?.relatedModules || []
@@ -1133,29 +1183,8 @@ export function createRunner({
       const descriptor = join(directory, 'rebel.xml')
       const files = run.jrebelFiles = { directory, paths: [report, descriptor] }
       if (signal.aborted) return []
-      const code = await runMavenStartupStep(run, {
-        cwd: run.cwd,
-        label: '解析 JRebel 模块',
-        argv: buildMavenArguments({
-          mavenBin: toolchain.mavenBin,
-          settings: toolchain.mavenSettings,
-          profile: run.selectedProfile,
-          updateSnapshots,
-          goals: ['dependency:list'],
-          extraArgs: [
-            ...(updateSnapshots === true ? [] : ['-o']),
-            '-DincludeScope=runtime', '-DincludeTypes=jar', '-DoutputFile=' + report,
-            '-DincludeArtifactIds=' + [...new Set(modules.map(module => module.artifactId))].join(','),
-          ],
-        }),
-      }, env)
+      const dependencies = await resolveF9Dependencies(run, toolchain, env, updateSnapshots, modules, report)
       if (signal.aborted) return []
-      if (code !== 0) throw new Error('Maven 运行依赖解析失败（退出码 ' + code + '）')
-      const dependencies = new Set()
-      for (const line of (await readFile(report, 'utf8')).split(/\r?\n/)) {
-        const match = /^([^:\s]+):([^:\s]+):jar:([^:\s]+):(?:compile|runtime)$/.exec(line.trim())
-        if (match) dependencies.add(match.slice(1).join(':'))
-      }
       const classDirectories = []
       for (const module of modules) {
         if (!dependencies.has([module.groupId, module.artifactId, module.version].join(':'))) continue
@@ -1250,7 +1279,7 @@ export function createRunner({
           run.endedAtMs = Date.now()
           finishRunStages(run, 'stopped', run.endedAtMs)
         }
-        await cleanupF9JrebelFiles(run)
+        await cleanupF9LaunchFiles(run)
       }
     }
   }
@@ -1430,6 +1459,7 @@ export function createRunner({
   async function start(project, opts = {}) {
     if (closed) throw new Error('插件正在关闭')
     const envSnap = await readEnvSnapshot()
+    opts.signal?.throwIfAborted()
     if (closed) throw new Error('插件正在关闭')
     if (project?.framework === 'frontend') {
       const spec = resolveFrontendSpec(project, envSnap)
@@ -1479,6 +1509,7 @@ export function createRunner({
       ? resolveF9ToolchainOptions(project, { javaHome, mavenBin, mavenSettings, jrebelJar }, envSnap)
       : null
     const jvmMemoryOptions = isF9 ? validateJvmMemoryOptions(opts.jvmMemoryOptions, toolchain.javaHome) : ''
+    const skipJars = isF9 ? normalizeSkipJars(opts.skipJars) : []
     const explicitAgent = (typeof jrebelJar === 'string' && jrebelJar.trim()) || envSnap?.settings?.f9?.jrebelJar
     const f10Launcher = isF9 ? '' : resolveF10LauncherPath(project, { gradleLauncher }, envSnap)
 
@@ -1524,6 +1555,7 @@ export function createRunner({
       mainClass: resolvedMainClass,
       syncModules: syncModules !== false,
       moduleSyncMode,
+      skipJars,
       jrebel: Boolean(isF9 && jrebel),
       gradleLauncher: f10Launcher,
       toolchainOverrides: isF9 ? { javaHome, mavenBin, mavenSettings, jrebelJar, jvmMemoryOptions }
@@ -1553,6 +1585,7 @@ export function createRunner({
     runs.set(project.directory, run)
 
     if (isF9) {
+      if (updateSnapshots) jrebelCache.delete(project.directory)
       run.launch = launch(run, async () => {
         const observeGc = ['x64', 'arm64'].includes(javaArchitecture(toolchain.javaHome))
         const startupEnv = buildMavenEnv({
@@ -1579,6 +1612,18 @@ export function createRunner({
           if (!ok || run.controller.signal.aborted) return null
         }
         const extraArgs = run.jrebel ? await prepareF9Jrebel(run, toolchain, preEnv, updateSnapshots) : []
+        if (skipJars.length && !run.controller.signal.aborted) {
+          try {
+            const option = await prepareTomcatConfig(run, toolchain, mavenJvmOptions(startupEnv), preEnv)
+            startupEnv.MAVEN_OPTS += ' ' + option
+            append(run, '[F9] 已配置 Tomcat 注解扫描排除项：' + skipJars.join('、'), false)
+          } catch (error) {
+            if (run.controller.signal.aborted) return null
+            const warning = '未应用 Tomcat 注解扫描排除项，保留原有扫描。' + message(error)
+            recordEvent(run, 'warn', warning)
+            append(run, '[F9] ' + warning, false)
+          }
+        }
         if (observeGc) {
           run.jvmMemory = {
             sizes: readJvmMemorySizes(mavenJvmOptions(startupEnv)),
@@ -1866,6 +1911,7 @@ export function createRunner({
       run.project = project
 
       const isSyncMode = clean || mode === 'sync' || (!run.jrebel && (project.maven?.relatedModules?.length > 0))
+      if (clean || updateSnapshots) jrebelCache.delete(project.directory)
       const buildMode = clean ? 'clean' : (isSyncMode ? 'sync' : 'classes')
       const operation = clean ? '清理重建' : (isSyncMode ? '同步' : '编译')
       const logPrefix = `[F9 ${operation}]`
@@ -2194,6 +2240,7 @@ export function createRunner({
       ? overrides.debugPort
       : (nextAutoDebug ? run.preferredDebugPort : (run.debugPort ?? run.preferredDebugPort))
     const opts = {
+      signal: overrides.signal,
       profile: overrides.profile ?? run.selectedProfile,
       debug: typeof overrides.debug === 'boolean' ? overrides.debug : run.debug,
       debugPort: nextDebugPort,
@@ -2206,6 +2253,7 @@ export function createRunner({
       ...toolchainOverrides,
     }
     if (project.framework === 'f9') {
+      opts.skipJars = normalizeSkipJars(overrides.skipJars === undefined ? run.skipJars : overrides.skipJars)
       const value = overrides.jvmMemoryOptions !== undefined ? overrides.jvmMemoryOptions : opts.jvmMemoryOptions
       if (value !== undefined && value !== '') {
         const toolchain = resolveF9ToolchainOptions(project, opts, await readEnvSnapshot())
@@ -2214,7 +2262,9 @@ export function createRunner({
         opts.jvmMemoryOptions = ''
       }
     }
+    opts.signal?.throwIfAborted()
     if (overrides.beforeStop) await overrides.beforeStop()
+    opts.signal?.throwIfAborted()
     if (runs.get(project.directory) !== run || !run.active || run.status === 'stopping') {
       throw new Error('项目运行状态已变化，请刷新后重试')
     }
@@ -2280,6 +2330,10 @@ export function createRunner({
 
   return {
     status,
+    appendStartupLog(directory, text) {
+      const run = runs.get(directory)
+      if (run) append(run, '[F9 依赖] ' + text, false)
+    },
     portInUse: portBusy,
     statusFrontend,
     start,

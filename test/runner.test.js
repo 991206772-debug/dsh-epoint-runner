@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { PassThrough } from 'node:stream'
 import test from 'node:test'
 import { buildFrontendArguments, buildMavenEnv, createRunner, createTimingsStore, resolveJrebelJvmOption } from '../runner.js'
@@ -170,6 +171,39 @@ test('launches debug on the app JVM, and restart preserves the selected dependen
   assert.equal(processes[0].signals, 1)
   await runner.dispose()
   assert.equal(processes[1].signals, 1)
+})
+
+test('F9 cancels a planned start before registration and a restart before stop or relaunch', async t => {
+  const relaunch = new AbortController()
+  const { runner, processes } = fixture({
+    checkMavenLauncher: async () => {},
+    checkJavaHome: async () => {},
+    checkFileExists: async () => {},
+    portBusy: async () => {
+      if (processes.length) relaunch.abort()
+      return false
+    },
+  })
+  t.after(() => runner.dispose())
+  const pending = new AbortController()
+  const starting = runner.start(f9Project, { signal: pending.signal })
+  pending.abort()
+  await assert.rejects(starting, { name: 'AbortError' })
+  assert.equal(processes.length, 0)
+  await runner.start(f9Project)
+  await assert.rejects(runner.restart(f9Project, {
+    signal: pending.signal,
+    beforeStop: () => assert.fail('已取消的重启不能断开调试器'),
+  }), { name: 'AbortError' })
+  const detach = new AbortController()
+  await assert.rejects(runner.restart(f9Project, {
+    signal: detach.signal,
+    beforeStop: () => detach.abort(),
+  }), { name: 'AbortError' })
+  assert.equal(processes[0].signals, 0)
+  await assert.rejects(runner.restart(f9Project, { signal: relaunch.signal }), { name: 'AbortError' })
+  assert.equal(processes[0].signals, 1)
+  assert.equal(processes.length, 1)
 })
 
 test('restart waits for the managed port to clear before reporting release and launching again', async t => {
@@ -534,6 +568,10 @@ test('runs F9 Maven tomcat7:run with aggregator prebuild (without JDWP/JRebel) a
   await runner.start(aiProject, { profile: 'micro', debug: true, debugPort: 5007, jrebel: true, jvmMemoryOptions })
   assert.equal(commands.length, 3)
   const [parentInstall, modulesInstall, startup] = commands
+  for (const { argv } of [parentInstall, modulesInstall, startup]) {
+    assert.ok(argv.includes('-nsu'))
+    assert.ok(!argv.includes('-o') && !argv.includes('-U'))
+  }
   assert.ok(startup.env.MAVEN_OPTS.includes(jvmMemoryOptions))
   assert.equal(parentInstall.env.MAVEN_OPTS, modulesInstall.env.MAVEN_OPTS)
   assert.doesNotMatch(parentInstall.env.MAVEN_OPTS, /-XX:MetaspaceSize=512m/)
@@ -584,6 +622,7 @@ test('runs F9 Maven tomcat7:run with aggregator prebuild (without JDWP/JRebel) a
   await runner.hotCompile(aiProject, { mode: 'sync', updateSnapshots: true })
   assert.deepEqual(commands.slice(5, 8).map(command => command.argv.includes('-U')), [true, true, true])
   await runner.restart(aiProject, { updateSnapshots: true })
+  assert.ok(commands.slice(8, 11).every(({ argv }) => !argv.includes('-nsu')))
   assert.deepEqual(commands.slice(8, 11).map(command => command.argv.includes('-U')), [true, true, true])
   assert.ok(commands[10].env.MAVEN_OPTS.includes(jvmMemoryOptions))
   await assert.rejects(runner.restart(aiProject, { jvmMemoryOptions: '-Xms4g -Xmx2g' }), /-Xms.*-Xmx/)
@@ -719,6 +758,134 @@ test('F9 JRebel mounts resolved workspace JARs, reports monitored modules and re
   assert.equal(commands.at(-1).argv.includes('-f'), false)
   await assert.rejects(readFile(inheritedLaunch), { code: 'ENOENT' })
   await assert.rejects(readFile(dependencyReport), { code: 'ENOENT' })
+})
+
+test('F9 only caches matching runtime versions and regenerates the JRebel launch files', async t => {
+  const { root, jdk64Dir, dll64 } = await jrebelFixture(t)
+  const web = join(root, 'Web Project')
+  const repository = join(root, 'local repo')
+  const settings = join(root, 'settings.xml')
+  const parent = join(root, 'pom.xml')
+  const feature = {
+    directory: join(root, 'feature'), groupId: 'demo', artifactId: 'feature', version: '1-SNAPSHOT',
+    packaging: 'jar', sourceDirectory: join(root, 'feature/src/main/java'), classesDirectory: join(root, 'feature/target/classes'),
+  }
+  const installed = join(repository, 'demo/feature/1-SNAPSHOT/feature-1-SNAPSHOT')
+  const launcher = join(root, 'Maven/bin/mvn.bat')
+  for (const path of [web, feature.sourceDirectory, feature.classesDirectory, join(root, 'Maven/bin'),
+    join(repository, 'demo/feature/1-SNAPSHOT')]) await mkdir(path, { recursive: true })
+  const featurePom = '<project><groupId>demo</groupId><artifactId>feature</artifactId><version>1-SNAPSHOT</version></project>'
+  const base = '<project><groupId>demo</groupId><artifactId>parent</artifactId><version>1</version><packaging>pom</packaging></project>'
+  const pom = '<project><parent><groupId>demo</groupId><artifactId>parent</artifactId><version>1</version></parent>'
+    + '<artifactId>web</artifactId><dependencies><dependency><groupId>demo</groupId><artifactId>feature</artifactId>'
+    + '<version>1-SNAPSHOT</version></dependency></dependencies><build><plugins><plugin><artifactId>tomcat7-maven-plugin</artifactId>'
+    + '</plugin></plugins></build></project>'
+  const settingsText = '<settings><localRepository>' + repository + '</localRepository></settings>'
+  await writeFile(launcher, '')
+  await writeFile(parent, base)
+  await writeFile(join(web, 'pom.xml'), pom)
+  await writeFile(join(feature.directory, 'pom.xml'), featurePom)
+  await writeFile(installed + '.pom', featurePom)
+  await writeFile(installed + '.jar', '')
+  await writeFile(settings, settingsText)
+  const app = { ...f9Project, directory: web, maven: {
+    relatedModules: [feature],
+    toolchain: { javaHome: jdk64Dir, jrebelJar: dll64, mavenBin: launcher, mavenSettings: settings },
+  } }
+  const reports = []
+  const launches = []
+  let version = '1-SNAPSHOT'
+  const { runner } = fixture({
+    checkMavenLauncher: async () => {}, checkJavaHome: async () => {}, checkFileExists: async () => {},
+    async spawnTerminal(spec) {
+      const output = new PassThrough()
+      const { promise: done, resolve } = Promise.withResolvers()
+      function stop() { output.end(); resolve({ exitCode: 0 }) }
+      if (spec.argv.includes('tomcat7:run')) launches.push(spec)
+      else {
+        if (spec.argv.includes('dependency:list')) {
+          reports.push(spec)
+          const file = spec.argv.find(arg => arg.startsWith('-DoutputFile=')).slice('-DoutputFile='.length)
+          await writeFile(file, 'demo:feature:jar:' + version + ':compile\n')
+        }
+        setImmediate(stop)
+      }
+      return { output, done, async signalForeground() { stop() }, async terminate() { stop() } }
+    },
+  })
+  t.after(() => runner.dispose())
+  const options = { jrebel: true, syncModules: false, debug: true, profile: 'micro' }
+  await runner.start(app, options)
+  const launchPom = () => join(web, launches.at(-1).argv[launches.at(-1).argv.indexOf('-f') + 1])
+  const original = launchPom()
+  const second = await runner.restart(app)
+  assert.equal(reports.length, 1)
+  assert.match(second.logs.join('\n'), /JRebel.*缓存/)
+  assert.notEqual(original, launchPom())
+  await assert.rejects(readFile(original), { code: 'ENOENT' })
+  assert.match(await readFile(launchPom(), 'utf8'), /additionalClasspathDir/)
+  assert.match(launches.at(-1).env.MAVEN_OPTS, /jdwp=.*-agentpath:/)
+  for (const [path, text] of [[parent, base], [join(web, 'pom.xml'), pom], [settings, settingsText],
+    [join(feature.directory, 'pom.xml'), featurePom], [installed + '.pom', featurePom]]) {
+    const count = reports.length
+    await writeFile(path, text + '\n<!-- changed -->')
+    await runner.restart(app)
+    assert.equal(reports.length, count + 1, path)
+  }
+  await runner.restart(app, { profile: 'normal' })
+  assert.equal(reports.length, 7)
+  await writeFile(installed + '.jar', 'same coordinate, updated JAR')
+  await runner.restart(app)
+  assert.equal(reports.length, 8)
+  await runner.restart(app, { updateSnapshots: true })
+  assert.equal(reports.length, 9)
+  assert.ok(reports.at(-1).argv.includes('-U'))
+  await runner.stop(web)
+  await runner.hotCompile(app, { mode: 'clean', profile: 'normal' })
+  version = '2'
+  await runner.start(app, { ...options, profile: 'normal' })
+  assert.equal(reports.length, 10)
+  assert.ok(!launches.at(-1).argv.includes('-f'))
+  await runner.restart(app)
+  assert.equal(reports.length, 11)
+})
+
+test('F9 Tomcat annotation exclusions preserve local defaults and only affect the runtime process', async t => {
+  const { root, jdk64Dir } = await jrebelFixture(t)
+  const web = join(root, 'web space')
+  const conf = join(web, 'target/tomcat/conf')
+  await mkdir(conf, { recursive: true })
+  const old = 'tomcat.util.scan.DefaultJarScanner.jarsToSkip=unchanged.jar\n'
+    + 'org.apache.catalina.startup.ContextConfig.jarsToSkip=first.jar,\\\n  second.jar\n'
+  const source = join(conf, 'catalina.properties')
+  await writeFile(source, old)
+  await writeFile(join(web, 'pom.xml'), '<project><artifactId>web</artifactId></project>')
+  const { runner, commands } = fixture({
+    checkMavenLauncher: async () => {}, checkJavaHome: async () => {}, checkFileExists: async () => {},
+  })
+  t.after(() => runner.dispose())
+  const app = { ...f9Project, directory: web, maven: { toolchain: { javaHome: jdk64Dir, mavenBin: 'mvn.cmd' } } }
+  await runner.start(app, { skipJars: ['sample-lib-1.2.jar', 'sample-lib-1.2.jar'] })
+  const option = commands[0].env.MAVEN_OPTS.match(/-Dcatalina.config=([^\s"]+)/)
+  assert.ok(option)
+  const path = fileURLToPath(option[1])
+  const current = await readFile(path, 'utf8')
+  assert.match(current, /ContextConfig.jarsToSkip=first.jar,second.jar,sample-lib-1\.2\.jar\s*$/)
+  assert.equal(current.match(/DefaultJarScanner.jarsToSkip=unchanged.jar/g)?.length, 1)
+  assert.equal(await readFile(source, 'utf8'), old)
+  for (const invalid of [['../x.jar'], ['*.jar'], ['foo.jar,other.jar'], ['abc.jar\nsetting=x.jar'], 'x.jar']) {
+    await assert.rejects(runner.restart(app, { skipJars: invalid }), /JAR/)
+    assert.ok(runner.status(web).active)
+  }
+  await runner.restart(app, { skipJars: [] })
+  await assert.rejects(readFile(path), { code: 'ENOENT' })
+  assert.doesNotMatch(commands.at(-1).env.MAVEN_OPTS, /-Dcatalina\.config/)
+  await runner.stop(web)
+  await assert.rejects(runner.start(app, { skipJars: ['*.jar'] }), /JAR/)
+  await rm(source)
+  const fallback = await runner.start(app, { skipJars: ['library.jar'] })
+  assert.match(fallback.logs.join('\n'), /未应用 Tomcat 注解扫描排除项/)
+  assert.doesNotMatch(commands.at(-1).env.MAVEN_OPTS, /-Dcatalina\.config/)
 })
 
 test('F9 reports Java edits, no-op builds and only matching JRebel reloads', async t => {
