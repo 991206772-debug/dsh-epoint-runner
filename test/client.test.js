@@ -35,6 +35,7 @@ async function loadPanel(fetch, initialPrefs = {}, schedule = () => 0, updateEff
   }
   const source = await readFile(new URL('../client.js', import.meta.url), 'utf8')
   let prefs = JSON.stringify(initialPrefs)
+  let clipboard = ''
   const windowListeners = new Map()
   runInNewContext(source, {
     window: {
@@ -47,6 +48,7 @@ async function loadPanel(fetch, initialPrefs = {}, schedule = () => 0, updateEff
     },
     document: { createElement: () => ({}), head: { appendChild() {} } },
     localStorage: { getItem: () => prefs, setItem: (_key, value) => { prefs = value } },
+    navigator: { clipboard: { writeText: async text => { clipboard = text } } },
     fetch, AbortController, URLSearchParams,
     setTimeout: schedule,
     clearTimeout() {},
@@ -78,6 +80,7 @@ async function loadPanel(fetch, initialPrefs = {}, schedule = () => 0, updateEff
     for (const listener of windowListeners.get(type) || []) listener(event)
   }
   render.readPrefs = () => JSON.parse(prefs)
+  render.readClipboard = () => clipboard
   return render
 }
 
@@ -142,6 +145,102 @@ test('log polling sends each stream cursor and displays the retained and new lin
   assert.deepEqual(lines(), ['restarted'])
   await poll()
   assert.deepEqual(lines(), ['legacy full response'])
+})
+
+const youngGc = '[GC (Allocation Failure)  1408262K->929007K(1579008K), 0.1309378 secs]'
+const lockerGc = '[GC (GCLocker Initiated GC)  1432630K->939059K(1581584K), 0.2105145 secs]'
+
+async function logPanel(logs, prefs = {}, framework = 'f9', pages = []) {
+  const project = { directory: 'demo', framework, name: 'demo', port: 8380 }
+  let poll
+  let runtime = { logs, logKeep: 0, logCursor: 'run:' + logs.length }
+  const render = await loadPanel(async url => {
+    if (url.startsWith('/api/f10-runner/system/ports?')) return Response.json({ ports: [] })
+    const view = { projects: [project], selected: project.directory, runtime }
+    runtime = pages.shift() || runtime
+    return Response.json(view)
+  }, { viewMode: 'app', selected: project.directory, ...prefs }, (callback, delay) => {
+    if (delay === 1100) poll = callback
+  }, true)
+  render()
+  await new Promise(resolve => setImmediate(resolve))
+  const region = () => findElement(render(), node => node.props['aria-label'] === '运行日志')
+  const button = label => findElement(render(), node => node.type === 'button' && node.children.includes(label))
+  const toggle = label => findElement(render(), node => node.type === 'label' && node.children.includes(label)).children[0]
+  const search = value => findElement(render(), node => node.props['aria-label'] === '搜索日志').props.onChange({ target: { value } })
+  const lines = () => Array.from(region().children[0], line => line.children[0])
+  return { render, region, button, toggle, search, lines, poll: () => poll() }
+}
+
+test('log views separate JVM output, remember the selection and copy only matching lines', async () => {
+  const gc = [youngGc, lockerGc,
+    '2026-12-21T11:05:28.287+0800: 0.290: [Full GC (Ergonomics) 10000K->8000K(524288K), 2.0 secs]',
+    '[0.221s][info][gc,start    ] GC(4) Pause Young (Normal)',
+    '[0.223s][info][gc] GC(4) Pause Young (Normal) 33M->4M(128M) 2.2ms']
+  const app = ['INFO register SentinelWebInterceptor', 'INFO payload ' + youngGc,
+    'java.lang.OutOfMemoryError: GC overhead limit exceeded', '    at demo.Service.save(Service.java:12)']
+  const logs = [gc[0], app[0], ...gc.slice(1), ...app.slice(1)]
+  const panel = await logPanel(logs)
+  assert.deepEqual(panel.lines(), app)
+  assert.equal(panel.button('应用日志').props['aria-pressed'], 'true')
+  panel.button('GC 日志').props.onClick()
+  assert.deepEqual(panel.lines(), gc)
+  panel.search('gclocker')
+  assert.deepEqual(panel.lines(), [lockerGc])
+  await panel.button('复制').props.onClick()
+  assert.equal(panel.render.readClipboard(), lockerGc)
+  const restored = await logPanel(logs, panel.render.readPrefs(), 'f10')
+  assert.deepEqual(restored.lines(), gc)
+  restored.button('全部日志').props.onClick()
+  assert.deepEqual(restored.lines(), logs)
+  restored.button('应用日志').props.onClick()
+  assert.deepEqual(restored.lines(), app)
+  const frontend = await logPanel(['Vite ready'], panel.render.readPrefs(), 'frontend')
+  assert.deepEqual(frontend.lines(), ['Vite ready'])
+  assert.equal(frontend.button('GC 日志'), undefined)
+})
+
+test('error filtering preserves Java traces across GC lines and stops at the next record', async () => {
+  const trace = ['ERROR save failed', 'java.lang.IllegalStateException', '    at demo.Service.save(Service.java:12)',
+    '    Suppressed: java.io.IOException: close', '        at demo.Store.close(Store.java:4)', '        ... 1 more',
+    'Caused by: java.lang.OutOfMemoryError: GC overhead limit exceeded', '    at demo.Store.put(Store.java:3)',
+    '    ... 2 common frames omitted']
+  const panel = await logPanel(['INFO before', ...trace.slice(0, 2), youngGc, ...trace.slice(2), 'INFO after',
+    '    at demo.Unrelated.run(Test.java:1)', 'ERROR different failure'])
+  panel.toggle('只看错误').props.onChange({ target: { checked: true } })
+  assert.deepEqual(panel.lines(), [...trace, 'ERROR different failure'])
+  panel.search('Store.put')
+  assert.deepEqual(panel.lines(), trace)
+  panel.search('')
+  panel.button('GC 日志').props.onClick()
+  assert.deepEqual(panel.lines(), [youngGc])
+  panel.button('全部日志').props.onClick()
+  assert.deepEqual(panel.lines(), [...trace, 'ERROR different failure'])
+})
+
+test('follow ignores hidden GC even when the buffer rolls over, and follows new visible lines', async () => {
+  const panel = await logPanel(['old', 'ready'], {}, 'f9', [
+    { logs: [youngGc], logKeep: 2, logCursor: 'run:3' },
+    { logs: [lockerGc], logKeep: 2, logCursor: 'run:4' },
+    { logs: ['ready', youngGc], logKeep: 1, logCursor: 'run:6' },
+    { logs: ['next'], logKeep: 3, logCursor: 'run:7' },
+  ])
+  const box = { scrollTop: 42, scrollHeight: 500 }
+  panel.region().props.ref.current = box
+  await panel.poll()
+  assert.deepEqual(panel.lines(), ['old', 'ready'])
+  assert.equal(box.scrollTop, 42)
+  await panel.poll()
+  assert.deepEqual(panel.lines(), ['ready'])
+  assert.equal(box.scrollTop, 42)
+  await panel.poll()
+  assert.deepEqual(panel.lines(), ['ready'])
+  assert.equal(box.scrollTop, 500)
+  panel.toggle('跟随滚动').props.onChange({ target: { checked: false } })
+  box.scrollTop = 12
+  await panel.poll()
+  assert.deepEqual(panel.lines(), ['ready', 'next'])
+  assert.equal(box.scrollTop, 12)
 })
 
 test('returning to the panel shows the last view while refreshing and resumes its log cursor', async () => {

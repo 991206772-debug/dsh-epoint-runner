@@ -6,6 +6,7 @@ window.__ModuleLoader__.load({
     const { useEffect, useMemo, useRef, useState, useSyncExternalStore } = React
     const API = '/api/f10-runner'
     const PREFS_KEY = 'f10_runner_prefs_v1'
+    const LOG_VIEWS = [['app', '应用日志'], ['gc', 'GC 日志'], ['all', '全部日志']]
     const UPDATE_POLL_MS = 15 * 60 * 1000
     const UPDATE_SNOOZE_MS = 24 * 60 * 60 * 1000
     const JVM_MEMORY_FIELDS = [
@@ -229,6 +230,10 @@ window.__ModuleLoader__.load({
       '.f10-body{flex:1 1 auto;min-height:0;display:flex;flex-direction:column;padding:12px 16px;overflow:hidden}',
       '.f10-body--scroll{overflow:auto;gap:12px}',
       '.f10-log-tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;flex:0 0 auto}',
+      '.f10-log-tools .f10-pills{gap:2px;padding:2px;border-radius:7px;background:var(--f10-raised);border:1px solid var(--f10-line)}',
+      '.f10-log-tools .f10-pill{flex:none;min-height:24px;white-space:nowrap;background:transparent;border-color:transparent}',
+      '.f10-log-tools .f10-pill:hover{color:var(--f10-ink);background:var(--f10-hover-bg)}',
+      '.f10-log-tools .f10-pill[aria-pressed=true]{border-color:var(--f10-accent);background:var(--f10-accent-soft)}',
       '.f10-log-search{flex:1 1 150px;min-width:120px}',
       '.f10-toggle{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;color:var(--f10-faint);white-space:nowrap;cursor:pointer}',
       '.f10-toggle input{accent-color:var(--f10-accent);width:13px;height:13px;margin:0}',
@@ -523,8 +528,44 @@ window.__ModuleLoader__.load({
           h('button', { type: 'button', className: 'f10-btn f10-btn--sm', onClick: () => updates.dismiss(update.latestVersion) }, '稍后')))
     }
 
+    function isGcLog(line) {
+      // JDK 8 的时间戳可选。新版 JVM 用 [gc]、[gc,heap] 等标签。
+      return (/^\s*(?:\d{4}-\d\d-\d\dT[\d:.+-]+Z?:\s*)?(?:\d+(?:\.\d+)?:\s*)?\[(?:Full )?GC(?:--)?\s+(?:\(|\[|\d|pause\b|remark\b|cleanup\b|concurrent-)/.test(line)
+        || /^\s*(?:\[[^\]]+\])*\[gc(?:,[\w-]+)*\s*\]/.test(line))
+        && !line.includes('OutOfMemoryError')
+    }
+
+    const exceptionHeader = /^\s*(?:Exception in thread "[^"]+"\s+)?(?:[\w$]+\.)*[\w$]*(?:Exception|Error)(?::|$)/
+
     function isError(line) {
-      return /\b(?:ERROR|FATAL|SEVERE|BUILD FAILED|BUILD FAILURE)\b|^Caused by:|\b\w+(?:Exception|Error):/i.test(line)
+      return /\b(?:ERROR|FATAL|SEVERE|BUILD FAILED|BUILD FAILURE)\b|^\s*Caused by:|\b\w+(?:Exception|Error):/i.test(line)
+        || exceptionHeader.test(line)
+    }
+
+    function filterLogs(logs, view, errorsOnly, text) {
+      const matches = index => !text || logs[index].toLowerCase().includes(text)
+      const visible = []
+      let trace = []
+      function finishTrace() {
+        if (trace.some(matches)) visible.push(...trace)
+        trace = []
+      }
+      for (let i = 0; i < logs.length; i++) {
+        const line = logs[i]
+        // 穿插在异常里的 GC 记录不应截断调用栈。
+        if ((view !== 'all' || errorsOnly) && isGcLog(line) !== (view === 'gc')) continue
+        if (!errorsOnly) {
+          if (matches(i)) visible.push(i)
+        } else if (trace.length && (exceptionHeader.test(line)
+          || /^\s*(?:at\s+\S+\(|Caused by:|Suppressed:|\.\.\. \d+ (?:more|common frames omitted))/.test(line))) {
+          trace.push(i)
+        } else {
+          if (trace.length) finishTrace()
+          if (isError(line)) trace.push(i)
+        }
+      }
+      finishTrace()
+      return { lines: visible.map(i => logs[i]), lastIndex: visible.at(-1) ?? -1 }
     }
 
     function mergeLogPage(previous, current) {
@@ -842,6 +883,10 @@ window.__ModuleLoader__.load({
       const [connectionError, setConnectionError] = useState('')
       const [actionError, setActionError] = useState('')
       const [search, setSearch] = useState('')
+      const [logView, setLogView] = useState(() => {
+        const saved = readPrefs().logView
+        return LOG_VIEWS.some(([key]) => key === saved) ? saved : 'app'
+      })
       const [errorsOnly, setErrorsOnly] = useState(false)
       const [follow, setFollow] = useState(true)
 
@@ -1146,15 +1191,18 @@ window.__ModuleLoader__.load({
       const pendingSelection = Boolean(effectiveViewMode === 'app' && selected && project && selected !== project.directory)
 
       const logs = runtime?.logs || []
+      const currentLogView = isFeProject ? 'all' : logView
+      const filterErrors = currentLogView !== 'gc' && errorsOnly
       const filterText = search.trim().toLowerCase()
-      const visibleLogs = useMemo(() => {
-        if (!errorsOnly && !filterText) return logs
-        return logs.filter(line => (!errorsOnly || isError(line)) && (!filterText || line.toLowerCase().includes(filterText)))
-      }, [logs, errorsOnly, filterText])
+      const { lines: visibleLogs, lastIndex } = useMemo(() => filterLogs(logs, currentLogView, filterErrors, filterText),
+        [logs, currentLogView, filterErrors, filterText])
+      // readLogs 的游标为「日志流 ID:累计行数」。缓存淘汰旧行时，最后一条可见日志的序号不变。
+      const logEnd = Number(runtime?.logCursor?.split(':').at(-1))
+      const visibleEnd = Number.isFinite(logEnd) ? logEnd - logs.length + lastIndex : lastIndex
 
       useEffect(() => {
-        if (follow && consoleRef.current) consoleRef.current.scrollTop = consoleRef.current.scrollHeight
-      }, [logs.length, logs.at(-1), follow, search, errorsOnly, activeTab, effectiveViewMode])
+        if (follow && visibleLogs.length && consoleRef.current) consoleRef.current.scrollTop = consoleRef.current.scrollHeight
+      }, [visibleEnd, visibleLogs.at(-1), follow, filterText, filterErrors, currentLogView, activeTab, effectiveViewMode, project?.directory])
 
       function resolveProjectDebugPref(projectDir, defaultPort = globalDefaultDebugPort) {
         const p = readPrefs().projectPrefs?.[projectDir] || {}
@@ -5036,18 +5084,23 @@ window.__ModuleLoader__.load({
 
           activeTab === 'logs' ? h('div', { className: 'f10-body' },
             h('div', { className: 'f10-log-tools' },
+              !isFe ? h('div', { className: 'f10-pills', role: 'group', 'aria-label': '日志分类' },
+                LOG_VIEWS.map(([key, label]) => h('button', {
+                  key, type: 'button', className: 'f10-pill', 'aria-pressed': logView === key ? 'true' : 'false',
+                  onClick: () => { setLogView(key); writePrefs({ logView: key }) },
+                }, label))) : null,
               h('div', { className: 'f10-search f10-log-search' },
                 icon('search'),
                 h('input', {
                   type: 'search', 'aria-label': '搜索日志', placeholder: '搜索运行日志…',
                   value: search, onChange: event => setSearch(event.target.value),
                 })),
-              h('label', { className: 'f10-toggle' },
-                h('input', { type: 'checkbox', checked: errorsOnly, onChange: event => setErrorsOnly(event.target.checked) }), '只看错误'),
+              currentLogView !== 'gc' ? h('label', { className: 'f10-toggle' },
+                h('input', { type: 'checkbox', checked: errorsOnly, onChange: event => setErrorsOnly(event.target.checked) }), '只看错误') : null,
               h('label', { className: 'f10-toggle' },
                 h('input', { type: 'checkbox', checked: follow, onChange: event => setFollow(event.target.checked) }), '跟随滚动'),
               h('button', {
-                type: 'button', className: 'f10-btn f10-btn--sm', disabled: !logs.length || busy,
+                type: 'button', className: 'f10-btn f10-btn--sm', disabled: !logs.length || busy, title: '清空当前应用的全部日志，含筛选隐藏的内容',
                 onClick: () => { void act('clear-logs', { target: isFe ? 'frontend' : 'backend' }) },
               }, icon('trash'), '清空'),
               h('button', {
