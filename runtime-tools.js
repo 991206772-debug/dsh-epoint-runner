@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto'
+import { resolveLaunchOptions } from './launch-options.js'
 
 const MAX_WAIT_SECONDS = 120
 
@@ -36,7 +37,7 @@ function waitStep(ms, signal) {
   })
 }
 
-export function registerRunnerTools(ctx, { runner, resolveProject, listProjects, allowRestart, isDebugging = () => false, checkDb }) {
+export function registerRunnerTools(ctx, { runner, resolveProject, listProjects, launchContext, allowRestart, isDebugging = () => false, checkDb }) {
   const jobs = new Map()
 
   async function target(args, exec, refresh = false) {
@@ -46,7 +47,7 @@ export function registerRunnerTools(ctx, { runner, resolveProject, listProjects,
   }
 
   function snapshot(project, runtime, job) {
-    const managed = runner.list().find(run => run.directory === project.directory)
+    const managed = job?.pending ? job : runner.list().find(run => run.active && run.directory === project.directory)
     return {
       framework: project.framework, name: project.name, directory: project.directory,
       status: job?.pending ? 'starting' : job?.error && !runtime.active ? 'failed' : runtime.status,
@@ -128,19 +129,23 @@ export function registerRunnerTools(ctx, { runner, resolveProject, listProjects,
     }
     if (args.profile !== undefined && typeof args.profile !== 'string') throw new Error('profile 必须是文本。')
     const project = await target(args, exec, true)
-    if (!project.port || !project.url) throw new Error(project.portDiagnostic || '请先配置应用端口与访问路径。')
     const initialJob = jobs.get(project.directory)
+    const context = await launchContext?.(project)
+    const options = resolveLaunchOptions({ ...context, project, action: 'mcp-prepare', request: { profile: args.profile } })
+    const port = options.port ?? project.port
+    const url = options.port ? 'http://localhost:' + port + (project.basePath || '/') : project.url
+    if (!port || !url) throw new Error(project.portDiagnostic || '请先配置应用端口与访问路径。')
     const before = runner.status(project.directory)
     const canRestart = before.status === 'running' && args.forceRestart !== false && await allowRestart(project)
     const checked = runner.status(project.directory)
-    const portBusy = !checked.active && await runner.portInUse(project.port)
+    const portBusy = !checked.active && await runner.portInUse(port)
     const debugging = Boolean(await isDebugging(project))
     if (exec.signal?.aborted) throw new Error('准备验收的请求已取消。')
 
     // Keep the final checks and jobs.set synchronous so concurrent calls share one launch.
     const runtime = runner.status(project.directory)
     const previous = jobs.get(project.directory)
-    const result = snapshot(project, runtime, previous)
+    const result = snapshot({ ...project, port, url }, runtime, previous)
     if (previous !== initialJob || previous?.pending || runtime.active && runtime.status !== 'running') {
       return withCompanions({ ...result, action: 'waiting', message: '请继续查询同一次启动的状态。' }, project, exec)
     }
@@ -161,9 +166,8 @@ export function registerRunnerTools(ctx, { runner, resolveProject, listProjects,
       throw new Error('该项目没有指定的依赖配置。')
     }
 
-    const job = { id: randomUUID(), startedAt: new Date().toISOString(), pending: true, error: null }
+    const job = { port, url, id: randomUUID(), startedAt: new Date().toISOString(), pending: true, error: null }
     jobs.set(project.directory, job)
-    const options = { ...(args.profile ? { profile: args.profile } : {}), syncModules: true }
     const start = () => runtime.active ? runner.restart(project, options) : runner.start(project, options)
     void Promise.resolve().then(start).catch(error => { job.error = safeText(error?.message) || '应用启动失败。' })
       .finally(() => { job.pending = false })

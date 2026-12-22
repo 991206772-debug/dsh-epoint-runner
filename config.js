@@ -1,5 +1,5 @@
 import { access, mkdir, readFile, realpath, writeFile } from 'node:fs/promises'
-import { createConnection } from 'node:net'
+import { createConnection, isIPv6 } from 'node:net'
 import { dirname, isAbsolute, join, relative, sep } from 'node:path'
 import { escapeXml, withPomProperties, withTomcatConfiguration } from './maven-xml.js'
 
@@ -268,6 +268,44 @@ export function parseJdbcUrl(rawUrl) {
   return { type: 'custom', host: null, port: null, database: null }
 }
 
+function hostPort(value) {
+  const match = typeof value === 'string' && value.match(/^(\[[\da-f:%.]+\]|[\w-]+(?:\.[\w-]+)*)(?::(\d{1,5}))?$/i)
+  if (!match || (match[1].startsWith('[') && !isIPv6(cleanHost(match[1]))) || (match[2] && !parsePort(match[2], null))) {
+    throw new Error('数据库地址须为主机名或主机名:端口，端口范围为 1-65535')
+  }
+  return { host: match[1], port: match[2] }
+}
+
+export function replaceJdbcUrlHostPort(rawUrl, fromHostPort, toHostPort) {
+  const from = hostPort(fromHostPort)
+  const to = hostPort(toHostPort)
+  const parsed = parseJdbcUrl(rawUrl)
+  if (!parsed?.host || cleanHost(from.host).toLowerCase() !== parsed.host.toLowerCase()
+    || (from.port && Number(from.port) !== parsed.port)) return rawUrl
+
+  // 描述符只改地址字段，避免替换服务名、库名或查询参数中相同的文本。
+  const descriptor = /^\s*jdbc:(?:oracle:[^:]+:@\(|mysql:\/\/address=\()/i.test(rawUrl)
+  if (descriptor) {
+    return rawUrl.replace(/\(host\s*=\s*([^\s)]+)\s*\)(?:\s*\(port\s*=\s*(\d+)\s*\))?/i, (part, host, port) => {
+      const next = part.replace(/(\(host\s*=\s*)[^\s)]+/i, (_, key) => key + cleanHost(to.host))
+      if (!to.port) return next
+      return port ? next.replace(/(\(port\s*=\s*)\d+/i, '$1' + to.port) : next + '(PORT=' + to.port + ')'
+    })
+  }
+  const sql = parsed.type === 'sqlserver'
+  const propertyPort = sql && /;portNumber=\d+(?=;|$)/i.test(rawUrl)
+  if (sql && /;serverName=/i.test(rawUrl)) {
+    const next = rawUrl.replace(/(;serverName=)[^;\\]+/i, '$1' + to.host)
+    if (!to.port) return next
+    return propertyPort ? next.replace(/(;portNumber=)\d+/i, '$1' + to.port) : next + ';portNumber=' + to.port
+  }
+  const address = /^(\s*jdbc:(?:oracle:[^:]+:@(?:\/\/)?|[\w]+:\/\/))(\[[^\]]+\]|[^/:;?\\,]+)(\\[^:;?]+)?(?::(\d+))?(?=[/:;?]|$)/i
+  return rawUrl.replace(address, (part, prefix, host, instance, port) => {
+    const nextPort = to.port || port
+    return prefix + to.host + (instance || '') + (nextPort && (!propertyPort || port) ? ':' + nextPort : '')
+  }).replace(/(;portNumber=)\d+/i, (part, key) => propertyPort && to.port ? key + to.port : part)
+}
+
 export function summarizeJdbcUrl(rawUrl) {
   if (typeof rawUrl !== 'string' || !rawUrl.trim()) return null
   const parsed = parseJdbcUrl(rawUrl)
@@ -348,7 +386,7 @@ async function hasViteBackendUrlVar(frontendDir) {
   return false
 }
 
-export async function syncViteBackendUrl(frontendDir, newBackendUrl) {
+export async function syncViteBackendUrl(frontendDir, newBackendUrl, writtenFiles, root = frontendDir) {
   if (!frontendDir) throw new Error('未找到前端目录')
   if (typeof newBackendUrl !== 'string' || !/^https?:\/\/[a-zA-Z0-9._:-]+$/.test(newBackendUrl)) {
     throw new Error('后端代理地址格式无效')
@@ -362,7 +400,11 @@ export async function syncViteBackendUrl(frontendDir, newBackendUrl) {
     foundAnyFile = true
     if (pattern.test(content)) {
       const updated = content.replace(pattern, `$1$2${newBackendUrl}$2`)
-      await writeFile(vitePath, updated, 'utf8')
+      if (updated !== content) {
+        const { fullPath } = await resolveConfigFilePath(frontendDir, fileName, 'frontend')
+        await writeFile(fullPath, updated, 'utf8')
+        writtenFiles?.push(relative(root, vitePath).replaceAll('\\', '/'))
+      }
       return newBackendUrl
     }
   }
@@ -659,17 +701,34 @@ function validateContextPathValue(rawPath) {
 
 export async function saveStructuredConfig(project, payload = {}) {
   const framework = project.framework === 'frontend' ? 'frontend' : (project.framework === 'f9' ? 'f9' : 'f10')
+  const writtenFiles = []
   if (framework === 'frontend') {
     if (payload.frontend && typeof payload.frontend.backendServerUrl === 'string') {
       const nextUrl = payload.frontend.backendServerUrl.trim()
       if (nextUrl && nextUrl !== (project.web?.backendServerUrl || '')) {
-        await syncViteBackendUrl(project.directory, nextUrl)
+        await syncViteBackendUrl(project.directory, nextUrl, writtenFiles)
       }
     }
-    return
+    return { writtenFiles }
   }
 
   const writes = []
+  async function queueProperties(file, updates) {
+    if (!Object.keys(updates).length) return
+    const { entry, fullPath } = await resolveConfigFilePath(project.directory, file, framework)
+    const current = await readTextOptional(fullPath)
+    const existing = parseProperties(current)
+    if (framework === 'f9' && file === 'application.properties') {
+      existing['application.name'] ??= existing['spring.application.name']
+    }
+    if (framework === 'f10' && file === 'epointframe.properties') {
+      existing['jarhotload.watch.path'] ||= existing['hotload.watch.path']
+    }
+    const changed = Object.entries(updates).filter(([key, value]) => (existing[key] ?? '') !== value)
+    if (!changed.length) return
+    const content = updatePropertiesText(current, new Map(changed))
+    if (content !== current) writes.push({ fullPath, file: entry.relativePath, content })
+  }
 
   if (payload.jdbc && typeof payload.jdbc === 'object') {
     const jdbcUpdates = {}
@@ -692,11 +751,7 @@ export async function saveStructuredConfig(project, payload = {}) {
         jdbcUpdates[field] = value
       }
     }
-    if (Object.keys(jdbcUpdates).length) {
-      const { fullPath } = await resolveConfigFilePath(project.directory, 'jdbc.properties', framework)
-      const current = await readTextOptional(fullPath)
-      writes.push(mkdir(dirname(fullPath), { recursive: true }).then(() => writeFile(fullPath, updatePropertiesText(current, jdbcUpdates), 'utf8')))
-    }
+    await queueProperties('jdbc.properties', jdbcUpdates)
   }
 
   let effectivePort = project.port ? String(project.port) : ''
@@ -727,7 +782,7 @@ export async function saveStructuredConfig(project, payload = {}) {
         const updatedPom = project.maven?.tomcat7Inherited
           ? updateInheritedTomcatConfig(pomText, project.maven, nextPomPort, nextPomPath)
           : updatePomTomcatConfig(pomText, { port: nextPomPort, contextPath: nextPomPath })
-        writes.push(writeFile(fullPath, updatedPom, 'utf8'))
+        if (updatedPom !== pomText) writes.push({ fullPath, file: 'pom.xml', content: updatedPom })
       }
 
       const appUpdates = {}
@@ -745,15 +800,7 @@ export async function saveStructuredConfig(project, payload = {}) {
           }
         }
       }
-      if (Object.keys(appUpdates).length) {
-        const { fullPath } = await resolveConfigFilePath(project.directory, 'application.properties', 'f9')
-        const current = await readTextOptional(fullPath)
-        const existingProps = parseProperties(current)
-        const changed = Object.entries(appUpdates).some(([k, v]) => (existingProps[k] ?? '') !== v)
-        if (changed) {
-          writes.push(mkdir(dirname(fullPath), { recursive: true }).then(() => writeFile(fullPath, updatePropertiesText(current, appUpdates), 'utf8')))
-        }
-      }
+      await queueProperties('application.properties', appUpdates)
     } else {
       const appUpdates = {}
       if ('port' in payload.application) {
@@ -783,11 +830,7 @@ export async function saveStructuredConfig(project, payload = {}) {
           appUpdates[propKey] = value
         }
       }
-      if (Object.keys(appUpdates).length) {
-        const { fullPath } = await resolveConfigFilePath(project.directory, 'application.properties', 'f10')
-        const current = await readTextOptional(fullPath)
-        writes.push(mkdir(dirname(fullPath), { recursive: true }).then(() => writeFile(fullPath, updatePropertiesText(current, appUpdates), 'utf8')))
-      }
+      await queueProperties('application.properties', appUpdates)
     }
   }
 
@@ -818,20 +861,14 @@ export async function saveStructuredConfig(project, payload = {}) {
         frameUpdates[propKey] = value
       }
     }
-    if (Object.keys(frameUpdates).length) {
-      const { fullPath } = await resolveConfigFilePath(project.directory, 'epointframe.properties', framework)
-      const current = await readTextOptional(fullPath)
-      writes.push(mkdir(dirname(fullPath), { recursive: true }).then(() => writeFile(fullPath, updatePropertiesText(current, frameUpdates), 'utf8')))
-    }
+    await queueProperties('epointframe.properties', frameUpdates)
   }
 
   if (framework === 'f10' && payload.gradle && typeof payload.gradle === 'object') {
     if ('includeBuilds' in payload.gradle) {
       const value = String(payload.gradle.includeBuilds).trim()
       validateSingleLine(value, 'includeBuilds')
-      const { fullPath } = await resolveConfigFilePath(project.directory, 'gradle.properties', 'f10')
-      const current = await readTextOptional(fullPath)
-      writes.push(mkdir(dirname(fullPath), { recursive: true }).then(() => writeFile(fullPath, updatePropertiesText(current, { includeBuilds: value }), 'utf8')))
+      await queueProperties('gradle.properties', { includeBuilds: value })
     }
     if ('defaultProfile' in payload.gradle && payload.gradle.defaultProfile !== '') {
       const nextProfile = String(payload.gradle.defaultProfile).trim()
@@ -842,17 +879,22 @@ export async function saveStructuredConfig(project, payload = {}) {
         const buildPath = join(project.directory, 'build.gradle.kts')
         const buildText = await readTextOptional(buildPath)
         const updatedBuild = updateBuildPackageProfile(buildText, nextProfile)
-        writes.push(writeFile(buildPath, updatedBuild, 'utf8'))
+        if (updatedBuild !== buildText) writes.push({ fullPath: buildPath, file: 'build.gradle.kts', content: updatedBuild })
       }
     }
   }
 
-  await Promise.all(writes)
+  await Promise.all(writes.map(async ({ fullPath, content }) => {
+    await mkdir(dirname(fullPath), { recursive: true })
+    await writeFile(fullPath, content, 'utf8')
+  }))
+  writtenFiles.push(...writes.map(item => item.file))
 
   const proxyTargetDir = payload.frontendDirectory || project.frontend?.directory
   if (payload.syncFrontendProxy === true && proxyTargetDir && /^\d+$/.test(effectivePort)) {
-    await syncViteBackendUrl(proxyTargetDir, 'http://localhost:' + effectivePort)
+    await syncViteBackendUrl(proxyTargetDir, 'http://localhost:' + effectivePort, writtenFiles, project.directory)
   }
+  return { writtenFiles }
 }
 
 export async function readConfigFile(project, fileId) {

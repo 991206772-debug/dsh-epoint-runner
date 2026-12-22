@@ -2,22 +2,11 @@ import { request } from 'node:http'
 import { setTimeout as delay } from 'node:timers/promises'
 import { aborted } from 'node:util'
 import { normalizeSkipJars } from './f9-speed.js'
+import { groupKey, normalizeProbe } from './settings.js'
+import { resolveLaunchOptions } from './launch-options.js'
 import { verifyF9Route } from './f9-routing.js'
 
-function normalizeProbe(value, port) {
-  if (value == null) return undefined
-  const { path, method, expect, proxyPort } = value
-  if (typeof path !== 'string' || path.length > 512 || !/^\/[a-zA-Z0-9_.~/-]*$/.test(path)
-    || path.includes('//') || path.split('/').some(part => part === '.' || part === '..')) {
-    throw new Error('就绪检查路径应以 / 开头，仅填写当前应用内的路径，不含域名或查询参数')
-  }
-  if (!['GET', 'POST'].includes(method)) throw new Error('就绪检查仅支持 GET 或 POST')
-  if (typeof expect !== 'string' || !expect.trim() || expect.length > 256) throw new Error('请填写 1 到 256 字的成功响应文本')
-  if (proxyPort != null && (!Number.isInteger(proxyPort) || proxyPort < 1 || proxyPort > 65535 || proxyPort === port)) {
-    throw new Error('代理端口须为与应用端口不同的 1 到 65535 之间的整数')
-  }
-  return { path, method, expect: expect.trim(), proxyPort }
-}
+export { normalizeProbe } from './settings.js'
 
 // 固定访问本机，无凭据。仅默认首页检查可跟随同端口、同应用的少量跳转。
 export async function checkF9Ready(project, probe, signal) {
@@ -68,22 +57,17 @@ export async function checkF9Ready(project, probe, signal) {
 const workspaceKey = project => String(project.workspaceRoot || project.workspaceId || project.groupPath || '')
   .toLowerCase().replaceAll('/', '\\').replace(/\\+$/, '')
 
-function dependencyOptions(source = {}) {
+function dependencyOptions(app, source = {}, { groups, appPrefsMap, defaultDebugPort }) {
   if (!source || typeof source !== 'object' || Array.isArray(source)) throw new Error('前置应用启动选项无效')
-  const result = { debugSuspend: false }
-  for (const key of ['profile', 'javaHome', 'mavenBin', 'mavenSettings', 'jrebelJar', 'jvmMemoryOptions']) {
-    if (typeof source[key] === 'string') result[key] = source[key]
-  }
-  for (const key of ['debug', 'autoDebugPort', 'syncModules', 'jrebel']) {
-    if (typeof source[key] === 'boolean') result[key] = source[key]
-  }
-  if (Number.isInteger(source.debugPort)) result.debugPort = source.debugPort
-  if (['reactor', 'parallel', 'legacy'].includes(source.moduleSyncMode)) result.moduleSyncMode = source.moduleSyncMode
-  return result
+  return resolveLaunchOptions({
+    project: app, action: 'start', request: { ...source, debugSuspend: false },
+    appPrefs: appPrefsMap?.[app.directory] ?? appPrefsMap?.[groupKey(app.directory)],
+    group: groups?.[groupKey(app.groupPath)], defaultDebugPort,
+  })
 }
 
 // 只信任当前工作区扫描出的应用，端口、上下文和归属都不使用请求传入的值。
-function buildGraph({ project, entries, projects, options, restart }) {
+function buildGraph({ project, entries, projects, options, restart, ...context }) {
   if (!Array.isArray(entries) || !entries.length || entries.length > projects.length) {
     throw new Error('启动依赖为空、重复或超出工作区范围')
   }
@@ -100,7 +84,7 @@ function buildGraph({ project, entries, projects, options, restart }) {
     const isTarget = app.directory === project.directory
     nodes.set(app.directory, {
       app, entry, restart: isTarget && restart,
-      options: isTarget ? { ...options } : dependencyOptions(entry.options),
+      options: isTarget ? { ...options } : dependencyOptions(app, entry.options, context),
     })
   }
   const visited = new Set()

@@ -8,15 +8,19 @@ import { parseProperties } from './config.js'
 async function localServices(project) {
   const dir = join(project.directory, 'src', 'main', 'resources')
   const result = []
-  for (const file of ['epointframe.properties', 'application.properties']) {
+  for (const file of ['epointframe.properties', 'application.properties', 'EpointSSOClient.properties']) {
     const props = parseProperties(await readFile(join(dir, file), 'utf8').catch(() => ''))
     for (const [key, value] of Object.entries(props)) {
-      if (file === 'epointframe.properties' ? key !== 'SOAAddress' : !/service$/i.test(key)) continue
+      if (file === 'epointframe.properties' && key !== 'SOAAddress') continue
+      if (file === 'application.properties' && !/service$/i.test(key)) continue
+      const sso = file === 'EpointSSOClient.properties'
+      if (sso && (!/(?:sso|server)/i.test(key) || /(?:client|local|callback|redirect|return|logout)/i.test(key)
+        || !/^http:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?=[:/?#]|$)/i.test(value))) continue
       if (!URL.canParse(value)) continue
       const url = new URL(value)
       if (!['localhost', '127.0.0.1', '[::1]'].includes(url.hostname) || url.protocol !== 'http:') continue
       if (url.username || url.password) continue
-      result.push({ key, path: url.pathname, port: Number(url.port || 80) })
+      result.push({ key: sso ? 'EpointSSOClient:' + key : key, path: url.pathname, port: Number(url.port || 80) })
     }
   }
   return result
@@ -80,13 +84,20 @@ function mismatch(service, app, config) {
   return port && port !== app.port ? '本机代理转到 ' + port + '，应用端口为 ' + app.port : ''
 }
 
-export async function attachF9StartupHints(projects, { config } = {}) {
+// 扫描时先保留有歧义的引用，等工作区分组确定后再匹配，不向面板返回地址。
+const ambiguousRefs = new WeakMap()
+
+export async function attachF9StartupHints(projects, { config, unresolvedOnly = false } = {}) {
   if (projects.length < 2) return
-  const refs = await Promise.all(projects.map(localServices))
+  const refs = unresolvedOnly ? projects.map(app => ambiguousRefs.get(app) || []) : await Promise.all(projects.map(localServices))
   for (const [i, consumer] of projects.entries()) {
-    const hints = new Map()
+    const hints = new Map(unresolvedOnly ? consumer.startupHints?.map(hint => [hint.directory, hint]) : [])
+    const ambiguous = []
     for (const ref of refs[i]) {
       const matches = projects.filter(app => refersTo(ref, app))
+      if (matches.length > 1 && new Set(matches.map(app => app.contextPath.replace(/\/$/, ''))).size === 1) {
+        ambiguous.push(ref)
+      }
       if (matches.length !== 1 || matches[0] === consumer) continue
       const app = matches[0]
       if (ref.port !== app.port) config ??= await localProxyConfig(consumer.directory)
@@ -95,6 +106,7 @@ export async function attachF9StartupHints(projects, { config } = {}) {
         directory: app.directory, reason: ref.key, ...(warning ? { warning } : {}),
       })
     }
+    if (!unresolvedOnly) ambiguousRefs.set(consumer, ambiguous)
     if (hints.size) consumer.startupHints = [...hints.values()]
   }
 }

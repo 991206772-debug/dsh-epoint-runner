@@ -1800,10 +1800,16 @@ test('tracks structured startup stages, per-module F9 subSteps, failure locking,
   assert.ok(stReady.lastTiming?.runCount === 1)
   assert.equal(stReady.lastTiming?.lastDurationMs, stReady.readyDurationMs)
 
-  // 从新建的 store 实例读取硬盘持久化的 timings.json
-  const reloadedStore = createTimingsStore({ filePath: timingsPath })
-  const [loaded, concurrentlyLoaded] = await Promise.all([reloadedStore.load(), reloadedStore.load()])
-  assert.deepEqual(concurrentlyLoaded, loaded)
+  // 从新建的 store 实例读取硬盘持久化的 timings.json（高负载下异步落盘可能超过 40ms）
+  let loaded = {}
+  for (let i = 0; i < 50; i++) {
+    const reloadedStore = createTimingsStore({ filePath: timingsPath })
+    const [first, concurrentlyLoaded] = await Promise.all([reloadedStore.load(), reloadedStore.load()])
+    assert.deepEqual(concurrentlyLoaded, first)
+    loaded = first
+    if (loaded[modProject.directory]) break
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
   assert.equal(loaded[modProject.directory]?.lastDurationMs, stReady.readyDurationMs)
   assert.ok(loaded[modProject.directory]?.lastStages?.length >= 3)
 

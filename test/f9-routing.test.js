@@ -40,6 +40,27 @@ test('F9 suggests the actual local service chain, ignoring callbacks, external U
   assert.deepEqual((await discover()).find(p => p.name === base.name).startupHints || [], [])
 })
 
+test('身份宝仅识别本机 HTTP 服务，排除客户端、回调、凭据和外部地址', async t => {
+  const { app, discover } = await suite(t)
+  const sso = await app('identity', 18101)
+  const server = await app('auth', 18102)
+  const ipv6 = await app('login', 18103)
+  await app('ignored', 18104)
+  await app('web', 18105, { EpointSSOClient: [
+    'ssoUrl=http://localhost:18101/identity/login?token=secret',
+    'authServer=http://127.0.0.1:18102/auth',
+    'SSOAddress=http://[::1]:18103/login',
+    ...['Client', 'local', 'callback', 'redirect', 'return', 'LOGOUT'].map(key => key + 'Server=http://localhost:18104/ignored'),
+    'baseUrl=http://localhost:18104/ignored', 'ssoBad=https://localhost:18104/ignored',
+    'ssoRemote=http://example.org:18104/ignored', 'ssoUser=http://user@localhost:18104/ignored',
+    'ssoPassword=http://:secret@localhost:18104/ignored', 'ssoMalformed=http:localhost:18104/ignored',
+  ].join('\n') })
+  const hints = (await discover()).find(p => p.name === 'web').startupHints
+  assert.deepEqual(hints.map(h => h.directory), [sso.directory, server.directory, ipv6.directory])
+  assert.match(hints[0].reason, /ssoUrl/)
+  assert.doesNotMatch(JSON.stringify(hints), /token|secret/)
+})
+
 test('F9 checks the local proxy for the selected context, and rechecks at launch even after a config change', async t => {
   const { verifyF9Route, attachF9StartupHints } = await import('../f9-routing.js')
   const { app } = await suite(t)

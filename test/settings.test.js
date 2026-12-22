@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import {
   createSettingsStore,
+  normalizeSettings,
   detectMachineEnvironment,
   extractJavaHomeFromLauncher,
   inspectEffectiveEnvironment,
@@ -14,6 +15,51 @@ import {
   scanShallowToolCandidates,
   validateSettingsBeforeSave,
 } from '../settings.js'
+
+test('项目组按 Windows 路径去重，分次保存及旧版全局保存都保留启动配置', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'group tools-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const filePath = join(root, 'settings.json')
+  const store = createSettingsStore({ filePath, env: { PATH: root } })
+  assert.deepEqual(normalizeSettings({}).groups, {})
+  const startup = {
+    edges: [{ from: ' "A" ', to: ' B ' }, { from: 'a/', to: 'b' }],
+    stages: [['A', '', 'a/'], ['B', 'A']], disabled: ['B', 'b', ''],
+    appOptions: { A: { probe: { path: '/ok', method: 'GET', expect: 'yes' }, skipJars: ['a.jar', 'a.jar'] } },
+  }
+  await store.saveGroup(' "C:/Work/Group/" ', { startup })
+  await mkdir(join(root, 'bin'))
+  await writeFile(join(root, 'bin/java.exe'), '')
+  await writeFile(join(root, 'release'), 'JAVA_VERSION="1.8.0_301"')
+  await writeFile(join(root, 'mvn.cmd'), '')
+  await store.saveGroup('C:\\Work\\Group', { f9: { javaHome: root, mavenBin: 'mvn.cmd', moduleSyncMode: 'parallel', jvmMemoryOptions: '-Xmx512m' } })
+  await store.save({ defaults: { debugPort: 6006 } })
+  const saved = await createSettingsStore({ filePath }).load()
+  const group = saved.groups['c:\\work\\group']
+  assert.deepEqual(group.startup.edges, [{ from: 'A', to: 'B' }])
+  assert.deepEqual(group.startup.stages, [['A'], ['B']])
+  assert.deepEqual(group.startup.disabled, ['B'])
+  assert.deepEqual(group.startup.appOptions.A.skipJars, ['a.jar'])
+  assert.equal(group.f9.moduleSyncMode, 'parallel')
+  assert.equal(group.f9.javaHome, root)
+  for (const f9 of [{ javaHome: join(root, 'missing') }, { mavenBin: root }, { jrebelJar: root },
+    { mavenSettings: root }, { moduleSyncMode: 'fast' }, { jvmMemoryOptions: '-javaagent:a' }]) {
+    await assert.rejects(store.saveGroup(root, { f9 }))
+  }
+  for (const entry of [{ probe: { path: '//host' } }, { skipJars: ['../a.jar'] }]) {
+    await assert.rejects(store.saveGroup(root, { startup: { appOptions: { A: entry } } }))
+  }
+})
+
+test('旧组配置默认无连线，拒绝无效端点、自环和间接循环', () => {
+  const normalize = edges => normalizeSettings({ groups: { g: { startup: { edges } } } }).groups.g.startup
+  assert.deepEqual(normalize().edges, [])
+  for (const edges of [null, {}, 'bad', [null], [[]], [{ from: 1, to: 'B' }], [{ from: 'A', to: ' "" ' }]]) {
+    assert.throws(() => normalize(edges), /启动连线配置无效/)
+  }
+  assert.throws(() => normalize([{ from: 'A/b', to: 'a\\B/' }]), /不能将应用连接到自身/)
+  assert.throws(() => normalize([{ from: 'A', to: 'B' }, { from: 'B', to: 'C' }, { from: 'C', to: 'a/' }]), /启动依赖存在循环/)
+})
 
 test('discovers tools and a matching JRebel agent from a relocated Windows installation', async t => {
   const root = await mkdtemp(join(tmpdir(), 'dsh-settings-portable-'))

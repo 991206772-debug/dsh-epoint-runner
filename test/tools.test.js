@@ -67,7 +67,7 @@ test('runner tools start in background and repeated prepare follows the existing
   const repeat = await tools.call('prepare', { profile: 'test' })
   assert.equal(repeat.action, 'waiting')
   assert.equal(first.runId, repeat.runId)
-  assert.deepEqual(tools.calls, [['start', 'test-app', { profile: 'test', syncModules: true }]])
+  assert.deepEqual(tools.calls, [['start', 'test-app', { profile: 'test', syncModules: true, debugSuspend: false }]])
   assert.equal((await tools.call('status')).status, 'starting')
   tools.finish({ status: 'running', active: true, startedAt: 'now' })
   await new Promise(resolve => setImmediate(resolve))
@@ -101,7 +101,7 @@ test('a running instance is restarted only with its project permission', async t
   const result = await allowed.call('prepare')
   assert.equal(result.action, 'restarted')
   assert.equal((await allowed.call('status')).status, 'starting')
-  assert.deepEqual(allowed.calls, [['restart', 'test-app', { syncModules: true }]])
+  assert.deepEqual(allowed.calls, [['restart', 'test-app', { syncModules: true, debugSuspend: false }]])
   allowed.finish({ status: 'running', active: true, startedAt: 'next' })
 
   const debugIdle = setup(t, { runtime: { ...runtime, debug: true }, allowRestart: true, isDebugging: false })

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -9,6 +9,7 @@ import {
   parseProperties,
   readConfigFile,
   readStructuredConfig,
+  replaceJdbcUrlHostPort,
   saveStructuredConfig,
   summarizeJdbcUrl,
   syncViteBackendUrl,
@@ -17,6 +18,55 @@ import {
   updatePropertiesText,
   writeConfigFile,
 } from '../config.js'
+
+test('仅替换 JDBC 地址，保留实例名、服务名、参数和相似主机', () => {
+  for (const url of [
+    'jdbc:mysql://db:1234/x?copy=db:1234', 'jdbc:oracle:thin:@//db:1234/svc',
+    'jdbc:oracle:thin:@db:1234:ORCL', 'jdbc:sqlserver://db:1234;databaseName=test',
+    'jdbc:dm://db:1234/db', 'jdbc:postgresql://db:1234/db?user=db',
+  ]) {
+    assert.equal(replaceJdbcUrlHostPort(url, 'DB:1234', 'new-db:2345'), url.replace('db:1234', 'new-db:2345'))
+    assert.equal(replaceJdbcUrlHostPort(url, 'db', 'new-db'), url.replace('db:1234', 'new-db:1234'))
+    for (const from of ['db:123', 'db:12345', 'd', 'other']) assert.equal(replaceJdbcUrlHostPort(url, from, 'new-db'), url)
+  }
+  for (const url of [
+    'jdbc:oracle:thin:@(DESCRIPTION=(ADDRESS=(HOST=db)(PORT=1234))(CONNECT_DATA=(SID=db)))',
+    'jdbc:sqlserver://;serverName=db;portNumber=1234;databaseName=db',
+    'jdbc:sqlserver://db\\instance:1234;databaseName=db',
+    'jdbc:mysql://address=(protocol=tcp)(host=db)(port=1234)/db',
+  ]) {
+    assert.equal(replaceJdbcUrlHostPort(url, 'db:1234', 'target:42'), url.replace(/\bdb\b/, 'target').replace('1234', '42'))
+  }
+  assert.equal(replaceJdbcUrlHostPort('jdbc:mysql://db/x', 'db', '[::1]:3307'), 'jdbc:mysql://[::1]:3307/x')
+  for (const invalid of ['', 'host\n', 'host:0', 'host:65536', 'host:bad', 'bad host', 'host/db', 'db?x']) {
+    assert.throws(() => replaceJdbcUrlHostPort('jdbc:mysql://db/x', 'db', invalid))
+  }
+})
+
+test('结构化保存跳过等值属性和缺失的空项，只返回实际写入文件', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'config-diff-'))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const project = { framework: 'f10', directory }
+  const res = 'src/main/resources/'
+  await mkdir(join(directory, res), { recursive: true })
+  const files = {
+    [res + 'jdbc.properties']: 'url : jdbc:mysql://db/x\r\nusername : root\r\n',
+    [res + 'application.properties']: 'server.port : 8080',
+    [res + 'epointframe.properties']: 'redisSetting : cache',
+    'gradle.properties': 'includeBuilds : yes',
+  }
+  for (const [name, content] of Object.entries(files)) {
+    await writeFile(join(directory, name), content)
+    await utimes(join(directory, name), 1, 1)
+  }
+  const payload = { jdbc: { url: 'jdbc:mysql://db/x', username: 'root', password: '' },
+    application: { port: 8080 }, frame: { redisSetting: 'cache' }, gradle: { includeBuilds: 'yes' } }
+  assert.deepEqual(await saveStructuredConfig(project, payload), { writtenFiles: [] })
+  for (const name of Object.keys(files)) assert.equal((await stat(join(directory, name))).mtimeMs, 1000)
+  payload.jdbc.url = 'jdbc:mysql://db/y'
+  assert.deepEqual(await saveStructuredConfig(project, payload), { writtenFiles: [res + 'jdbc.properties'] })
+  assert.equal(await readFile(join(directory, res, 'jdbc.properties'), 'utf8'), 'url=jdbc:mysql://db/y\r\nusername : root\r\n')
+})
 
 test('parseProperties and updatePropertiesText preserve comments, CRLF and ordering', () => {
   const original = [
@@ -134,12 +184,13 @@ test('readStructuredConfig and saveStructuredConfig preserve jarhotload settings
   t.after(() => rm(root, { recursive: true, force: true }))
   await mkdir(join(root, 'src', 'main', 'resources'), { recursive: true })
   await writeFile(join(root, 'src', 'main', 'resources', 'epointframe.properties'),
-    '# hotload\nhotload.dev.classfile.enabled=1\njarhotload.watch.enabled=0\n')
+    '# hotload\nhotload.dev.classfile.enabled=1\njarhotload.watch.enabled=0\nhotload.watch.path=old\n')
 
   const project = { directory: root, profiles: ['local-dev'], defaultProfile: 'local-dev' }
   const before = await readStructuredConfig(project)
   assert.equal(before.frame.hotloadDevClassfile, '1')
   assert.equal(before.frame.jarHotloadEnabled, '0')
+  assert.deepEqual(await saveStructuredConfig(project, before), { writtenFiles: [] })
 
   await saveStructuredConfig(project, {
     frame: { jarHotloadEnabled: '1', jarHotloadWatchPath: 'D:\\hotload\\jars' },

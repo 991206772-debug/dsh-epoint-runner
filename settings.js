@@ -4,11 +4,13 @@ import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, win32 } from 'node:path'
 import { promisify } from 'node:util'
 import { findJrebelDll, javaArchitecture } from './jrebel.js'
+import { DEFAULT_DEBUG_PORT, validateJvmMemoryOptions } from './maven-env.js'
+import { normalizeSkipJars } from './f9-speed.js'
 
 const execFileAsync = promisify(execFile)
 
 export const DEFAULT_SETTINGS_FILE = join(homedir(), '.dsh-f10-runner', 'settings.json')
-export const DEFAULT_DEBUG_PORT = 5005
+export { DEFAULT_DEBUG_PORT } from './maven-env.js'
 
 const MACHINE_DETECT_TTL_MS = 30_000
 const JAVA_PROBE_TTL_MS = 60_000
@@ -20,6 +22,7 @@ let registryDetectCache = { scannedAt: 0, dirs: [] }
 
 export function createEmptySettings() {
   return {
+    groups: {},
     f10: {
       gradleLauncher: '',
       javaHome: '',
@@ -50,6 +53,113 @@ function cleanPathInput(value) {
   return trimmed
 }
 
+export function groupKey(value) {
+  return cleanPathInput(value).replaceAll('/', '\\').replace(/\\+$/, '').toLowerCase()
+}
+
+export function normalizeProbe(value, port) {
+  if (value == null) return undefined
+  const { path, method, expect, proxyPort } = value
+  if (typeof path !== 'string' || path.length > 512 || !/^\/[a-zA-Z0-9_.~/-]*$/.test(path)
+    || path.includes('//') || path.split('/').some(part => part === '.' || part === '..')) {
+    throw new Error('就绪检查路径应以 / 开头，仅填写当前应用内的路径，不含域名或查询参数')
+  }
+  if (!['GET', 'POST'].includes(method)) throw new Error('就绪检查仅支持 GET 或 POST')
+  if (typeof expect !== 'string' || !expect.trim() || expect.length > 256) throw new Error('请填写 1 到 256 字的成功响应文本')
+  if (proxyPort != null && (!Number.isInteger(proxyPort) || proxyPort < 1 || proxyPort > 65535 || proxyPort === port)) {
+    throw new Error('代理端口须为与应用端口不同的 1 到 65535 之间的整数')
+  }
+  return { path, method, expect: expect.trim(), proxyPort }
+}
+
+export function normalizeStartupEdges(edges = []) {
+  if (!Array.isArray(edges)) throw new Error('启动连线配置无效')
+  const result = []
+  const outgoing = new Map()
+  for (const edge of edges) {
+    if (!edge || typeof edge !== 'object' || Array.isArray(edge)) throw new Error('启动连线配置无效')
+    const from = cleanPathInput(edge.from)
+    const to = cleanPathInput(edge.to)
+    const source = groupKey(from)
+    const target = groupKey(to)
+    if (!source || !target) throw new Error('启动连线配置无效')
+    if (source === target) throw new Error('不能将应用连接到自身')
+    if (!outgoing.has(source)) outgoing.set(source, new Set())
+    const targets = outgoing.get(source)
+    if (targets.has(target)) continue
+    targets.add(target)
+    result.push({ from, to })
+  }
+  const visiting = new Set()
+  const visited = new Set()
+  function visit(key) {
+    if (visiting.has(key)) throw new Error('启动依赖存在循环')
+    if (visited.has(key)) return
+    visiting.add(key)
+    for (const target of outgoing.get(key) || []) visit(target)
+    visiting.delete(key)
+    visited.add(key)
+  }
+  for (const key of outgoing.keys()) visit(key)
+  return result
+}
+
+function normalizeGroup({ f9 = {}, startup = {} } = {}) {
+  const moduleSyncMode = f9.moduleSyncMode ?? ''
+  if (!['', 'reactor', 'parallel', 'legacy'].includes(moduleSyncMode)) throw new Error('模块同步模式无效')
+  const jvmMemoryOptions = f9.jvmMemoryOptions ?? ''
+  if (typeof jvmMemoryOptions !== 'string') throw new Error('JVM 内存参数必须是字符串')
+  function directories(items, seen = new Set()) {
+    if (!Array.isArray(items)) throw new Error('启动应用目录列表无效')
+    return items.map(cleanPathInput).filter(dir => {
+      const key = groupKey(dir)
+      if (!key || seen.has(key)) return false
+      seen.add(key)
+      return true
+    })
+  }
+  const seen = new Set()
+  const stages = (startup.stages ?? []).map(stage => directories(stage, seen)).filter(stage => stage.length)
+  const appOptions = {}
+  for (const [dir, entry] of Object.entries(startup.appOptions || {})) {
+    const path = cleanPathInput(dir)
+    if (!path) continue
+    const options = {}
+    if (entry.probe != null) options.probe = normalizeProbe(entry.probe)
+    if (entry.skipJars !== undefined) options.skipJars = normalizeSkipJars(entry.skipJars)
+    Object.defineProperty(appOptions, path, { value: options, enumerable: true, configurable: true })
+  }
+  return {
+    f9: {
+      javaHome: cleanPathInput(f9.javaHome),
+      mavenBin: cleanPathInput(f9.mavenBin),
+      mavenSettings: cleanPathInput(f9.mavenSettings),
+      jrebelJar: cleanPathInput(f9.jrebelJar),
+      moduleSyncMode, jvmMemoryOptions,
+    },
+    startup: { edges: normalizeStartupEdges(startup.edges), stages, disabled: directories(startup.disabled ?? []), appOptions },
+  }
+}
+
+export async function validateGroup({ f9 }, env, { runVersionProbe = true } = {}) {
+  if (f9.javaHome) {
+    const java = await inspectJavaHome(f9.javaHome, { runVersionProbe })
+    if (!java.valid || java.major !== 8 || !await isFile(join(f9.javaHome, 'bin/java.exe'))) throw new Error('项目组请指定有效的 JDK 8 目录')
+  }
+  if (f9.mavenBin) {
+    const command = await resolveCommandCandidate(f9.mavenBin, env)
+      || await findExecutableInPath(['.cmd', '.bat', '.exe'].map(ext => f9.mavenBin + ext), [], env)
+    if (!await isFile(command)) throw new Error('找不到项目组 Maven 命令：' + f9.mavenBin)
+    f9.mavenBin = command
+  }
+  for (const [file, label] of [[f9.mavenSettings, 'Maven settings.xml'], [f9.jrebelJar, 'JRebel Agent']]) {
+    if (file && !await isFile(file)) throw new Error('找不到项目组 ' + label + ' 文件：' + file)
+  }
+  if (f9.jvmMemoryOptions) {
+    validateJvmMemoryOptions(f9.jvmMemoryOptions, f9.javaHome)
+  }
+}
+
 function parseDebugPort(value, fallback = DEFAULT_DEBUG_PORT) {
   if (value === '' || value === null || value === undefined) return fallback
   const num = Number(value)
@@ -66,8 +176,11 @@ export function normalizeSettings(raw) {
   const f9 = src.f9 && typeof src.f9 === 'object' ? src.f9 : {}
   const frontend = src.frontend && typeof src.frontend === 'object' ? src.frontend : {}
   const defaults = src.defaults && typeof src.defaults === 'object' ? src.defaults : {}
+  const groups = Object.fromEntries(Object.entries(src.groups || {}).map(([dir, group]) =>
+    [groupKey(dir), normalizeGroup(group)]).filter(([key]) => key))
 
   return {
+    groups,
     f10: {
       gradleLauncher: cleanPathInput(f10.gradleLauncher),
       javaHome: cleanPathInput(f10.javaHome),
@@ -974,6 +1087,13 @@ export async function validateSettingsBeforeSave(nextSettings, { env = process.e
 
 export function createSettingsStore({ filePath = DEFAULT_SETTINGS_FILE, env = process.env } = {}) {
   let cache = null
+  let writes = Promise.resolve()
+
+  function enqueue(operation) {
+    const result = writes.then(operation)
+    writes = result.catch(() => {})
+    return result
+  }
 
   async function load() {
     if (cache) return cache
@@ -986,14 +1106,33 @@ export function createSettingsStore({ filePath = DEFAULT_SETTINGS_FILE, env = pr
     return cache
   }
 
+  async function persist(normalized) {
+    await mkdir(dirname(filePath), { recursive: true })
+    await writeFile(filePath, JSON.stringify(normalized, null, 2), 'utf8')
+    cache = normalized
+    return normalized
+  }
+
   async function save(nextSettings, { validate = true } = {}) {
     const normalized = validate
       ? await validateSettingsBeforeSave(nextSettings, { env })
       : normalizeSettings(nextSettings)
-    cache = normalized
-    await mkdir(dirname(filePath), { recursive: true })
-    await writeFile(filePath, JSON.stringify(normalized, null, 2), 'utf8')
-    return normalized
+    if (nextSettings?.groups === undefined) normalized.groups = (await load()).groups
+    else if (validate) await Promise.all(Object.values(normalized.groups).map(group => validateGroup(group, env)))
+    return persist(normalized)
+  }
+
+  async function saveGroup(folderPath, patch, { validate = true } = {}) {
+    const key = groupKey(folderPath)
+    if (!key) throw new Error('请提供项目组文件夹路径')
+    const settings = await load()
+    const current = settings.groups[key]
+    const group = normalizeGroup({
+      f9: { ...current?.f9, ...patch.f9 },
+      startup: { ...current?.startup, ...patch.startup },
+    })
+    if (validate) await validateGroup(group, env)
+    return persist({ ...settings, groups: { ...settings.groups, [key]: group } })
   }
 
   async function inspect({ forceRefresh = false } = {}) {
@@ -1010,7 +1149,20 @@ export function createSettingsStore({ filePath = DEFAULT_SETTINGS_FILE, env = pr
   return {
     filePath,
     load,
-    save,
+    save: (...args) => enqueue(() => save(...args)),
+    saveGroup: (...args) => enqueue(() => saveGroup(...args)),
+    fillF9Defaults: fields => enqueue(async () => {
+      const current = await load()
+      const f9 = { ...current.f9 }
+      let changed = false
+      for (const key of Object.keys(f9)) {
+        if (f9[key] || !fields[key]) continue
+        f9[key] = fields[key]
+        changed = true
+      }
+      if (changed) await persist({ ...current, f9 })
+      return changed
+    }),
     inspect,
     clearCache,
   }

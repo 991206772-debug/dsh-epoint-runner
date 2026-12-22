@@ -7,7 +7,7 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { apply } from '../index.js'
 
-async function setup(t, extraWorkspaces = []) {
+async function setup(t, extraWorkspaces = [], options = {}) {
   const project = await mkdtemp(join(tmpdir(), 'dsh-f10-api-'))
   t.after(() => rm(project, { recursive: true, force: true }))
   await mkdir(join(project, 'src', 'main', 'resources'), { recursive: true })
@@ -32,7 +32,7 @@ async function setup(t, extraWorkspaces = []) {
     sessions: { get: id => id === 'session-id' ? { header: { cwd: project } } : undefined },
     workspaceRegistry: { list: () => allWorkspaces, get: id => allWorkspaces.find(w => w.id === id) },
     subprocess: { spawnTerminal() { assert.fail('This request must not spawn a process') } },
-  }, { storePath: join(project, 'folders.json') })
+  }, { storePath: join(project, 'folders.json'), ...options })
   const dispatch = (path, method) => request => {
     const entry = routes.get(path)
     if (!entry || !entry.methods.has(method)) return Promise.resolve(new Response('not found', { status: 404 }))
@@ -99,6 +99,76 @@ test('standalone sidebar can select a registered workspace without a chat sessio
   assert.equal(selectedBody.runtime.status, 'idle')
 })
 
+test('compact state refreshes the full scoped catalog after settings, preferences, config and visibility edits', async t => {
+  const { project, dispatch } = await setup(t, [], { env: {} })
+  const workspace = 'workspace-id'
+  const state = async params => {
+    const request = new Request('http://localhost/?' + new URLSearchParams({ workspace, ...params }))
+    const res = await dispatch('/api/f10-runner/state', 'GET')(request)
+    assert.equal(res.status, 200)
+    return res.json()
+  }
+  const full = await state()
+  assert.match(full.catalogVersion, /^[0-9a-f]{32}$/)
+  for (const key of ['workspaces', 'folders', 'hiddenFolders', 'hiddenApps', 'projects', 'selected', 'runtime',
+    'debugSummary', 'frontendRuntime', 'activeRuns', 'systemMetrics', 'envSummary', 'groupSettings', 'appPrefs', 'configFilesMap']) {
+    assert.ok(Object.hasOwn(full, key), key)
+  }
+  assert.equal((await state({ catalogVersion: full.catalogVersion })).projects[0].directory, project)
+  const first = await state({ mode: 'compact' })
+  assert.equal(first.compact, false)
+  assert.equal(first.catalogVersion, full.catalogVersion)
+  assert.deepEqual(first.projects, full.projects)
+  const poll = { mode: 'compact', catalogVersion: first.catalogVersion }
+  assert.equal((await state(poll)).compact, true)
+  assert.equal((await state({ ...poll, session: 'session-id' })).compact, false)
+  async function edit(path, body) {
+    const res = await dispatch('/api/f10-runner/' + path, 'POST')(new Request('http://localhost/', {
+      method: 'POST', headers: { 'X-F10-Action': '1' }, body: JSON.stringify({ workspace, ...body }),
+    }))
+    assert.equal(res.status, 200, await res.text())
+    const next = await state(poll)
+    assert.equal(next.compact, false, path)
+    assert.notEqual(next.catalogVersion, poll.catalogVersion, path)
+    assert.ok(next.configFilesMap && next.projects && next.folders)
+    poll.catalogVersion = next.catalogVersion
+    assert.equal((await state(poll)).compact, true, path)
+    return next
+  }
+  assert.equal((await edit('settings', { defaults: { debugPort: 5123 } })).envSummary.defaultDebugPort, 5123)
+  const group = await edit('group-settings', { folderPath: project, startup: { stages: [[project]] } })
+  assert.deepEqual(Object.values(group.groupSettings)[0].startup.stages, [[project]])
+  const prefs = await edit('app-prefs', { directory: project, patch: { debugEnabled: false }, expectedRevision: 0 })
+  assert.equal(prefs.appPrefs[project].debugEnabled, false)
+  assert.equal((await edit('config', { project, application: { port: '8499' } })).projects[0].port, 8499)
+  const configured = await edit('config', { project, mode: 'raw', file: 'rabbitmq.properties', content: 'queue=orders' })
+  assert.doesNotMatch(JSON.stringify(configured), /queue=orders/)
+  const beforeHide = poll.catalogVersion
+  const hidden = await edit('folders', { action: 'remove-app', path: project })
+  assert.equal(hidden.hiddenApps[0].path, project)
+  assert.equal(hidden.selected, null)
+  assert.deepEqual(hidden.appPrefs, {})
+  const restored = await edit('folders', { action: 'restore-app', path: project })
+  assert.equal(restored.projects[0].directory, project)
+  assert.equal(restored.catalogVersion, beforeHide)
+  assert.equal((await edit('folders', { action: 'remove', path: project })).hiddenFolders[0].path, project)
+  assert.equal((await edit('folders', { action: 'restore', path: project })).selected, project)
+})
+
+test('a local application.properties edit invalidates a warm compact snapshot on the next poll', async t => {
+  const { project, dispatch } = await setup(t, [], { env: {} })
+  const state = async version => (await dispatch('/api/f10-runner/state', 'GET')(
+    new Request('http://localhost/?workspace=workspace-id&mode=compact&catalogVersion=' + version))).json()
+  const snapshot = await state('')
+  assert.equal((await state(snapshot.catalogVersion)).compact, true)
+  await writeFile(join(project, 'src/main/resources/application.properties'), 'server.port=8319\n')
+  const changed = await state(snapshot.catalogVersion)
+  assert.equal(changed.compact, false)
+  assert.equal(changed.projects[0].port, 8319)
+  assert.notEqual(changed.catalogVersion, snapshot.catalogVersion)
+  assert.equal((await state(changed.catalogVersion)).compact, true)
+})
+
 test('session lookup stays scoped and action rejects a missing user-action header', async t => {
   const { dispatch } = await setup(t)
   const state = dispatch('/api/f10-runner/state', 'GET')
@@ -109,6 +179,62 @@ test('session lookup stays scoped and action rejects a missing user-action heade
   const action = dispatch('/api/f10-runner/action', 'POST')
   const blocked = await action(new Request('http://localhost/api/f10-runner/action', { method: 'POST' }))
   assert.equal(blocked.status, 403)
+})
+
+test('应用偏好接口校验范围、版本及迁移，状态与导入响应均按工作区过滤', async t => {
+  const other = await mkdtemp(join(tmpdir(), 'runner other-'))
+  t.after(() => rm(other, { recursive: true, force: true }))
+  await writeFile(join(other, 'pom.xml'), '<project><artifactId>epoint-web</artifactId><packaging>war</packaging>'
+    + '<properties><maven.tomcat.port>8090</maven.tomcat.port></properties>'
+    + '<build><plugins><plugin><artifactId>tomcat7-maven-plugin</artifactId></plugin></plugins></build></project>')
+  const filePath = join(other, 'isolated', 'app-prefs.json')
+  const { project, dispatch } = await setup(t, [{ id: 'other', path: other, title: 'other' }], { env: {}, appPrefsPath: filePath })
+  const post = (body, suffix = '', auth = true) => {
+    const path = '/api/f10-runner/app-prefs' + suffix
+    return dispatch(path, 'POST')(new Request('http://localhost' + path, {
+      method: 'POST', headers: auth ? { 'X-F10-Action': '1' } : {}, body: JSON.stringify({ workspace: 'workspace-id', ...body }),
+    }))
+  }
+  const state = async workspace => (await dispatch('/api/f10-runner/state', 'GET')(
+    new Request('http://localhost/api/f10-runner/state?workspace=' + workspace))).json()
+  for (const route of ['', '/import']) assert.equal((await post({}, route, false)).status, 403)
+  assert.equal((await post({ directory: other, patch: { debugEnabled: true } })).status, 404)
+  for (const patch of [{ debugPort: 0 }, { startupProfile: 'unknown' }, { profile: 'unknown' }, { jrebel: true }, { customVisitPath: 'javascript:alert(1)' }]) {
+    assert.equal((await post({ directory: project, patch })).status, 400)
+  }
+  for (const patch of [{ moduleSyncMode: 'bad' }, { jvmMemoryOptions: '-Dunsafe' }, { mavenBin: 'missing\nfile' }]) {
+    const res = await post({ workspace: 'other', directory: other, patch })
+    assert.equal(res.status, 400, await res.text())
+  }
+  const save = { workspace: 'other', directory: other, patch: { syncModules: false, jvmMemoryOptions: '' }, expectedRevision: 0 }
+  const saved = await post(save)
+  const record = await saved.json()
+  assert.equal(saved.status, 200, record.error)
+  assert.equal(record.revision, 1)
+  assert.equal((await post(save)).status, 409)
+  assert.deepEqual((await state('workspace-id')).appPrefs, {})
+  assert.deepEqual((await state('other')).appPrefs, { [other]: record.prefs })
+  const mavenBin = join(project, 'mvn.cmd')
+  const mavenSettings = join(project, 'settings.xml')
+  await writeFile(mavenBin, '')
+  await writeFile(mavenSettings, '')
+  const payload = { projectPrefs: { [project]: { debugEnabled: false, customVisitPath: 'home', debugPort: 70000 },
+    [other]: { syncModules: true }, unseen: { debugEnabled: true } }, f9Defaults: { mavenBin, javaHome: join(project, 'missing') } }
+  const result = await (await post(payload, '/import')).json()
+  assert.deepEqual(result.imported, [project])
+  assert.deepEqual(result.skipped, [other, 'unseen'])
+  assert.deepEqual(result.errors.map(e => e.field), ['debugPort', 'javaHome'])
+  assert.deepEqual(Object.keys(result.appPrefs), [project])
+  assert.equal(result.appPrefs[project].customVisitPath, '/home')
+  assert.equal(result.appPrefs[project].debugEnabled, false)
+  payload.f9Defaults = { mavenBin: mavenSettings, mavenSettings }
+  assert.deepEqual((await (await post(payload, '/import')).json()).imported, [])
+  const settings = JSON.parse(await readFile(join(project, 'settings.json')))
+  assert.equal(settings.f9.mavenBin, mavenBin)
+  assert.equal(settings.f9.mavenSettings, mavenSettings)
+  assert.equal(settings.f9.javaHome, '')
+  assert.equal(Object.keys(JSON.parse(await readFile(filePath)).apps).length, 2)
+  assert.equal((await state('other')).appPrefs[other].syncModules, false)
 })
 
 test('config GET/POST, check-db and clear-logs work within workspace scope', async t => {
@@ -139,6 +265,7 @@ test('config GET/POST, check-db and clear-logs work within workspace scope', asy
   assert.equal(saveRes.status, 200)
   const savedBody = await saveRes.json()
   assert.equal(savedBody.project.port, 8388)
+  assert.deepEqual(savedBody.writtenFiles, ['src/main/resources/jdbc.properties', 'src/main/resources/application.properties'])
   const jdbcFile = await readFile(join(project, 'src', 'main', 'resources', 'jdbc.properties'), 'utf8')
   assert.match(jdbcFile, /url=jdbc:mysql:\/\/127\.0\.0\.1:3306\/f10_new/)
 
@@ -310,7 +437,16 @@ test('discovers F9 via API, updates pom.xml, and accepts authorized one-time dep
   await mkdir(join(javaHome, 'bin'), { recursive: true })
   await mkdir(join(ws, 'test Maven', 'bin'), { recursive: true })
   await writeFile(join(javaHome, 'bin', 'java.exe'), '')
+  await writeFile(join(javaHome, 'release'), 'JAVA_VERSION="1.8.0_402"')
   await writeFile(mavenBin, '')
+  const groupSave = await call('/api/f10-runner/group-settings', 'POST', {
+    headers: { 'X-F10-Action': '1' },
+    body: JSON.stringify({
+      folderPath: stateBody.projects[0].groupPath,
+      f9: { javaHome, mavenBin, jvmMemoryOptions: '-Xmx768m' },
+    }),
+  })
+  assert.equal(groupSave.status, 200)
   const start = await call('/api/f10-runner/action', 'POST', {
     headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
     body: JSON.stringify({
@@ -326,10 +462,11 @@ test('discovers F9 via API, updates pom.xml, and accepts authorized one-time dep
   for (const updateSnapshots of [true, undefined, 'true']) {
     const sync = await call('/api/f10-runner/action', 'POST', {
       headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
-      body: JSON.stringify({ action: 'sync-modules', workspace: 'f9-ws', project: projectPath, javaHome, mavenBin, updateSnapshots }),
+      body: JSON.stringify({ action: 'sync-modules', workspace: 'f9-ws', project: projectPath, updateSnapshots }),
     })
     assert.equal(sync.status, 200)
     assert.equal((await sync.json()).updateSnapshotsApplied, updateSnapshots === true ? true : undefined)
+    assert.equal(mavenEnvs.at(-1).JAVA_HOME, javaHome)
   }
   assert.deepEqual(commands.map(argv => argv.includes('-U')), [true, false, false])
 
@@ -416,6 +553,20 @@ test('discovers F9 via API, updates pom.xml, and accepts authorized one-time dep
   assert.equal(memoryStart.status, 200)
   assert.ok(commands.at(-1).includes('tomcat7:run'))
   assert.ok(mavenEnvs.at(-1).MAVEN_OPTS.includes(jvmMemoryOptions))
+  const queued = await call('/api/f10-runner/action', 'POST', {
+    headers: { 'X-F10-Action': '1' },
+    body: JSON.stringify({
+      action: 'start-folder', folderPath: stateBody.projects[0].groupPath, workspace: 'f9-ws',
+      stages: [[{ directory: projectPath, options: { syncModules: false } }]],
+    }),
+  })
+  assert.equal(queued.status, 200)
+  assert.equal((await queued.json()).appCount, 1)
+  for (let i = 0; i < 100 && !mavenEnvs.at(-1).MAVEN_OPTS.includes('-Xmx768m'); i++) {
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
+  assert.ok(mavenEnvs.at(-1).MAVEN_OPTS.includes('-Xmx768m'))
+  assert.equal(mavenEnvs.at(-1).JAVA_HOME, javaHome)
 })
 
 test('folders API add/remove/restore, stop-folder, and frontend config work cleanly', async t => {
@@ -517,6 +668,96 @@ test('folders API add/remove/restore, stop-folder, and frontend config work clea
   assert.equal(stopRes.stoppedCount, 0)
 })
 
+test('组设置、配置摘要、批量换库、打开目录和整组启动均按接口限定范围', async t => {
+  const opened = []
+  const { project, dispatch } = await setup(t, [], { openDirFn: path => opened.push(path) })
+  const post = (path, body, authorized = true) => dispatch('/api/f10-runner/' + path, 'POST')(new Request('http://localhost/', {
+    method: 'POST', headers: authorized ? { 'X-F10-Action': '1' } : {},
+    body: JSON.stringify({ workspace: 'workspace-id', folderPath: project, ...body }),
+  }))
+  const get = async path => (await dispatch('/api/f10-runner/' + path, 'GET')(new Request(
+    'http://localhost/?workspace=workspace-id&folderPath=' + encodeURIComponent(project)))).json()
+  for (const route of ['open-dir', 'group-settings', 'group-config', 'action']) {
+    assert.equal((await post(route, {}, false)).status, 403)
+  }
+  assert.equal((await post('open-dir', { path: join(project, 'src') })).status, 400)
+  assert.equal((await post('open-dir', { path: project })).status, 200)
+  assert.deepEqual(opened, [project])
+  assert.equal((await post('group-settings', { f9: { jvmMemoryOptions: '-Dinvalid' } })).status, 400)
+  const group = await (await post('group-settings', { startup: { stages: [[project]] } })).json()
+  assert.equal(group.groupKey, project.toLowerCase())
+  assert.deepEqual(group.groupSettings, group.settings.groups[group.groupKey])
+  assert.ok(group.resolved.f9)
+  await post('settings', { defaults: { debugPort: 5511 } })
+  assert.deepEqual((await get('state')).groupSettings[group.groupKey].startup.stages, [[project]])
+  const summary = await get('group-config')
+  assert.equal(summary.apps[0].jdbcSummary.host, '127.0.0.1')
+  assert.doesNotMatch(JSON.stringify(summary), /secret-val/)
+  const change = { mode: 'replace-db-host', fromHostPort: '127.0.0.1', toHostPort: 'db:3307' }
+  assert.equal((await post('group-config', { ...change, toHostPort: 'db\nx' })).status, 400)
+  assert.equal((await post('group-config', { ...change, directories: ['other'] })).status, 400)
+  const changed = await (await post('group-config', change)).json()
+  assert.equal(changed.updated[0].newUrl, 'jdbc:mysql://db:3307/f10')
+  assert.equal(changed.apps[0].jdbcUrl, changed.updated[0].newUrl)
+  assert.deepEqual((await (await post('group-config', change)).json()).updated, [])
+  const app = { mode: 'update-app', project, port: 8415, redisSetting: 'cache' }
+  const updated = await (await post('group-config', app)).json()
+  assert.equal(updated.apps[0].port, 8415)
+  assert.equal(updated.apps[0].redisSetting, 'cache')
+  assert.equal(updated.writtenFiles.length, 2)
+  assert.deepEqual((await (await post('group-config', app)).json()).writtenFiles, [])
+  assert.equal((await post('action', { action: 'start-folder', stages: [[{ directory: 'other' }]] })).status, 400)
+  const server = createServer()
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(() => server.close())
+  await post('group-config', { ...app, port: server.address().port })
+  const blocked = await post('action', { action: 'restart-folder' })
+  assert.equal(blocked.status, 400)
+  assert.match((await blocked.json()).error, new RegExp(String(server.address().port)))
+})
+
+test('容器工作区只补充组内唯一的 F9 依赖，保留已有提示，启动和重启均校验请求连线', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'f9-groups-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const { dispatch } = await setup(t, [{ id: 'groups', path: root, title: 'groups' }])
+  async function app(group, name, context, port) {
+    const dir = join(root, group, name)
+    const resources = join(dir, 'src/main/resources')
+    await mkdir(resources, { recursive: true })
+    await writeFile(join(dir, 'pom.xml'), '<project><groupId>com.epoint</groupId><artifactId>' + name +
+      '</artifactId><packaging>war</packaging><properties><maven.tomcat.port>' + port +
+      '</maven.tomcat.port><maven.tomcat.path>/' + context + '</maven.tomcat.path></properties>' +
+      '<build><plugins><plugin><artifactId>tomcat7-maven-plugin</artifactId></plugin></plugins></build></project>')
+    if (context === 'web') {
+      await writeFile(join(resources, 'EpointSSOClient.properties'), 'serverUrl=http://localhost:18101/auth')
+      await writeFile(join(resources, 'application.properties'), 'catalogService=http://localhost:18102/catalog\nnestedService=http://localhost:18106/parent/child')
+    }
+    return dir
+  }
+  const web = await app('one', 'web1', 'web', 18100)
+  const auth = await app('one', 'auth1', 'auth', 18101)
+  const catalog = await app('one', 'catalog', 'catalog', 18102)
+  const other = await app('two', 'web2', 'web', 18103)
+  await app('two', 'auth2', 'auth', 18104)
+  await app('two', 'duplicate', 'auth', 18105)
+  await app('one', 'parent', 'parent', 18106)
+  await app('two', 'child', 'parent/child', 18107)
+  const state = dispatch('/api/f10-runner/state', 'GET')
+  const { projects } = await (await state(new Request('http://localhost/?workspace=groups'))).json()
+  const hints = dir => projects.find(p => p.directory === dir).startupHints || []
+  assert.deepEqual(hints(web).map(h => h.directory).sort(), [auth, catalog].sort())
+  assert.deepEqual(hints(other).map(h => h.directory), [catalog])
+  for (const action of ['start-folder', 'restart-folder']) {
+    const response = await dispatch('/api/f10-runner/action', 'POST')(new Request('http://localhost/', {
+      method: 'POST', headers: { 'X-F10-Action': '1' },
+      body: JSON.stringify({ workspace: 'groups', folderPath: join(root, 'one'), action,
+        edges: [{ from: web, to: auth }, { from: auth, to: web }] }),
+    }))
+    assert.equal(response.status, 400)
+    assert.match((await response.json()).error, /启动依赖存在循环/)
+  }
+})
+
 test('F9 action validates startup dependencies in the selected workspace before launching', async t => {
   const root = await mkdtemp(join(tmpdir(), 'f9-chain-'))
   t.after(() => rm(root, { recursive: true, force: true }))
@@ -615,6 +856,11 @@ test('remove-app hides individual apps, drops empty folders, and restore-app/all
   assert.equal(st1.folders.length, 1)
   assert.equal(st1.folders[0].appDirs.length, 2)
   assert.equal(st1.hiddenApps.length, 0)
+  const prefs = await call('/api/f10-runner/app-prefs', 'POST', {
+    headers: { 'X-F10-Action': '1' },
+    body: JSON.stringify({ directory: appB, patch: { jrebel: false } }),
+  })
+  assert.equal(prefs.status, 200)
 
   // 移出 app-b
   const rmB = await call('/api/f10-runner/folders', 'POST', {
@@ -627,6 +873,7 @@ test('remove-app hides individual apps, drops empty folders, and restore-app/all
   assert.deepEqual(st2.folders[0].appDirs, [appA])
   assert.equal(st2.hiddenApps.length, 1)
   assert.equal(st2.hiddenApps[0].name, 'app-b')
+  assert.deepEqual(st2.appPrefs, {})
 
   // 再移出最后一个 app-a 后不再保留空壳文件夹
   const rmA = await call('/api/f10-runner/folders', 'POST', {
@@ -660,6 +907,7 @@ test('remove-app hides individual apps, drops empty folders, and restore-app/all
   assert.equal(st5.folders.length, 1)
   assert.equal(st5.folders[0].appDirs.length, 2)
   assert.equal(st5.hiddenApps.length, 0)
+  assert.equal(st5.appPrefs[appB].jrebel, false)
 })
 
 test('debugger HTTP endpoints list/read java sources, manage preset breakpoints, and guard action header', async t => {

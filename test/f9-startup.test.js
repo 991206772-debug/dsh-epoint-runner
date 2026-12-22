@@ -76,6 +76,25 @@ test('同一层并行、菱形依赖只启动一次，探测通过后才启动�
   assert.deepEqual(stops, [])
 })
 
+test('F9 前置节点解析自己的应用偏好和项目组，保持显式选项且不等待调试器', async t => {
+  const { runner, projects, entries, ready, calls, base, soa } = suite(t)
+  soa.groupPath = 'shared'
+  entries[0].options = { syncModules: true, debugSuspend: true }
+  ready.add('soa')
+  ready.add('base')
+  await runner.startPlan({ project: base, projects, entries: entries.slice(0, 2), options: { profile: 'dev' },
+    appPrefsMap: { [soa.directory]: { startupProfile: 'dev', syncModules: false, jrebel: false, javaHome: 'app' } },
+    groups: { shared: { f9: { javaHome: 'group', moduleSyncMode: 'parallel' } } } })
+  await until(() => calls.length === 2)
+  const { opts } = calls[0]
+  assert.equal(opts.profile, 'dev')
+  assert.equal(opts.syncModules, true)
+  assert.equal(opts.jrebel, false)
+  assert.equal(opts.javaHome, 'app')
+  assert.equal(opts.moduleSyncMode, 'parallel')
+  assert.equal(opts.debugSuspend, false)
+})
+
 test('相同上游并发复用，停止一条链不会终止另一条的服务', async t => {
   const { runner, start, ready, calls, stops, tools, portal, entries } = suite(t)
   await Promise.all([start(), start(tools, [entries[0], entries[1], entries[4]])])

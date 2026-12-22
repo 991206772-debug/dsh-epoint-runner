@@ -7,7 +7,7 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { pomElements, readLocalRepository, xmlChild as child } from './maven-xml.js'
-import { parsePomMetadata, resolvePomPlaceholders } from './project.js'
+import { parsePomMetadata, resolvePomPlaceholders } from './maven-model.js'
 
 const runFile = promisify(execFile)
 const SKIP_PROPERTY = 'org.apache.catalina.startup.ContextConfig.jarsToSkip'
