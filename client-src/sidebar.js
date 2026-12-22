@@ -3,7 +3,7 @@
       const { sessionId } = runtimeStore
       const globalDefaultDebugPort = runtimeStore.catalog.getSnapshot()?.envSummary?.defaultDebugPort || 5005
       const { selectApp, selectFolderView } = navigation
-      const { busy, pendingF9BuildModes, copyText, openInExplorer, getEffectiveGroupStartup, findAppPrerequisites,
+      const { busy, pendingBuildModes, copyText, openInExplorer, getEffectiveGroupStartup, findAppPrerequisites,
         triggerRefresh, runFolderSequence, act, startF10Pair, stopFolderApps } = actions
       const { removeApps } = directories
       const { setPendingKillPort, killPortBusy } = monitor
@@ -32,7 +32,7 @@
               ? '联启（含前端）'
               : (enabledActiveCount > 0 ? '补启联启' : (hasEdges ? '联动启动' : (hasEnabled ? '并行联启' : '联动启动'))),
             disabled: busy || (!hasEnabled && !canPairQuick) || (hasEnabled && allEnabledActive),
-            disabledReason: allEnabledActive ? '联启清单中的应用均在运行' : (!hasEnabled && !canPairQuick ? '尚未将应用加入联启画布' : undefined),
+            disabledReason: allEnabledActive ? '联启清单中没有需要补启的应用' : (!hasEnabled && !canPairQuick ? '尚未将应用加入联启画布' : undefined),
             onSelect: () => {
               if (canPairQuick) {
                 void startF10Pair(f10Pair.backend, f10Pair.frontend, { stayInFolder: true })
@@ -126,7 +126,9 @@
         const fePref = isFe ? resolveProjectFrontendPref(runtimeStore, item.directory, item.port) : null
         const effPort = isFe ? (isAct && rt.port ? rt.port : (fePref?.preferredPort ?? item.port)) : item.port
         const portConflict = !isAct && effPort && monitor.ports.conflicts.getSnapshot().find(p => p.port === effPort)
-        const isCompiling = Boolean(rt.compiling || pendingF9BuildModes[item.directory])
+        const buildMode = activeBuildMode(rt, pendingBuildModes[item.directory])
+        const isCompiling = Boolean(buildMode)
+        const compile = hotCompileAction(rt, buildMode)
         const hasF9Mods = isF9 && Boolean(item.maven?.relatedModules?.length)
         const appPrereq = !isAct ? findAppPrerequisites(item) : null
         const hasUnreadyPrereq = Boolean(appPrereq?.unreadyApps?.length)
@@ -183,9 +185,10 @@
           } : null,
           isAct && !isFe ? {
             key: 'hot-compile',
-            icon: 'bolt',
-            label: rt.compiling ? '编译中…' : '热编译',
-            disabled: Boolean(rt.compiling) || rt.status === 'stopping',
+            icon: compile.glyph,
+            label: compile.label,
+            title: compile.title,
+            disabled: isCompiling || rt.status === 'stopping',
             onSelect: () => void act('hot-compile', { project: item }),
           } : null,
           { type: 'sep' },
@@ -307,7 +310,7 @@
       const { openCtxMenu, openCtxMenuAtButton, buildAppMenuItems, buildFolderMenuItems } = menus
       const { openMonitorModal } = monitor
       const conflictByPort = useConflicts(monitor)
-      const { projects, assembledFolders } = useProjectTree(runtimeStore)
+      const { projects, assembledFolders, runningAppCount } = useProjectTree(runtimeStore)
       const data = runtimeStore.catalog.getSnapshot()
       const restoredView = Boolean(data?.restored)
       const connectionError = usePartition(runtimeStore.connection)
@@ -343,8 +346,7 @@
         return assembledFolders
           .map(folder => {
             const apps = folder.apps.filter(item => {
-              const isAct = Boolean(item.runtime?.active)
-              if (listFilter === 'active' && !isAct) return false
+              if (listFilter === 'active' && item.runtime?.status !== 'running') return false
               if (listFilter === 'issue' && !hasProjectIssue(item)) return false
               if (!needle) return true
               const hay = [
@@ -369,7 +371,8 @@
               return `${a.subPath || ''} ${a.name}`.localeCompare(`${b.subPath || ''} ${b.name}`)
             })
             const totalActive = folder.apps.filter(a => a.runtime?.active).length
-            return { folder, apps, totalActive }
+            const totalRunning = folder.apps.filter(a => a.runtime?.status === 'running').length
+            return { folder, apps, totalActive, totalRunning }
           })
           .filter(entry => entry.apps.length > 0)
           .sort((a, b) => {
@@ -384,7 +387,6 @@
           })
       }, [assembledFolders, listFilter, listSearch, conflictByPort])
 
-      const activeAppCount = projects.filter(item => item.runtime?.active).length
       const issueAppCount = projects.filter(item => hasProjectIssue(item)).length
 
       function buildSidebarEmptyMenuItems() {
@@ -422,6 +424,8 @@
         const isSelected = effectiveViewMode === 'app' && project?.directory === item.directory
         const itemActive = Boolean(itemRuntime.active)
         const itemRunning = itemRuntime.status === 'running'
+        const needsCompile = hasPendingJavaChanges(itemRuntime, actions.pendingBuildModes[item.directory])
+        const waitingLabel = getNodeWaitingLabel(item)
         const itemIsFe = item.framework === 'frontend'
         const itemFePref = itemIsFe ? resolveProjectFrontendPref(runtimeStore, item.directory, item.port) : null
         const effectiveItemPort = itemIsFe
@@ -446,6 +450,9 @@
         } else if (itemRuntime.status === 'failed') {
           subStateText = '失败' + (elapsedStr ? ` · ${elapsedStr}` : '')
           subStateTone = 'bad'
+        } else if (waitingLabel) {
+          subStateText = waitingLabel
+          subStateTone = 'warn'
         } else if (itemRuntime.status === 'starting' || itemRuntime.status === 'waiting-debugger' || itemRuntime.status === 'stopping') {
           const base = states[itemRuntime.status] || itemRuntime.status
           subStateText = h(ElapsedTimer, { clock: runtimeStore.clock, runtime: itemRuntime, display: nowMs => {
@@ -494,7 +501,7 @@
         },
         h('div', { className: 'f10-item-top' },
           h('div', { className: 'f10-item-title' },
-            h('span', { className: 'f10-dot', 'data-state': itemRuntime.status }),
+            h('span', { className: 'f10-dot', 'data-state': waitingLabel ? 'waiting' : itemRuntime.status }),
             h('span', { className: 'f10-item-name', title: item.directory }, displayTitle),
             h('span', { className: 'f10-badge ' + frameworkBadgeClass(item.framework) }, frameworkLabels[item.framework] || 'F10')),
           h('div', { className: 'f10-item-right' },
@@ -524,10 +531,14 @@
               title: '更多操作（或右键点击）',
               onClick: event => openCtxMenuAtButton(event, { title: item.name, items: buildAppMenuItems(item) }),
             }, icon('more')))),
-        (subStateText || subHint) ? h('div', { className: 'f10-item-sub' },
+        (needsCompile || subStateText || subHint) ? h('div', { className: 'f10-item-sub' },
+          needsCompile ? h('span', {
+            className: 'f10-badge f10-compile-pending',
+            title: javaChangeHint(itemRuntime, '检测到 Java 源码改动，打开应用或右键编译'),
+          }, '待编译') : null,
           subStateText ? h('span', {
             className: 'f10-item-state' + (subStateTone ? ` f10-item-state--${subStateTone}` : ''),
-            title: itemRuntime.error || undefined,
+            title: itemRuntime.error || waitingLabel || undefined,
           }, subStateText) : null,
           subHint ? h('span', { className: 'f10-item-subpath', title: subHint }, subHint) : null) : null)
 
@@ -576,8 +587,8 @@
               h('span', { className: 'f10-mark', 'aria-hidden': true }, 'EP'),
               h('span', { className: 'f10-side-title' }, 'Epoint 运行')),
             restoredView ? h('span', { className: 'f10-badge', role: 'status' }, connectionError ? '状态待更新' : '正在刷新状态…')
-              : h('span', { className: 'f10-badge ' + (activeAppCount ? 'f10-badge--ok' : '') },
-                activeAppCount ? `${activeAppCount} 运行中` : `${assembledFolders.length} 组`)),
+              : h('span', { className: 'f10-badge ' + (runningAppCount ? 'f10-badge--ok' : '') },
+                runningAppCount ? `${runningAppCount} 运行中` : `${assembledFolders.length} 组`)),
           h('div', { className: 'f10-side-tools' },
             !sessionId ? h('button', {
               type: 'button',
@@ -627,7 +638,7 @@
               className: 'f10-pill',
               'aria-pressed': listFilter === 'active' ? 'true' : 'false',
               onClick: () => setListFilter('active'),
-            }, `运行中 (${activeAppCount})`),
+            }, `运行中 (${runningAppCount})`),
             h('button', {
               type: 'button',
               className: 'f10-pill',
@@ -650,7 +661,7 @@
             openCtxMenu(event, { title: '工作区操作', items: buildSidebarEmptyMenuItems() })
           },
         },
-          visibleFolderEntries.length ? visibleFolderEntries.map(({ folder, apps, totalActive }) => {
+          visibleFolderEntries.length ? visibleFolderEntries.map(({ folder, apps, totalActive, totalRunning }) => {
             const fKey = normKey(folder.path)
             const isFolderSelected = effectiveViewMode === 'folder' && activeFolderObj && normKey(activeFolderObj.path) === fKey
             const manual = expandedMap[fKey]
@@ -702,7 +713,10 @@
               icon('folder'),
               h('span', { className: 'f10-folder-name' }, folder.name),
               totalActive > 0
-                ? h('span', { className: 'f10-badge f10-badge--ok' }, `${totalActive}/${folder.apps.length}`)
+                ? h('span', {
+                  className: 'f10-badge ' + (totalRunning ? 'f10-badge--ok' : 'f10-badge--warn'),
+                  title: `运行中 ${totalRunning} / 共 ${folder.apps.length} 个应用`,
+                }, `${totalRunning}/${folder.apps.length}`)
                 : h('span', { className: 'f10-folder-count' }, String(folder.apps.length))),
               h('div', { className: 'f10-folder-actions' },
                 canLinkStart ? h('button', {

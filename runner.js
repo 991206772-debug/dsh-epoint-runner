@@ -1,6 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { access, copyFile, mkdir, mkdtemp, readdir, readFile, rename, rmdir, stat, unlink, writeFile } from 'node:fs/promises'
-import { request as httpRequest } from 'node:http'
 import { createConnection, createServer } from 'node:net'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve, win32 } from 'node:path'
@@ -9,7 +8,8 @@ import { detectJrebelAgent, inspectEffectiveEnvironment } from './settings.js'
 import { javaArchitecture, renderRebelXml, watchJavaChanges, withTomcatRebelClasspath } from './jrebel.js'
 import { withF9MavenProfile } from './maven-model.js'
 import { DEFAULT_DEBUG_PORT, buildMavenEnv, mavenJvmOptions, readJvmMemorySizes, validateJvmMemoryOptions } from './maven-env.js'
-import { jrebelCacheKey, normalizeSkipJars, prepareTomcatConfig } from './f9-speed.js'
+import { findStaleF9Source, jrebelCacheKey, normalizeSkipJars, prepareTomcatConfig } from './f9-speed.js'
+import { checkF9Ready } from './f9-startup.js'
 
 export { DEFAULT_DEBUG_PORT, buildMavenEnv, validateJvmMemoryOptions } from './maven-env.js'
 export { resolveJrebelJvmOption } from './jrebel.js'
@@ -50,34 +50,8 @@ function applicationIsListening(port) {
   })
 }
 
-function applicationHttpReady(targetUrl, port) {
-  return new Promise(resolve => {
-    let path = '/'
-    try {
-      if (targetUrl) path = new URL(targetUrl).pathname || '/'
-    } catch {
-      path = '/'
-    }
-    const req = httpRequest({
-      host: '127.0.0.1',
-      port,
-      path,
-      method: 'HEAD',
-      timeout: 1200,
-    }, res => {
-      res.resume()
-      req.destroy()
-      resolve(true)
-    })
-    req.on('timeout', () => {
-      req.destroy()
-      resolve(false)
-    })
-    req.on('error', () => {
-      resolve(false)
-    })
-    req.end()
-  })
+function applicationHttpReady(targetUrl, port, probe, signal) {
+  return checkF9Ready({ port, contextPath: URL.parse(targetUrl)?.pathname || '/' }, probe, signal)
 }
 
 async function checkExecutable(command) {
@@ -484,6 +458,31 @@ export function createRunner({
     }))
   }
 
+  function observeF9Startup(run, line) {
+    if (run.readyAtMs != null) return
+    const context = /Context \[([^\]]*)\] startup failed due to previous errors/i.exec(line)
+    const path = context && (run.project.contextPath || URL.parse(run.project.url)?.pathname || '/')
+    const failedContext = context && context[1].replace(/\/+$/, '') === path.replace(/\/+$/, '')
+    const cause = /^\s*Caused by:\s+(.+)/.exec(line)?.[1]
+    if (cause) {
+      const missingClass = /^java\.lang\.(?:ClassNotFoundException|NoClassDefFoundError):\s+([\w$./]+)$/.exec(cause)
+      run.failureCause = missingClass
+        ? '找不到类 ' + missingClass[1].replaceAll('/', '.') + '，请检查编译缓存和依赖。'
+        : cause.slice(0, 350)
+    }
+    const springFailed = /(?:^|\s)Application run failed$|^\s*APPLICATION FAILED TO START$/.test(line)
+    if (!run.startupFailure && (failedContext || springFailed)) {
+      run.startupFailure = failedContext ? 'Tomcat 应用 ' + path + ' 启动失败' : 'Spring 应用启动失败'
+      run.status = 'failed'
+      run.readyAtMs = run.readyDurationMs = null
+      finishRunStages(run, 'failed')
+      recordEvent(run, 'error', run.startupFailure)
+    }
+    if (run.startupFailure && (cause || !run.error)) {
+      run.error = run.startupFailure + (run.failureCause ? '：' + run.failureCause : '，请查看启动日志')
+    }
+  }
+
   function append(run, text, isBackendRun = true) {
     const line = stripVTControlCharacters(text).replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, '').trimEnd()
     if (!line) return
@@ -508,6 +507,11 @@ export function createRunner({
       return
     }
 
+    if (run.framework === 'f9') {
+      observeF9Memory(run, line)
+      observeF9Startup(run, line)
+      if (run.status === 'failed') return
+    }
     if (run.debug && run.debugPattern?.test(line)) {
       if (run.debugSuspend === false) {
         if (!run.debugPortAnnounced) {
@@ -524,7 +528,6 @@ export function createRunner({
 
     const mainClassShort = (run.mainClass || run.project.mainClass || '').split('.').at(-1)
     if (run.framework === 'f9') {
-      observeF9Memory(run, line)
       if (run.status === 'waiting-debugger'
         && (/\bScanning for projects\b/.test(line) || /\bRunning war on\b/i.test(line)
           || (mainClassShort && line.includes('Starting ' + mainClassShort)))) {
@@ -593,10 +596,10 @@ export function createRunner({
     }
     run.checkingReady = true
     try {
-      const ready = (run.framework === 'f9' && !run.startMarker && run.tomcatLoading)
-        ? await httpReady(run.project?.url, run.port)
+      const ready = run.framework === 'f9'
+        ? await httpReady(run.project.url, run.port, run.f9Probe, run.controller.signal)
         : await listening(run.port)
-      if (!ready || !run.active || run.status === 'stopping') return
+      if (!ready || !run.active || run.status === 'stopping' || run.status === 'failed') return
       const now = Date.now()
       run.status = 'running'
       run.readyAtMs = now
@@ -700,6 +703,7 @@ export function createRunner({
       ...(jvmMemoryAdvice ? { jvmMemoryAdvice } : {}),
       jrebel: Boolean(run.jrebel),
       ...(run.javaChanges ? { javaChangesPending: run.javaChanges.pending } : {}),
+      ...(run.javaChanges?.pending ? { javaChangedFiles: run.javaChanges.files } : {}),
       ...(run.jrebelModules?.length ? {
         jrebelModules: run.jrebelModules.map(({ name, monitored }) => ({ name, monitored })),
       } : {}),
@@ -724,11 +728,15 @@ export function createRunner({
   function watch(run, handle) {
     if (run.framework === 'f9' && run.jrebel) {
       const maven = run.project.maven
-      const sources = [maven?.sourceDirectory, ...(maven?.relatedModules || []).map(module => module.sourceDirectory)]
-      run.javaChanges = watchJavaChanges(sources, {
+      const moduleNames = new Map([[maven?.sourceDirectory, run.project.name]])
+      for (const mod of maven?.relatedModules || []) {
+        moduleNames.set(mod.sourceDirectory, mod.artifactId || mod.name)
+      }
+      run.javaChanges = watchJavaChanges([...moduleNames.keys()], {
+        moduleNames,
         watchDirectory: watchJavaDirectory,
-        onError(error, directory) {
-          append(run, '[JRebel] 无法监听 Java 源码目录 ' + directory + '。' + message(error), false)
+        onError(error, path) {
+          append(run, '[JRebel] 无法检查 Java 源码变动 ' + path + '。' + message(error), false)
         },
       })
     }
@@ -754,11 +762,11 @@ export function createRunner({
       run.active = false
       run.endedAtMs = Date.now()
       run.exitCode = outcome?.exitCode
-      const stopped = run.status === 'stopping' || (!error && run.exitCode === 0)
+      const stopped = run.status === 'stopping' || (!run.startupFailure && !error && run.exitCode === 0)
       run.status = stopped ? 'stopped' : 'failed'
       finishRunStages(run, stopped ? 'stopped' : 'failed', run.endedAtMs)
       const exitLabel = run.target === 'frontend' ? '前端服务' : (run.framework === 'f9' ? 'Maven / Tomcat' : 'Gradle')
-      if (!stopped) run.error = error ? message(error) : `${exitLabel} 已退出，退出码 ` + (run.exitCode ?? '未知')
+      if (!stopped && !run.startupFailure) run.error = error ? message(error) : `${exitLabel} 已退出，退出码 ` + (run.exitCode ?? '未知')
       recordEvent(run, stopped ? 'info' : 'error', run.error || '进程已退出。')
       append(run, `${logTag(run)} ` + (run.error ?? '进程已退出。'))
       await cleanupF9LaunchFiles(run)
@@ -1113,6 +1121,7 @@ export function createRunner({
         signal: run.controller.signal,
       })
       watch(run, run.handle)
+      await run.javaChanges?.ready
     } catch (error) {
       if (run.status === 'stopping') return
       run.status = 'failed'
@@ -1411,6 +1420,7 @@ export function createRunner({
       toolchainOverrides: isF9 ? { javaHome, mavenBin, mavenSettings, jrebelJar, jvmMemoryOptions }
         : (gradleLauncher ? { gradleLauncher } : null),
       tomcatLoading: false,
+      f9Probe: opts.f9Probe,
       previousTiming: effectiveTimingsStore.get(project.directory) ? { ...effectiveTimingsStore.get(project.directory) } : null,
       startedAt: new Date().toISOString(),
       startedAtMs: Date.now(),
@@ -1460,6 +1470,23 @@ export function createRunner({
           const steps = buildF9PrebuildSteps(project, toolchain, { updateSnapshots, moduleSyncMode: run.moduleSyncMode })
           const ok = await runMavenPrebuildSteps(run, steps, preEnv)
           if (!ok || run.controller.signal.aborted) return null
+        }
+        const staleSource = await findStaleF9Source(project.directory)
+        if (run.controller.signal.aborted) return null
+        if (staleSource) {
+          const reason = '检测到已删除的源码 ' + staleSource + ' 仍有编译文件，正在清理并重编当前 Web 工程。'
+          recordEvent(run, 'info', reason)
+          append(run, '[F9] ' + reason, false)
+          jrebelCache.delete(project.directory)
+          const code = await runMavenStartupStep(run, {
+            label: '清理旧类', cwd: project.directory,
+            argv: buildMavenArguments({
+              mavenBin: toolchain.mavenBin, settings: toolchain.mavenSettings, profile: run.selectedProfile,
+              updateSnapshots, extraArgs: ['-N'], goals: ['clean', 'compile'],
+            }),
+          }, preEnv)
+          if (run.controller.signal.aborted) return null
+          if (code !== 0) throw new Error('清理并重编 Web 工程失败（退出码 ' + code + '），已取消启动。')
         }
         const extraArgs = run.jrebel ? await prepareF9Jrebel(run, toolchain, preEnv, updateSnapshots) : []
         if (skipJars.length && !run.controller.signal.aborted) {
@@ -1689,7 +1716,7 @@ export function createRunner({
 
   function recordF9ClassReload(run, className) {
     const batch = run.jrebelCompile
-    const changed = batch?.sources?.changes
+    const changed = batch?.changes
     if (!className || !changed?.size) return
     const separator = className.indexOf('$', className.lastIndexOf('.') + 1)
     const source = changed.has(className) || separator === -1 ? className : className.slice(0, separator)
@@ -1767,9 +1794,7 @@ export function createRunner({
       const logPrefix = `[F9 ${operation}]`
       const startedAtMs = Date.now()
       run.compiling = true
-      const sources = run.javaChanges?.snapshot()
-      const batch = run.jrebel && !isSyncMode ? { sources, reloaded: new Map() } : null
-      run.jrebelCompile = batch
+      run.jrebelCompile = null
       run.compileState = {
         status: 'running',
         mode: buildMode,
@@ -1778,6 +1803,12 @@ export function createRunner({
       }
 
       try {
+        const sources = await run.javaChanges?.snapshot()
+        if (closed || (sources && (!run.javaChanges || run.status === 'stopping'))) {
+          throw new Error('项目已停止或正在关闭，取消本次编译')
+        }
+        const batch = run.jrebel && !isSyncMode ? { changes: sources?.changes, reloaded: new Map() } : null
+        run.jrebelCompile = batch
         const env = buildMavenEnv({
           javaHome: toolchain.javaHome,
           mavenBin: toolchain.mavenBin,
@@ -1860,7 +1891,7 @@ export function createRunner({
         } else {
           summary = `编译完成（耗时 ${sec}s）`
         }
-        if (sources) run.javaChanges?.clearCompiled(sources)
+        if (sources) await run.javaChanges?.clearCompiled(sources)
         if (batch) {
           batch.summary = summary
           batch.noChanges = allStepsReportedNoChanges
@@ -2091,6 +2122,7 @@ export function createRunner({
       : (nextAutoDebug ? run.preferredDebugPort : (run.debugPort ?? run.preferredDebugPort))
     const opts = {
       signal: overrides.signal,
+      f9Probe: overrides.f9Probe,
       profile: overrides.profile ?? run.selectedProfile,
       debug: typeof overrides.debug === 'boolean' ? overrides.debug : run.debug,
       debugPort: nextDebugPort,

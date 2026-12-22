@@ -563,6 +563,43 @@ test('environment quick fill saves typed paths and fills unchanged invalid entri
   assert.deepEqual(saved, [{ f10: { gradleLauncher: typedGradle }, f9: { mavenBin: detectedMaven } }])
 })
 
+test('F9 failure recovery confirms the scope and stops only the failed process before rebuilding', async () => {
+  const project = { directory: 'demo', name: 'demo', framework: 'f9', port: 8080, maven: { relatedModules: [] } }
+  let runtime = { status: 'failed', active: true, startedAtMs: 101, error: '启动失败：找不到类 demo.OldAction$1' }
+  const actions = []
+  const stopped = Promise.withResolvers()
+  const render = await loadPanel(async (url, options) => {
+    if (url.startsWith('/api/f10-runner/state?')) return Response.json({ projects: [project], selected: project.directory, runtime })
+    if (url.startsWith('/api/f10-runner/system/ports?')) return Response.json({ ports: [] })
+    if (url === '/api/f10-runner/action') {
+      const payload = JSON.parse(options.body)
+      actions.push(payload.action)
+      if (payload.action === 'stop') {
+        await stopped.promise
+        runtime = { status: 'stopped', active: false }
+      }
+      return Response.json({ project, runtime })
+    }
+    assert.fail(url)
+  }, { viewMode: 'app', selected: project.directory }, () => 0, true)
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+  const button = label => findElement(render(), n => n.type === 'button' && hasText(n, label))
+  render()
+  await tick()
+  assert.match(textContent(render()), /demo\.OldAction\$1/)
+  const recover = button('停止并重编…')
+  assert.ok(recover)
+  recover.props.onClick()
+  assert.deepEqual(actions, [])
+  assert.match(textContent(render()), /先停止/)
+  button('确认重建').props.onClick()
+  await tick()
+  assert.deepEqual(actions, ['stop'])
+  stopped.resolve()
+  await tick()
+  assert.deepEqual(actions, ['stop', 'clean-modules'])
+})
+
 test('F9 Maven menu follows the selected profiles and offers one-time refresh and confirmed cleaning', async () => {
   const project = {
     framework: 'f9', name: 'epoint-web', directory: 'D:\\ws\\epoint-web', port: 8080,
@@ -1121,7 +1158,7 @@ test('F9 saves JRebel from the launch bar and applies changes on startup or rest
   runtime.javaChangesPending = true
   await poll()
   assert.equal(actions.length, 1)
-  click('热编译 · 有改动')
+  click('立即编译')
   await tick()
   assert.equal(actions.at(-1).action, 'hot-compile')
   assert.ok(button('热编译'))
@@ -1147,6 +1184,133 @@ test('F9 saves JRebel from the launch bar and applies changes on startup or rest
   click('重启')
   await tick()
   assert.deepEqual(actions.at(-1), { action: 'restart', jrebel: true })
+})
+
+test('hot compile highlights changes, locks immediately, retries failures and preserves edits made during compilation', async () => {
+  const app = { framework: 'f9', name: 'service', directory: 'service', port: 8081, maven: {} }
+  const runtime = { status: 'running', active: true, jrebel: true, hotloadReady: true, javaChangesPending: false }
+  const other = { ...app, name: 'other', directory: 'other', port: 8082, runtime: { ...runtime, javaChangesPending: true } }
+  let poll
+  let now = Date.parse('2026-01-01T00:00:00Z')
+  const timers = new Map()
+  const actions = []
+  const render = await loadPanel(async (url, opts) => {
+    if (url.startsWith('/api/f10-runner/state?')) {
+      return Response.json({ projects: [{ ...app, runtime }, other], selected: app.directory, runtime })
+    }
+    if (url.startsWith('/api/f10-runner/system/ports?')) return Response.json({ ports: [] })
+    if (url === '/api/f10-runner/action') {
+      const body = JSON.parse(opts.body)
+      assert.equal(body.action, 'hot-compile')
+      const request = Promise.withResolvers()
+      actions.push(request)
+      return request.promise
+    }
+    assert.fail('Unexpected request ' + url)
+  }, { viewMode: 'app', selected: app.directory }, (fn, delay) => {
+    if (delay === 1100) poll = fn
+    timers.set(fn, delay)
+    return fn
+  }, true, { Date: class extends Date { static now() { return now } }, clearTimeout: fn => timers.delete(fn) })
+  const tick = () => new Promise(resolve => setImmediate(resolve))
+  const button = label => findElement(render(), n => n.type === 'button' && hasText(n, label))
+  const row = name => findElement(render(), n => n.props.className === 'f10-item' && hasText(n, name))
+  const finish = async (status, pending) => {
+    runtime.compiling = false
+    runtime.javaChangesPending = pending
+    runtime.compileState = { mode: 'classes', status, finishedAt: new Date(now).toISOString(),
+      message: status === 'ok' ? '已完成本次编译' : 'Service.java 编译失败' }
+    actions.at(-1).resolve(Response.json({ runtime }))
+    await tick()
+  }
+  render()
+  await tick()
+  assert.equal(button('热编译')?.props['data-compile'], 'idle')
+  assert.ok(hasText(row('other'), '待编译'))
+  assert.equal(hasText(row('service'), '待编译'), false)
+  runtime.javaChangesPending = true
+  runtime.javaChangedFiles = ['service/demo/Action.java', 'related-module/demo/Service.java']
+  await poll()
+  const pending = button('立即编译')
+  assert.ok(pending && !pending.props.disabled)
+  assert.equal(pending.props['data-compile'], 'pending')
+  const badge = findElement(row('service'), n => n.type === 'span' && hasText(n, '待编译'))
+  for (const file of runtime.javaChangedFiles) {
+    assert.ok(pending.props.title.includes(file))
+    assert.ok(badge.props.title.includes(file))
+  }
+  assert.ok(hasText(row('service'), '待编译'))
+  pending.props.onClick({ stopPropagation() {} })
+  pending.props.onClick({ stopPropagation() {} })
+  assert.equal(actions.length, 1)
+  assert.equal(button('编译中…').props.disabled, true)
+  assert.equal(button('编译中…').props['aria-busy'], true)
+  assert.equal(button('编译中…').props['data-compile'], 'running')
+  assert.equal(hasText(row('service'), '待编译'), false)
+  await finish('failed', true)
+  assert.match(button('重新编译').props.title, /Service.java 编译失败/)
+  assert.ok(button('重新编译').props.title.includes('related-module/demo/Service.java'))
+  assert.equal(button('重新编译').props['data-compile'], 'failed')
+  assert.ok(textContent(render()).includes('Service.java 编译失败'))
+  button('重新编译').props.onClick({ stopPropagation() {} })
+  now += 500
+  await finish('ok', true)
+  assert.ok(button('立即编译'))
+  assert.doesNotMatch(textContent(render()), /已完成本次编译/)
+  assert.equal(button('编译完成'), undefined)
+  assert.ok(hasText(row('service'), '待编译'))
+  button('立即编译').props.onClick({ stopPropagation() {} })
+  now += 500
+  await finish('ok', false)
+  assert.equal(button('编译完成')?.props['data-compile'], 'ok')
+  assert.equal(hasText(row('service'), '待编译'), false)
+  const timeout = [...timers].find(([, delay]) => delay === 3000)
+  assert.ok(timeout)
+  now += 3000
+  timeout[0]()
+  assert.ok(button('热编译'))
+  await poll()
+  assert.equal(button('编译完成'), undefined)
+  assert.ok(hasText(row('other'), '待编译'))
+  runtime.compileState = { mode: 'sync', status: 'ok', finishedAt: new Date(now).toISOString() }
+  await poll()
+  assert.ok(button('热编译'))
+  runtime.compileState = { mode: 'classes', status: 'failed', finishedAt: new Date(now).toISOString(), message: '上次运行编译失败' }
+  runtime.startedAtMs = now + 1000
+  await poll()
+  assert.ok(button('热编译'))
+  assert.doesNotMatch(textContent(render()), /上次运行编译失败/)
+  render.unmount()
+})
+
+test('only class compilation drives hot compile feedback, including F10 and the debug toolbar', async () => {
+  const app = { framework: 'f10', name: 'demo', directory: 'demo', port: 8080 }
+  const runtime = { active: true, status: 'running', compiling: true, compileState: { mode: 'jar', status: 'running' } }
+  let poll
+  const render = await loadPanel(async url => {
+    if (url.startsWith('/api/f10-runner/state?')) return Response.json({ projects: [app], selected: app.directory, runtime })
+    if (url.startsWith('/api/f10-runner/system/ports?')) return Response.json({ ports: [] })
+    if (url.startsWith('/api/f10-runner/debug/')) return Response.json({})
+    assert.fail('Unexpected request ' + url)
+  }, { viewMode: 'app', selected: app.directory }, (fn, delay) => { if (delay === 1100) poll = fn }, true)
+  const button = label => findElement(render(), n => n.type === 'button' && hasText(n, label))
+  render()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(button('热编译')?.props.disabled, true)
+  assert.equal(button('编译中…'), undefined)
+  runtime.compileState = { mode: 'classes', status: 'running' }
+  await poll()
+  assert.equal(button('编译中…')?.props.disabled, true)
+  button('断点调试').props.onClick({ stopPropagation() {} })
+  assert.equal(button('编译中…')?.props.disabled, true)
+  runtime.compiling = false
+  runtime.compileState = { mode: 'classes', status: 'failed', message: 'Gradle 编译失败' }
+  await poll()
+  assert.equal(button('重新编译')?.props.disabled, false)
+  runtime.compileState = { mode: 'jar', status: 'ok', finishedAt: new Date().toISOString() }
+  await poll()
+  assert.ok(button('热编译'))
+  render.unmount()
 })
 
 test('F9 uses saved project JVM memory options for start and clears them on restart', async () => {
@@ -2660,6 +2824,102 @@ test('workflow cards support free dragging, keyboard grip nudging, and auto-layo
   assert.equal(autoBtn().props.disabled, true)
 })
 
+test('folder log tabs prioritize started apps, failures and queued apps without switching the selected log', async () => {
+  const groupSettings = {}
+  const { render, tick, clickText } = await folderSuitePanel({
+    groupSettings,
+    customize({ soa, web, base, ui, apps }) {
+      soa.runtime = { status: 'starting', active: true, startupMessage: '等待 soa 就绪' }
+      web.runtime = { status: 'starting', active: true, startupMessage: '等待前置就绪（soa）' }
+      ui.runtime = { status: 'failed', active: false }
+      const db = { ...soa, name: 'db', directory: soa.groupPath + '\\db', port: 8083, runtime: { status: 'running', active: true } }
+      apps.splice(0, apps.length, web, base, ui, soa, db)
+      groupSettings[soa.groupPath.toLowerCase()] = { startup: { stages: [[db.directory], [soa.directory], [web.directory]] } }
+    },
+  })
+  const card = findElement(render(), n => String(n.props.className).includes('f10-ov-card') && hasText(n, 'soa'))
+  findElement(card, n => n.type === 'button' && hasText(n, '日志')).props.onClick()
+  await tick()
+  const tabs = () => Array.from(findElement(render(), n => n.props['aria-label'] === '切换应用日志').children.flat())
+  assert.deepEqual(tabs().map(textContent), ['db', 'soa', 'ui', 'web', 'base'])
+  assert.equal(textContent(tabs().find(t => t.props['aria-selected'] === 'true')), 'soa')
+  tabs().at(-1).props.onClick()
+  await tick()
+  assert.equal(textContent(tabs().find(t => t.props['aria-selected'] === 'true')), 'base')
+  assert.deepEqual(tabs().map(textContent), ['db', 'soa', 'ui', 'web', 'base'])
+  await clickText('运行中 (1)')
+  assert.ok(findElement(render(), n => n.props.className === 'f10-item' && hasText(n, 'db')))
+  assert.equal(findElement(render(), n => n.props.className === 'f10-item' && !hasText(n, 'db')), undefined)
+  assert.ok(findElement(render(), n => n.type === 'button' && hasText(n, '全停') && !n.props.disabled))
+})
+
+test('saved workflow keeps excluded apps in the tray even when previewing recommendations and launching', async () => {
+  const groupSettings = {}
+  const { render, calls, clickText, soa, web, base } = await folderSuitePanel({
+    groupSettings,
+    customize({ soa, base, web, apps }) {
+      apps.splice(0, apps.length, web, base, soa)
+      web.startupHints = []
+      groupSettings[soa.groupPath.toLowerCase()] = { startup: {
+        edges: [{ from: soa.directory, to: web.directory }], stages: [[soa.directory], [web.directory]], disabled: [base.directory],
+      } }
+    },
+  })
+  const checkCanvas = () => {
+    assert.ok(findElement(render(), n => n.props['aria-label'] === '加入联启画布 ' + base.name))
+    assert.ok(hasText(render(), '可添加应用 (1)'))
+    assert.equal(findElement(render(), n => n.props['data-edge-kind'] === 'suggested'), undefined)
+    assert.equal(findElement(render(), n => n.props['data-dag-dir'] === base.directory && String(n.props.className).includes('placed')), undefined)
+  }
+  assert.doesNotMatch(textContent(render()), /自动匹配到联启链路|采纳全部推荐|全部应用已加入画布/)
+  checkCanvas()
+  await clickText('查看推荐 (1)')
+  assert.match(textContent(render()), /soa → base/)
+  checkCanvas()
+  await clickText('联动启动 (2)')
+  assert.deepEqual(calls.actions[0].stages.map(stage => stage.map(a => a.directory)), [[soa.directory], [web.directory]])
+  assert.equal(calls.groupSaves.length, 0)
+  await clickText('采纳全部推荐')
+  assert.ok(hasText(render(), '可添加应用 (0)'))
+  await clickText('保存项目配置')
+  assert.equal(calls.groupSaves[0].startup.edges.length, 2)
+})
+
+test('saving a partial workflow immediately collapses remaining hints, including after reopening', async () => {
+  const { render, calls, folder, clickText } = await folderSuitePanel()
+  const suggested = findElement(render(), n => n.type === 'g' && n.props['data-edge-kind'] === 'suggested')
+  suggested.props.onClick({ stopPropagation() {} })
+  await clickText('保存项目配置')
+  assert.ok(hasText(render(), '查看推荐 (1)'))
+  assert.ok(hasText(render(), '可添加应用 (2)'))
+  const saved = calls.groupSaves[0].startup
+  render.unmount()
+  for (const startup of [saved, { stages: [], edges: [], disabled: [] }]) {
+    const panel = await folderSuitePanel({ groupSettings: { [folder.toLowerCase()]: { startup } } })
+    assert.doesNotMatch(textContent(panel.render()), /采纳全部推荐|检测到推荐依赖|发现推荐/)
+    assert.equal(findElement(panel.render(), n => n.props['data-edge-kind'] === 'suggested'), undefined)
+    panel.render.unmount()
+  }
+})
+
+test('ignored workflow hints stay collapsed per folder and new hints are available on demand', async () => {
+  const first = await folderSuitePanel()
+  await first.clickText('忽略推荐')
+  const prefs = first.render.readPrefs()
+  first.render.unmount()
+  const next = await folderSuitePanel({ prefs })
+  assert.doesNotMatch(textContent(next.render()), /采纳全部推荐|检测到推荐依赖|发现推荐/)
+  await next.clickText('查看推荐 (2)')
+  assert.ok(hasText(next.render(), '采纳全部推荐'))
+  assert.equal(next.calls.groupSaves.length, 0)
+  const changed = await folderSuitePanel({ prefs, customize({ ui }) { ui.web.matchedBackendPort = 8080 } })
+  assert.ok(hasText(changed.render(), '查看推荐 (3)'))
+  assert.ok(hasText(changed.render(), '有新推荐'))
+  assert.equal(hasText(changed.render(), '采纳全部推荐'), false)
+  const other = await folderSuitePanel({ folder: 'D:\\ws\\other-group', prefs: { ...prefs, selectedFolder: 'D:\\ws\\other-group' } })
+  assert.ok(hasText(other.render(), '采纳全部推荐'))
+})
+
 test('workflow cards distinguish actively starting nodes from queued waiting nodes', async () => {
   const folder = 'D:\\ws\\wait-demo'
   const soa = {
@@ -2694,6 +2954,15 @@ test('workflow cards distinguish actively starting nodes from queued waiting nod
   assert.equal(webOv.props['data-state'], 'waiting')
   assert.doesNotMatch(textContent(nodeOf(soa.directory)), /等待 zwbg-soa 就绪/)
   assert.doesNotMatch(textContent(webOv), /等待前置就绪（zwbg-soa）/)
+  const sidebarItem = findElement(render(), n => n.props.className === 'f10-item' && hasText(n, web.name))
+  assert.match(textContent(sidebarItem), /等待 zwbg-soa 就绪/)
+  assert.doesNotMatch(textContent(sidebarItem), /正在启动/)
+  assert.ok(findElement(sidebarItem, n => n.props['data-state'] === 'waiting'))
+  assert.ok(hasText(sidebarItem, '停止'))
+  assert.ok(hasText(render(), '运行中 (0)'))
+  const title = findElement(render(), n => n.props.className === 'f10-head-title')
+  assert.match(textContent(title), /1 启动中1 等待中/)
+  assert.doesNotMatch(textContent(title), /运行中|全部未启动/)
 })
 
 test('folder secondary drawers open logs, node/app config, and events history without leaving group view', async () => {

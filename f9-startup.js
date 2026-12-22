@@ -245,7 +245,7 @@ export function withF9Startup(runner, {
       const existing = checkInstance(node)
       if (node.restart || !existing) {
         job.message = (node.restart ? '正在重启 ' : '正在启动 ') + app.name
-        const launchOptions = { ...options, signal }
+        const launchOptions = { ...options, signal, f9Probe: node.probe }
         await (node.restart ? runner.restart(app, launchOptions) : runner.start(app, launchOptions))
         signal.throwIfAborted()
       }

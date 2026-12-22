@@ -1,4 +1,6 @@
+import { createHash } from 'node:crypto'
 import { closeSync, openSync, readSync, statSync, watch } from 'node:fs'
+import { lstat, readFile, readdir } from 'node:fs/promises'
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { appendXml, escapeXml, pomElements, withTomcatConfiguration, xmlChild as child } from './maven-xml.js'
 
@@ -117,47 +119,145 @@ export function withTomcatRebelClasspath(source, directory, inherited = false) {
   return result
 }
 
-export function watchJavaChanges(directories, { watchDirectory = watch, onError }) {
+export function watchJavaChanges(directories, { watchDirectory = watch, onError, moduleNames = new Map() }) {
   const watchers = []
+  const roots = []
   const changes = new Map()
-  let revision = 0
-  let unknownChange = 0
-  for (const directory of new Set(directories.filter(path => path && isAbsolute(path)))) {
+  let queued = new Map()
+  let timer
+  let closed = false
+
+  async function compare(root, path, initial) {
+    const absolute = join(root.directory, path)
+    let hash
     try {
-      const watcher = watchDirectory(directory, { recursive: true, persistent: false }, (_event, file) => {
-        if (!file) {
-          unknownChange = ++revision
-          return
+      hash = createHash('sha256').update(await readFile(absolute)).digest('hex')
+    } catch (error) {
+      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') {
+        if (!closed) onError(error, absolute)
+        return
+      }
+    }
+    if (closed) return
+    if (initial) {
+      if (hash) root.baseline.set(path, hash)
+    } else if (root.baseline.get(path) === hash) {
+      changes.delete(absolute)
+    } else {
+      changes.set(absolute, { root, path, hash })
+    }
+  }
+
+  async function collectDirectory(root, path, names) {
+    const directory = join(root.directory, path)
+    try {
+      if (path && !(await lstat(directory)).isDirectory()) return
+      const entries = await readdir(directory, { recursive: true, withFileTypes: true })
+      for (const entry of entries) {
+        if (entry.isFile() && /\.java$/i.test(entry.name)) {
+          names.add(relative(root.directory, join(entry.parentPath, entry.name)))
         }
-        if (!/\.java$/i.test(file)) return
-        const path = relative(directory, resolve(directory, file))
+      }
+    } catch (error) {
+      if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') {
+        if (!closed) onError(error, directory)
+        return
+      }
+    }
+    // 包目录移走或通知未提供文件名时，也要检查原先存在、现在已消失的文件。
+    const prefix = path ? path + sep : ''
+    for (const file of root.baseline.keys()) if (file.startsWith(prefix)) names.add(file)
+    for (const entry of changes.values()) {
+      if (entry.root === root && entry.path.startsWith(prefix)) names.add(entry.path)
+    }
+  }
+
+  async function checkFiles(root, paths, initial = false) {
+    const names = new Set()
+    for (const path of paths || ['']) {
+      if (closed) return
+      if (/\.java$/i.test(path)) names.add(path)
+      else await collectDirectory(root, path, names)
+    }
+    const files = [...names]
+    for (let i = 0; i < files.length && !closed; i += 16) {
+      await Promise.all(files.slice(i, i + 16).map(path => compare(root, path, initial)))
+    }
+  }
+
+  function enqueue(root, path) {
+    if (!path) queued.set(root, null)
+    else {
+      if (!queued.has(root)) queued.set(root, new Set())
+      queued.get(root)?.add(path)
+    }
+  }
+
+  function flush() {
+    clearTimeout(timer)
+    timer = null
+    const batch = queued
+    queued = new Map()
+    for (const [root, paths] of batch) {
+      work = work.then(() => checkFiles(root, paths))
+    }
+    return work
+  }
+
+  for (const directory of new Set(directories.filter(path => path && isAbsolute(path)))) {
+    const root = { directory, baseline: new Map() }
+    try {
+      const watcher = watchDirectory(directory, { recursive: true, persistent: false }, (event, file) => {
+        if (closed || (file && event !== 'rename' && !/\.java$/i.test(file))) return
+        const path = file ? relative(directory, resolve(directory, file)) : ''
         if (isAbsolute(path) || path === '..' || path.startsWith('..' + sep)) return
-        const binaryName = path.slice(0, -5).replace(/[\\/]/g, '.')
-        if (changes.has(binaryName) || changes.size < MAX_TRACKED_JAVA_FILES) {
-          changes.set(binaryName, ++revision)
-        } else {
-          unknownChange = ++revision
-        }
+        enqueue(root, path)
+        // 编辑器一次保存常有多次通知，合并后只读取最终内容。
+        timer ??= setTimeout(flush, 100)
       })
       watcher.on('error', error => {
         watcher.close()
         onError(error, directory)
       })
       watchers.push(watcher)
+      roots.push(root)
     } catch (error) {
       if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') onError(error, directory)
     }
   }
+  const ready = (async () => {
+    for (const root of roots) await checkFiles(root, null, true)
+  })()
+  let work = ready
   return {
-    get pending() { return changes.size > 0 || unknownChange !== 0 },
-    snapshot() { return { changes: new Map(changes), unknownChange } },
-    clearCompiled(snapshot) {
-      for (const [name, version] of snapshot.changes) {
-        if (changes.get(name) === version) changes.delete(name)
+    ready,
+    get pending() { return changes.size > 0 },
+    get files() {
+      const files = []
+      for (const { root, path } of changes.values()) {
+        if (files.length === MAX_TRACKED_JAVA_FILES) break
+        files.push(`${moduleNames.get(root.directory) || basename(root.directory)}/${path.replaceAll('\\', '/')}`)
       }
-      if (unknownChange === snapshot.unknownChange) unknownChange = 0
+      return files.sort()
+    },
+    async snapshot() {
+      await flush()
+      const files = [...changes.values()]
+      return { files, changes: new Set(files.map(({ path }) => path.slice(0, -5).replace(/[\\/]/g, '.'))) }
+    },
+    async clearCompiled(snapshot) {
+      // 只提交编译开始时的内容。期间又保存甚至撤销的文件都要与这份内容比较。
+      for (const { root, path, hash } of snapshot.files) {
+        if (hash) root.baseline.set(path, hash)
+        else root.baseline.delete(path)
+        enqueue(root, path)
+      }
+      await flush()
     },
     close() {
+      closed = true
+      clearTimeout(timer)
+      queued.clear()
       for (const watcher of watchers) watcher.close()
     },
   }

@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createReadStream } from 'node:fs'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { lstat, mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
 import { homedir, tmpdir } from 'node:os'
-import { dirname, isAbsolute, join, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { promisify } from 'node:util'
 import { pomElements, readLocalRepository, xmlChild as child } from './maven-xml.js'
@@ -11,6 +11,27 @@ import { parsePomMetadata, resolvePomPlaceholders } from './maven-model.js'
 
 const runFile = promisify(execFile)
 const SKIP_PROPERTY = 'org.apache.catalina.startup.ContextConfig.jarsToSkip'
+
+// 只用 Maven 记录过的本工程主源码判断，不能从生成类、依赖或匿名内部类反推源码已删除。
+export async function findStaleF9Source(directory) {
+  const target = join(directory, 'target')
+  const src = join(directory, 'src', 'main', 'java')
+  const list = join(target, 'maven-status', 'maven-compiler-plugin', 'compile', 'default-compile', 'inputFiles.lst')
+  const inputs = await readFile(list, 'utf8').catch(() => '')
+  if (!inputs || !(await lstat(target).catch(() => null))?.isDirectory()) return
+  const files = await readdir(src, { recursive: true }).catch(() => null)
+  if (!files) return
+  const current = new Set(files)
+  for (const input of inputs.split(/\r?\n/)) {
+    if (!isAbsolute(input) || !input.endsWith('.java')) continue
+    const path = relative(src, input)
+    if (isAbsolute(path) || path.startsWith('..') || current.has(path)) continue
+    const output = join(target, 'classes', path.slice(0, -5) + '.class')
+    if (!(await stat(output).catch(() => null))?.isFile()) continue
+    // 再核一次，目录读取失败、权限问题和仅大小写不同都不能触发 clean。
+    if (await stat(input).then(() => false, error => error.code === 'ENOENT')) return path
+  }
+}
 
 export function normalizeSkipJars(value = []) {
   if (!Array.isArray(value) || value.some(name => typeof name !== 'string' || !/^[a-zA-Z0-9_][a-zA-Z0-9._+-]*\.jar$/i.test(name))) {

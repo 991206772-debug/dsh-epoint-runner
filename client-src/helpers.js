@@ -463,11 +463,55 @@
       if (rt.status !== 'starting') return ''
       const msg = String(rt.startupMessage || '').trim()
       const prereq = /^等待前置就绪[（(]([^）)]+)[）)]$/.exec(msg)
-      if (prereq) return `等待 ${prereq[1]}`
+      if (prereq) return `等待 ${prereq[1]} 就绪`
       const stepWait = /^等待第\s*\d+\s*步完成[（(]([^）)]+)[）)]$/.exec(msg)
-      if (stepWait) return `等待 ${stepWait[1]}`
+      if (stepWait) return `等待 ${stepWait[1]} 就绪`
       if (/^等待\s+/.test(msg) && !msg.endsWith('就绪')) return msg
       return ''
+    }
+
+    function appDisplayStatus(app) {
+      return getNodeWaitingLabel(app) ? 'waiting' : (app.runtime?.status || 'idle')
+    }
+
+    function hasPendingJavaChanges(runtime, pendingMode) {
+      return runtime.active && runtime.status !== 'stopping' && runtime.jrebel
+        && runtime.javaChangesPending && !runtime.compiling && !pendingMode
+    }
+
+    function javaChangeHint(runtime, message) {
+      if (!runtime.javaChangedFiles?.length) return message
+      return [message, ...runtime.javaChangedFiles].join('\n')
+    }
+
+    function currentCompileState(runtime) {
+      const result = runtime.compileState
+      if (result?.mode === 'classes' && Date.parse(result.finishedAt) < runtime.startedAtMs) return null
+      return result
+    }
+
+    function activeBuildMode(runtime, pendingMode) {
+      return pendingMode || (runtime.compiling ? (runtime.compileState?.mode || 'classes') : '')
+    }
+
+    function hotCompileAction(runtime, mode, expiredAt = 0) {
+      const idle = { state: 'idle', label: '热编译', glyph: 'bolt' }
+      if (mode === 'classes') return { state: 'running', label: '编译中…', glyph: 'refresh' }
+      if (mode) return idle
+      const result = currentCompileState(runtime)
+      if (result?.mode === 'classes' && result.status === 'failed') {
+        return { state: 'failed', label: '重新编译', glyph: 'refresh', title: javaChangeHint(runtime, result.message) }
+      }
+      if (hasPendingJavaChanges(runtime, mode)) {
+        return { state: 'pending', label: '立即编译', glyph: 'bolt', title: javaChangeHint(runtime, '检测到 Java 源码改动，点击热编译') }
+      }
+      if (result?.mode === 'classes' && result.status === 'ok') {
+        const until = Date.parse(result.finishedAt) + 3000
+        if (until > Date.now() && until !== expiredAt) {
+          return { state: 'ok', label: '编译完成', glyph: 'check', title: result.message, until }
+        }
+      }
+      return idle
     }
 
     function shouldShowStartupMessage(app, waitingLabel = '') {

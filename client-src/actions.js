@@ -8,8 +8,8 @@
       const groupSettingsMap = data?.groupSettings || {}
       const [busy, setBusy] = useState(false)
       const [actionError, setActionError] = useState('')
-      const [pendingF9BuildModes, setPendingF9BuildModes] = useState({})
-      const pendingF9BuildRef = useRef(new Set())
+      const [pendingBuildModes, setPendingBuildModes] = useState({})
+      const pendingBuildRef = useRef(new Set())
       const manualDetachedRef = useRef(new Map())
 
       function savePreference(directory, patch) {
@@ -357,9 +357,12 @@
           || (target === 'frontend' && action === 'install')
         if (!targetProject || (!isBackgroundAction && busy) || (!opts.project && pendingSelection)) return
         const targetRuntime = runtimeStore.runtime(targetProject.directory).getSnapshot() || targetProject.runtime
-        const targetF9Building = Boolean(targetRuntime?.compiling || pendingF9BuildRef.current.has(targetProject.directory))
-        if (target === 'backend' && targetProject.framework === 'f9' && targetF9Building
-          && ['start', 'debug', 'restart', 'hot-compile', 'sync-modules', 'clean-modules'].includes(action)) return
+        const buildMode = target === 'backend' && ({
+          'hot-compile': 'classes', 'hot-deploy-jar': 'jar', 'sync-modules': 'sync', 'clean-modules': 'clean',
+        })[action]
+        const building = targetRuntime?.compiling || pendingBuildRef.current.has(targetProject.directory)
+        if (target === 'backend' && building && (buildMode
+          || (targetProject.framework === 'f9' && ['start', 'debug', 'restart'].includes(action)))) return
         // 单应用启动前检查项目组工作流中是否存在尚未运行的前置依赖，有则弹出确认弹窗让人决定按序联启或仅单启
         if ((action === 'start' || action === 'debug') && !opts.solo && !opts.asDependency
           && !(target === 'frontend' && !isFeApp)) {
@@ -379,12 +382,9 @@
           }
         }
         if (opts.openLogs) selectApp(targetProject, 'logs')
-        const trackF9Build = target === 'backend' && targetProject.framework === 'f9'
-          && (action === 'sync-modules' || action === 'clean-modules')
-        if (trackF9Build) {
-          const modeLabel = action === 'clean-modules' ? 'clean' : 'sync'
-          pendingF9BuildRef.current.add(targetProject.directory)
-          setPendingF9BuildModes(prev => ({ ...prev, [targetProject.directory]: modeLabel }))
+        if (buildMode) {
+          pendingBuildRef.current.add(targetProject.directory)
+          setPendingBuildModes(prev => ({ ...prev, [targetProject.directory]: buildMode }))
         }
         if (!isBackgroundAction) setBusy(true)
         setActionError('')
@@ -405,12 +405,13 @@
           if (['start', 'debug', 'stop', 'restart'].includes(action)) {
             refreshPorts()
           }
+          return result
         } catch (error) {
           setActionError(error.message)
         } finally {
-          if (trackF9Build) {
-            pendingF9BuildRef.current.delete(targetProject.directory)
-            setPendingF9BuildModes(prev => {
+          if (buildMode) {
+            pendingBuildRef.current.delete(targetProject.directory)
+            setPendingBuildModes(prev => {
               if (!Object.hasOwn(prev, targetProject.directory)) return prev
               const next = { ...prev }
               delete next[targetProject.directory]
@@ -546,7 +547,7 @@
       }
 
       return { busy, actionError, setActionError, savePreference, act, runFolderSubset, runFolderSequence, startF10Pair,
-        stopFolderApps, findAppPrerequisites, getEffectiveGroupStartup, pendingF9BuildModes,
+        stopFolderApps, findAppPrerequisites, getEffectiveGroupStartup, pendingBuildModes,
         manualDetachedRef, copyText, openInExplorer, triggerRefresh, showToast }
     }
 

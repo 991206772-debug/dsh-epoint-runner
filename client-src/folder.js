@@ -168,13 +168,13 @@
     function FolderView({ runtimeStore, navigation, actions, monitor, menus, editorRef, startupPreview,
       folderPath, folderTab, setFolderTab, scrollToPipeRef, folderLogDir = '', setFolderLogDir = () => {}, confirmOpen }) {
       const { sessionId, workspace } = runtimeStore
-      const { assembledFolders, activeAppCount } = useProjectTree(runtimeStore)
+      const { assembledFolders, runningAppCount } = useProjectTree(runtimeStore)
       const activeFolderObj = assembledFolders.find(item => normKey(item.path) === normKey(folderPath))
       const groupSettingsMap = runtimeStore.catalog.getSnapshot()?.groupSettings || {}
       const connectionError = usePartition(runtimeStore.connection)
       const conflictByPort = useConflicts(monitor)
       const { selectApp, selectFolderView, mobileListOpen, setMobileListOpen, showSidebar, openSettingsModal } = navigation
-      const { busy, actionError, pendingF9BuildModes, triggerRefresh, runFolderSequence, act, startF10Pair, stopFolderApps } = actions
+      const { busy, actionError, pendingBuildModes, triggerRefresh, runFolderSequence, act, startF10Pair, stopFolderApps } = actions
       const { openCtxMenu, openCtxMenuAtButton, buildAppMenuItems, buildFolderMenuItems } = menus
       const requests = useRequests(runtimeStore)
       const [groupDraft, setGroupDraft] = useState(null)
@@ -184,7 +184,8 @@
       const [dbReplaceDraft, setDbReplaceDraft] = useState({ open: false, fromHostPort: '', toHostPort: '', busy: false, notice: null })
       const [dagSelectedDir, setDagSelectedDir] = useState('')
       const [dagConnectDraft, setDagConnectDraft] = useState(null)
-      const [dagDismissedRecMap, setDagDismissedRecMap] = useState({})
+      const [seenRecommendations, setSeenRecommendations] = useState(() => readPrefs().seenWorkflowEdges?.[groupKeyFor(folderPath)])
+      const [recommendationsOpen, setRecommendationsOpen] = useState(false)
       const [dagHoverEdgeKey, setDagHoverEdgeKey] = useState('')
       const [dagEdgeNotice, setDagEdgeNotice] = useState(null)
       const [configDrawerDir, setConfigDrawerDir] = useState('')
@@ -379,6 +380,7 @@
           if (!request.current()) return false
           const gKey = res.groupKey || groupKeyFor(folderObj.path)
           runtimeStore.saveGroup(gKey, res.groupSettings || body)
+          rememberRecommendations(false)
           setGroupDraft(null)
           setDagEdgeNotice(null)
           setGroupNotice({
@@ -662,6 +664,11 @@
       const gKey = groupKeyFor(folder.path)
       const folderAppByDir = new Map(folder.apps.map(a => [a.directory, a]))
       const folderActiveApps = folder.apps.filter(a => a.runtime?.active)
+      const statusCounts = new Map()
+      for (const app of folder.apps) {
+        const status = appDisplayStatus(app)
+        if (status !== 'idle' && status !== 'stopped') statusCounts.set(status, (statusCounts.get(status) || 0) + 1)
+      }
       const folderEvents = folder.events || []
       const hasF9InFolder = folder.apps.some(a => a.framework === 'f9')
       const activeGroupDraft = (groupDraft && normKey(groupDraft.folderPath) === normKey(folder.path))
@@ -685,7 +692,7 @@
       const enabledAppCount = activeDirs.length
       const enabledActiveCount = activeApps.filter(a => a.runtime?.active).length
       const anyPartialActive = enabledActiveCount > 0 && enabledActiveCount < enabledAppCount
-      const allRunning = enabledAppCount > 0 && enabledActiveCount === enabledAppCount
+      const allEnabledActive = enabledAppCount > 0 && enabledActiveCount === enabledAppCount
       const folderBusyDisable = busy || folder.apps.some(a => a.runtime?.status === 'stopping' || Boolean(a.runtime?.installing))
       const nameCounts = new Map()
       for (const a of folder.apps) nameCounts.set(a.name, (nameCounts.get(a.name) || 0) + 1)
@@ -703,9 +710,18 @@
           simEdges.push({ from: rec.from, to: rec.to })
         }
       }
-      const recChainLabels = buildWorkflowChainLabels(unconfirmedRecEdges, folderAppByDir)
-      const recDismissed = Boolean(dagDismissedRecMap[gKey])
-      const visibleSuggestedEdges = recDismissed ? [] : unconfirmedRecEdges
+      // 已有编排只在工具栏按需查看推荐，不让未采纳的应用参与画布排版。
+      const autoPreview = effStartup.source === 'default' && !Array.isArray(seenRecommendations)
+      const showRecommendations = unconfirmedRecEdges.length > 0 && (autoPreview || recommendationsOpen)
+      const visibleSuggestedEdges = autoPreview ? unconfirmedRecEdges : []
+      const recChainLabels = buildWorkflowChainLabels(visibleSuggestedEdges, folderAppByDir)
+      const recKeys = unconfirmedRecEdges.map(e => edgeKey(groupKeyFor(e.from), groupKeyFor(e.to)))
+      const hasNewRecommendations = Array.isArray(seenRecommendations) && recKeys.some(key => !seenRecommendations.includes(key))
+      function rememberRecommendations(open) {
+        setRecommendationsOpen(open)
+        setSeenRecommendations(recKeys)
+        writePrefs({ seenWorkflowEdges: { ...readPrefs().seenWorkflowEdges, [gKey]: recKeys } })
+      }
       const customPositions = dagPositionsMap[gKey] ?? readDagLayout(gKey)
       const hasCustomDagPositions = Object.keys(customPositions).some(d => folderAppByDir.has(d))
 
@@ -772,12 +788,7 @@
       const acceptAllSuggestedEdges = () => {
         if (!unconfirmedRecEdges.length) return
         setDagEdgeNotice(null)
-        setDagDismissedRecMap(prev => {
-          if (!prev[gKey]) return prev
-          const next = { ...prev }
-          delete next[gKey]
-          return next
-        })
+        setRecommendationsOpen(false)
         updateGroupDraft(folder, base => {
           const curCanvas = new Set(base.startup.canvasDirs || allFolderDirs.filter(d => !(base.startup.disabled || []).includes(d)))
           const merged = [...(base.startup.edges || [])]
@@ -1218,13 +1229,13 @@
           !isAct ? h('button', {
             type: 'button',
             className: 'f10-btn f10-btn--sm' + (needDeps ? '' : ' f10-btn--primary'),
-            disabled: busy || installing || (app.framework === 'f9' && Boolean(rt.compiling || pendingF9BuildModes[app.directory])),
+            disabled: busy || installing || (app.framework === 'f9' && Boolean(rt.compiling || pendingBuildModes[app.directory])),
             onClick: () => { void act('start', { project: app }) },
           }, icon('play'), '启动') : null,
           isAct ? h('button', {
             type: 'button',
             className: 'f10-btn f10-btn--sm',
-            disabled: busy || rt.status === 'stopping' || (app.framework === 'f9' && Boolean(rt.compiling || pendingF9BuildModes[app.directory])),
+            disabled: busy || rt.status === 'stopping' || (app.framework === 'f9' && Boolean(rt.compiling || pendingBuildModes[app.directory])),
             onClick: () => { void act('restart', { project: app }) },
           }, icon('restart'), '重启') : null,
           isAct ? h('button', {
@@ -1421,7 +1432,7 @@
       const startAllBtnLabel = canPairQuick
         ? (pairPartial ? '补启（含前端）' : '联启（含前端）')
         : enabledAppCount === 0
-          ? (unconfirmedRecEdges.length > 0 ? '编排联启 · 发现推荐' : '编排联启')
+          ? (visibleSuggestedEdges.length > 0 ? '编排联启 · 发现推荐' : '编排联启')
           : anyPartialActive
             ? '补启联启'
             : (hasConfirmedEdges ? `联动启动 (${enabledAppCount})` : `并行联启 (${enabledAppCount})`)
@@ -1438,17 +1449,24 @@
             h('h2', null, folder.name),
             h('span', { className: 'f10-badge' }, `${folder.apps.length} 个应用`),
             enabledAppCount > 0 ? h('span', { className: 'f10-badge f10-badge--accent' }, `联启 ${enabledAppCount}`) : null,
-            folderActiveApps.length > 0
-              ? h('span', { className: 'f10-badge f10-badge--ok' }, `${folderActiveApps.length} 运行中`)
+            statusCounts.size > 0
+              ? ['running', 'starting', 'waiting', 'waiting-debugger', 'stopping', 'failed'].map(status => {
+                const count = statusCounts.get(status)
+                if (!count) return null
+                const label = status === 'waiting' ? '等待中' : (status === 'starting' ? '启动中' : states[status])
+                return h('span', {
+                  key: status, className: 'f10-badge ' + (status === 'running' ? 'f10-badge--ok' : 'f10-badge--warn'),
+                }, `${count} ${label}`)
+              })
               : h('span', { className: 'f10-badge' }, '全部未启动')),
           h('div', { className: 'f10-path', title: folder.path }, folder.path)),
         h('div', { className: 'f10-head-actions' },
           h('button', {
             type: 'button',
             className: 'f10-btn f10-btn--primary',
-            disabled: folderBusyDisable || (enabledAppCount > 0 && allRunning),
-            title: allRunning
-              ? '联启清单中的应用均在运行中'
+            disabled: folderBusyDisable || allEnabledActive,
+            title: allEnabledActive
+              ? '联启清单中没有需要补启的应用'
               : (enabledAppCount === 0 && !canPairQuick
                 ? '尚未编排联启清单，请在下方联启画布中把需要联启的应用加入画布'
                 : (hasConfirmedEdges ? '按画布依赖顺序联启已编排的应用' : '并行启动联启画布内的应用')),
@@ -1517,7 +1535,6 @@
       const selectedProbe = selectedOpt.probe || {}
       const selectedIsF9 = selectedNodeApp?.framework === 'f9'
       const hasWorkflowGraph = dagLayout.connectedDirs.length > 0
-      const trayDirs = disabledDirs.filter(d => !dagLayout.previewOnlyDirs.has(d))
       const showCanvasStage = hasWorkflowGraph || activeApps.length > 0
       const stageNodeDirs = [...new Set([...dagLayout.connectedDirs, ...(hasWorkflowGraph ? [] : dagLayout.independentDirs)])]
 
@@ -1558,18 +1575,15 @@
         h('div', { className: 'f10-flow-toolbar-right' },
           h('div', { className: 'f10-flow-legend' },
             h('span', { className: 'f10-flow-legend-item' }, h('span', { className: 'f10-flow-legend-line' }), '悬停线断开'),
-            unconfirmedRecEdges.length > 0 && !recDismissed
+            visibleSuggestedEdges.length > 0
               ? h('span', { className: 'f10-flow-legend-item' }, h('span', { className: 'f10-flow-legend-line f10-flow-legend-line--rec' }), '虚线待采纳')
               : null),
-          recDismissed && unconfirmedRecEdges.length > 0 ? h('button', {
+          !showRecommendations && unconfirmedRecEdges.length > 0 ? h('button', {
             type: 'button',
             className: 'f10-btn f10-btn--sm',
-            onClick: () => setDagDismissedRecMap(prev => {
-              const next = { ...prev }
-              delete next[gKey]
-              return next
-            }),
-          }, icon('bolt'), `显示推荐 (${unconfirmedRecEdges.length})`) : null,
+            onClick: () => rememberRecommendations(true),
+          }, icon('bolt'), `查看推荐 (${unconfirmedRecEdges.length})`,
+          hasNewRecommendations ? h('span', { className: 'f10-badge f10-badge--accent' }, '有新推荐') : null) : null,
           h('button', {
             type: 'button',
             className: 'f10-btn f10-btn--sm',
@@ -1579,16 +1593,25 @@
           }, icon('layout'), '自动整理'))),
 
       /* 推荐摘要条（只展示真实匹配链路，绝不凑无关应用） */
-      unconfirmedRecEdges.length > 0 && !recDismissed ? h('div', { className: 'f10-suggest-bar' },
+      showRecommendations ? h('div', { className: 'f10-suggest-bar' },
         h('div', { style: { minWidth: 0, flex: '1 1 260px', display: 'flex', alignItems: 'center', gap: '4px', flexWrap: 'wrap' } },
-          h('strong', null, '自动匹配到联启链路：'),
+          h('strong', null, autoPreview ? '自动匹配到联启链路：' : '推荐依赖'),
           h('span', { className: 'f10-suggest-chains' },
-            recChainLabels.map((lbl, idx) => h('span', { key: idx, className: 'f10-suggest-chain-pill' }, lbl)))),
+            autoPreview
+              ? recChainLabels.map((lbl, idx) => h('span', { key: idx, className: 'f10-suggest-chain-pill' }, lbl))
+              : unconfirmedRecEdges.map(edge => {
+                const label = `${folderAppByDir.get(edge.from).name} → ${folderAppByDir.get(edge.to).name}`
+                return h('button', {
+                  key: edgeKey(edge.from, edge.to), type: 'button', className: 'f10-btn f10-btn--sm',
+                  title: [edge.reason, edge.warning].filter(Boolean).join(' · '),
+                  onClick: () => acceptSingleSuggestedEdge(edge),
+                }, `采纳 ${label}${edge.warning ? ' ⚠' : ''}`)
+              }))),
         h('div', { style: { display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' } },
           h('button', {
             type: 'button',
             className: 'f10-btn f10-btn--sm',
-            onClick: () => setDagDismissedRecMap(prev => ({ ...prev, [gKey]: true })),
+            onClick: () => rememberRecommendations(false),
           }, '忽略推荐'),
           h('button', {
             type: 'button',
@@ -1789,9 +1812,9 @@
         ref: dagTrayRef,
         className: 'f10-flow-tray-section f10-flow-tray-dock' + (dagTrayDropReady ? ' f10-flow-tray-dock--drop' : ''),
       },
-      h('div', { className: 'f10-flow-tray-dock-label' }, `可添加应用 (${trayDirs.length})`),
-      trayDirs.length > 0 ? h('div', { className: 'f10-flow-tray-grid' },
-        trayDirs.map(dir => {
+      h('div', { className: 'f10-flow-tray-dock-label' }, `可添加应用 (${disabledDirs.length})`),
+      disabledDirs.length > 0 ? h('div', { className: 'f10-flow-tray-grid' },
+        disabledDirs.map(dir => {
           const app = folderAppByDir.get(dir)
           if (!app) return null
           const dup = (nameCounts.get(app.name) || 0) > 1
@@ -1905,14 +1928,14 @@
               h('div', { className: 'f10-stage-head-left' },
                 h('span', { className: 'f10-stage-num' }, `联启清单 · 并行启动 (${activeApps.length})`),
                 h('span', { className: 'f10-stage-hint' }, '已加入画布，无前后依赖，联启时同时拉起')),
-              unconfirmedRecEdges.length > 0 ? h('button', {
+              visibleSuggestedEdges.length > 0 ? h('button', {
                 type: 'button',
                 className: 'f10-btn f10-btn--sm',
                 onClick: () => selectFolderView(folder, 'overview', { scrollToPipe: true }),
-              }, icon('bolt'), `检测到 ${unconfirmedRecEdges.length} 条推荐依赖 →`) : null),
+              }, icon('bolt'), `检测到 ${visibleSuggestedEdges.length} 条推荐依赖 →`) : null),
             overviewTopo.independentDirs.map(d => folderAppByDir.get(d)).filter(Boolean).map(app => renderOverviewAppCard(app)))
             : h('div', { className: 'f10-suggest-bar' },
-              h('span', null, unconfirmedRecEdges.length > 0
+              h('span', null, visibleSuggestedEdges.length > 0
                 ? `尚未配置联启清单（检测到推荐依赖：${recChainLabels.join('；')}，可在上方画布一键采纳）`
                 : '尚未配置联启清单 · 在上方画布加入需要联启的应用，或下方按需单独启动。'))),
         disabledDirs.length > 0 ? h('section', { className: 'f10-stage-group' + (activeApps.length > 0 ? ' f10-stage-group--disabled' : '') },
@@ -2092,6 +2115,15 @@
             }), false, 'group-jvm-mem', effF9.jvmMemoryOptions ? '本组覆写' : '继承全局'))) : null)
 
       const logDrawerApp = folderLogDir ? (folderAppByDir.get(folderLogDir) || null) : null
+      // 只调整标签顺序，当前日志始终由用户选中的目录决定。
+      function orderedLogTabs() {
+        const priority = { running: 0, starting: 0, 'waiting-debugger': 0, failed: 1, waiting: 2, stopping: 3 }
+        const stageByDir = new Map()
+        effStartup.stages.forEach((stage, index) => stage.forEach(dir => stageByDir.set(dir, index)))
+        return folder.apps.map(item => ({
+          item, status: appDisplayStatus(item), stage: stageByDir.get(item.directory) ?? effStartup.stages.length,
+        })).sort((a, b) => (priority[a.status] ?? 4) - (priority[b.status] ?? 4) || a.stage - b.stage)
+      }
       const configDrawerApp = configDrawerDir ? (folderAppByDir.get(configDrawerDir) || null) : null
       const logDrawerNode = logDrawerApp ? h('section', {
         className: 'f10-log-drawer' + (logDrawerTall ? ' f10-log-drawer--tall' : ''),
@@ -2100,9 +2132,7 @@
       },
       h('div', { className: 'f10-log-drawer-head' },
         h('div', { className: 'f10-log-drawer-tabs', role: 'tablist', 'aria-label': '切换应用日志' },
-          folder.apps.map(item => {
-            const wLbl = getNodeWaitingLabel(item)
-            const st = wLbl ? 'waiting' : (item.runtime?.status || 'idle')
+          orderedLogTabs().map(({ item, status }) => {
             const isSel = item.directory === logDrawerApp.directory
             return h('button', {
               key: item.directory,
@@ -2112,7 +2142,7 @@
               'aria-selected': isSel ? 'true' : 'false',
               onClick: () => setFolderLogDir(item.directory),
             },
-            h('span', { className: 'f10-dot', 'data-state': st }),
+            h('span', { className: 'f10-dot', 'data-state': status }),
             item.name)
           })),
         h('div', { className: 'f10-log-drawer-actions' },
@@ -2194,7 +2224,7 @@
           h('button', {
             type: 'button', className: 'f10-btn f10-btn--sm',
             onClick: () => setMobileListOpen(open => !open),
-          }, mobileListOpen ? '收起列表' : `切换文件夹 (${assembledFolders.length} · ${activeAppCount} 运行中)`),
+          }, mobileListOpen ? '收起列表' : `切换文件夹 (${assembledFolders.length} · ${runningAppCount} 运行中)`),
           h('button', { type: 'button', className: 'f10-btn f10-btn--sm', onClick: triggerRefresh }, icon('refresh'), '刷新')) : null,
         folderHeader,
         folderTabsBar,

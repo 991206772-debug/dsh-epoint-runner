@@ -908,6 +908,58 @@
   font-size: 11.5px;
 }
 
+.f10-compile {
+  min-width: 8.4em;
+  white-space: nowrap;
+}
+
+.f10-btn.f10-compile[data-compile=pending],
+.f10-compile-pending {
+  background: #ffb43d;
+  border-color: #e99714;
+  color: #382100;
+  font-weight: 700;
+}
+
+.f10-compile[data-compile=pending]::after {
+  content: '';
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.f10-compile[data-compile=running]:disabled {
+  opacity: 1;
+  cursor: progress;
+  background: var(--f10-accent);
+  border-color: var(--f10-accent);
+  color: var(--f10-accent-ink);
+}
+
+.f10-btn.f10-compile[data-compile=ok] {
+  background: var(--f10-ok);
+  border-color: var(--f10-ok);
+  color: var(--f10-ok-ink);
+}
+
+.f10-btn.f10-compile[data-compile=failed] {
+  background: #bf3434;
+  border-color: #bf3434;
+  color: #fff;
+}
+
+.f10-compile:is([data-compile=pending],[data-compile=ok],[data-compile=failed]):hover:not(:disabled) {
+  filter: brightness(1.06);
+}
+
+.f10-item-sub:has(.f10-compile-pending) .f10-item-state {
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .f10-maven-actions {
   position: relative;
 }
@@ -3725,7 +3777,8 @@
   .f10-smooth-details>summary svg {
     transition: transform .16s ease;
   }
-  .f10-spin {
+  .f10-spin,
+  .f10-compile[data-compile=running] svg {
     animation: f10spin 1.1s linear infinite;
   }
 }

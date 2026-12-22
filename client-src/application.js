@@ -117,12 +117,12 @@
     function ApplicationView({ runtimeStore, project, activeFolderObj, navigation, actions, monitor, directories,
       editorRef, activeTab, setActiveTab, pendingSelection, modalMode, cleanDialog, setCleanDialog }) {
       const { sessionId, clock } = runtimeStore
-      const { projects, assembledFolders, activeAppCount } = useProjectTree(runtimeStore)
+      const { projects, assembledFolders, runningAppCount } = useProjectTree(runtimeStore)
       const { envSummary } = runtimeStore.catalog.getSnapshot()
       const globalDefaultDebugPort = envSummary?.defaultDebugPort || 5005
       const { showSidebar, sidebarCollapsed, setSidebarCollapsed, mobileListOpen, setMobileListOpen,
         selectFolderView, openSettingsModal } = navigation
-      const { busy, actionError, setActionError, pendingF9BuildModes, manualDetachedRef,
+      const { busy, actionError, setActionError, pendingBuildModes, manualDetachedRef,
         act, startF10Pair, triggerRefresh } = actions
       const { setPendingKillPort, killPortBusy } = monitor
       const { removeApps } = directories
@@ -146,8 +146,8 @@
       const mavenTopology = profileTopologies && Object.hasOwn(profileTopologies, mavenProfile)
         ? profileTopologies[mavenProfile] : project?.maven
       const f9Modules = mavenTopology?.relatedModules || []
-      const pendingF9BuildMode = project?.framework === 'f9' ? (pendingF9BuildModes[project.directory] || '') : ''
-      const f9BuildMode = pendingF9BuildMode || (project?.framework === 'f9' && runtime?.compiling ? (runtime?.compileState?.mode || 'sync') : '')
+      const buildMode = activeBuildMode(runtime, pendingBuildModes[project.directory])
+      const f9BuildMode = project.framework === 'f9' ? buildMode : ''
       const f9Building = Boolean(f9BuildMode)
 
       useEffect(() => {
@@ -190,11 +190,15 @@
       const jrebelNeedsRestart = isF9 && appActive && jrebelInput && !jrebelForRun
       const jrebelRestartHint = '当前进程未挂载 JRebel，重启后可热编译'
       const showHotCompile = appActive && appStatus !== 'stopping' && (!isF9 || jrebelForRun || jrebelNeedsRestart)
-      const javaChangesPending = jrebelForRun && runtime.javaChangesPending
-      const hotCompileLabel = runtime?.compiling && !jrebelNeedsRestart
-        ? '编译中…'
-        : javaChangesPending ? '热编译 · 有改动' : '热编译'
-      const hotCompileDisabled = jrebelNeedsRestart || Boolean(runtime?.compiling)
+      // 用实际完成时间计算剩余显示时长，轮询和切换工程都不会重新计时。
+      const [expiredAt, setExpiredCompile] = useState(0)
+      const compile = hotCompileAction(runtime, buildMode, expiredAt)
+      const compileState = currentCompileState(runtime)
+      useEffect(() => {
+        if (!compile.until) return
+        const timer = setTimeout(() => setExpiredCompile(compile.until), Math.max(0, compile.until - Date.now()))
+        return () => clearTimeout(timer)
+      }, [compile.until])
       let jrebelLabel = ''
       if (jrebelReady) {
         jrebelLabel = 'JRebel 就绪' + (runtime.hotloadCount ? ` (${runtime.hotloadCount})` : '')
@@ -206,6 +210,11 @@
       const f9SourceModules = f9Modules.filter(item => item.packaging !== 'pom')
       const mavenMenuOpen = mavenMenuFor === project.directory
       const mavenActionsDisabled = busy || pendingSelection || f9Building || appStatus === 'stopping'
+      const openCleanDialog = () => setCleanDialog({
+        directory: project.directory, name: project.name, modules: f9Modules,
+        profile: mavenProfile, profileLabel: mavenProfile || project.defaultProfile, updateSnapshots: false,
+        stopFailed: appActive && appStatus === 'failed', startedAtMs: runtime.startedAtMs,
+      })
       const detectedTc = project.maven?.toolchain || {}
       const effectiveJavaHome = javaHomeInput.trim() || detectedTc.javaHome || ''
       const effectiveMavenBin = mavenBinInput.trim() || detectedTc.mavenBin || ''
@@ -229,6 +238,23 @@
           void act(action, { openLogs: action !== 'clear-logs' && action !== 'stop' })
         },
       }, icon(glyph), h('span', null, label))
+
+      function hotCompileButton(compact = false) {
+        if (isFe || !showHotCompile) return null
+        const hint = isF9 ? '增量编译 class 触发 JRebel 热加载' : '增量编译后端工程及已引入源码工程的 class，免重启生效'
+        return h('button', {
+          type: 'button',
+          className: 'f10-btn f10-compile' + (compact ? ' f10-btn--sm' : ''),
+          'data-compile': compile.state,
+          'aria-busy': compile.state === 'running',
+          title: jrebelNeedsRestart ? jrebelRestartHint : (compile.title || hint),
+          disabled: busy || pendingSelection || jrebelNeedsRestart || Boolean(buildMode),
+          onClick: event => {
+            event.stopPropagation()
+            void act('hot-compile', { openLogs: true })
+          },
+        }, icon(compile.glyph), h('span', { 'aria-live': 'polite' }, compile.label))
+      }
 
       function renderMavenMenu() {
         const item = (glyph, label, desc, execute, { disabled = false, badge = '', title = '' } = {}) => {
@@ -293,10 +319,7 @@
             items[next]?.focus()
           },
         },
-        item('trash', '清理缓存并重编…', '清旧编译缓存（不删源码），切分支或报错时用', () => setCleanDialog({
-          directory: project.directory, name: project.name, modules: f9Modules,
-          profile: mavenProfile, profileLabel: mavenProfile || project.defaultProfile, updateSnapshots: false,
-        }), {
+        item('trash', '清理缓存并重编…', '清旧编译缓存（不删源码），切分支或报错时用', openCleanDialog, {
           disabled: appActive,
           badge: appActive ? '需先停止服务' : '',
           title: appActive ? '需先停止服务，才能清理缓存并重编' : '清理旧的编译缓存（target 目录）并重新编译，不会删除源码',
@@ -326,6 +349,8 @@
 
       let modalNode = null
       if (cleanDialog?.directory === project.directory) {
+        const stopFailed = cleanDialog.stopFailed && appActive && appStatus === 'failed'
+          && cleanDialog.startedAtMs === runtime.startedAtMs
         const closeCleanDialog = () => {
           setCleanDialog(null)
           mavenButtonRef.current?.focus()
@@ -342,6 +367,7 @@
         },
         h('div', { className: 'f10-modal-head' }, h('h3', { id: 'f10-maven-clean-title' }, '清理缓存并重新编译')),
         h('div', { className: 'f10-modal-body' },
+          stopFailed ? h('div', null, '将先停止 ' + project.name + ' 启动失败后仍在运行的进程，再执行以下重建操作。') : null,
           h('div', null, '仅清理编译缓存（target 目录），不会删除源码和配置文件；完成后需手动启动服务。'),
           h('ol', { className: 'f10-maven-targets' },
             cleanDialog.modules.map(module => h('li', { key: module.directory || module.name, title: module.directory },
@@ -367,10 +393,12 @@
         h('div', { className: 'f10-modal-foot' },
           h('button', { type: 'button', className: 'f10-btn', autoFocus: true, onClick: closeCleanDialog }, '取消'),
           h('button', {
-            type: 'button', className: 'f10-btn f10-btn--primary', disabled: busy || appActive || appStatus === 'stopping' || f9Building,
-            onClick: () => {
+            type: 'button', className: 'f10-btn f10-btn--primary', disabled: mavenActionsDisabled || (appActive && !stopFailed),
+            onClick: async () => {
               setCleanDialog(null)
+              if (stopFailed && (await act('stop'))?.runtime?.active !== false) return
               void act('clean-modules', {
+                project, useForm: true,
                 profile: cleanDialog.profile, updateSnapshots: cleanDialog.updateSnapshots, openLogs: true,
                 expectedModules: cleanDialog.modules.map(module => module.directory),
               })
@@ -381,9 +409,7 @@
       const debug = !isFe ? h(DebugView, { runtimeStore, project, runtime, navigation, actions, form, debugRef,
         activeTab, setActiveTab, pendingSelection, f9Building, modalMode, effectiveDebugSummary,
         runButtons: h(React.Fragment, null,
-          showHotCompile
-            ? btn(hotCompileLabel, 'hot-compile', hotCompileDisabled, 'f10-btn--sm', 'bolt',
-              jrebelNeedsRestart ? jrebelRestartHint : '增量编译 class') : null,
+          hotCompileButton(true),
           appActive ? btn('停止', 'stop', appStatus === 'stopping', 'f10-btn--sm f10-btn--danger', 'stop') : null),
       }) : null
       const mainContent = activeTab === 'debug' && !isFe ? null : h('div', { className: 'f10-main' },
@@ -392,7 +418,7 @@
           type: 'button',
           className: 'f10-btn f10-btn--sm',
           onClick: () => setMobileListOpen(open => !open),
-        }, mobileListOpen ? '收起项目列表' : `切换项目 (${assembledFolders.length} · ${activeAppCount} 运行中)`),
+        }, mobileListOpen ? '收起项目列表' : `切换项目 (${assembledFolders.length} · ${runningAppCount} 运行中)`),
         h('button', {
           type: 'button',
           className: 'f10-btn f10-btn--sm',
@@ -473,17 +499,11 @@
                 onClick: () => void startF10Pair(project, pairedFe, { useCurrentForm: true }),
               }, icon('play'), '启动含前端')
             })(),
-            !isFe && !isF9 && appActive && appStatus !== 'stopping'
-              ? btn(runtime?.compiling ? '编译中…' : '热编译', 'hot-compile', Boolean(runtime?.compiling), 'f10-btn--primary', 'bolt', '增量编译后端工程及已引入源码工程的 class，免重启生效')
-              : null,
+            hotCompileButton(),
             !isFe && !isF9 && appActive && appStatus !== 'stopping'
               && project.hotload?.jarWatchEnabled && project.hotload?.jarWatchPath
               && (project.hotload?.includedBuilds?.length > 0)
-              ? btn('热部署 JAR', 'hot-deploy-jar', Boolean(runtime?.compiling), '', 'bolt')
-              : null,
-            isF9 && showHotCompile
-              ? btn(hotCompileLabel, 'hot-compile', hotCompileDisabled, 'f10-btn--primary', 'bolt',
-                jrebelNeedsRestart ? jrebelRestartHint : '增量编译 class 触发 JRebel 热加载')
+              ? btn('热部署 JAR', 'hot-deploy-jar', Boolean(buildMode), '', 'bolt')
               : null,
             isF9 && appStatus !== 'stopping' && f9Modules.length > 0
               ? btn(f9BuildMode === 'sync' ? '同步中…' : '同步模块', 'sync-modules', f9Building, '', 'refresh', '按依赖顺序将关联源码模块 install 到本地 Maven 仓库')
@@ -639,14 +659,14 @@
         }) : null,
         (runtime?.stages?.length > 0 || typeof runtime?.lastTiming?.lastDurationMs === 'number')
           ? h(StartupTimeline, { runtime, clock }) : null,
-        runtime?.compileState ? h('div', {
+        compileState && !(compileState.status === 'ok' && compile.state === 'pending') ? h('div', {
           className: 'f10-notice ' + (
-            runtime.compileState.status === 'failed' ? 'f10-notice--error'
-              : runtime.compileState.status === 'ok' ? 'f10-notice--ok' : ''
+            compileState.status === 'failed' ? 'f10-notice--error'
+              : compileState.status === 'ok' ? 'f10-notice--ok' : ''
           ),
         },
-        h('span', { title: runtime.compileState.reloadedClasses?.join('\n') }, runtime.compileState.message),
-        !isFe && !isF9 && appActive && !project.hotload?.classfileEnabled && runtime.compileState.status === 'ok'
+        h('span', { title: compileState.reloadedClasses?.join('\n') }, compileState.message),
+        !isFe && !isF9 && appActive && !project.hotload?.classfileEnabled && compileState.status === 'ok'
           ? h('span', { style: { color: 'var(--f10-warn)', fontSize: '11.5px' } },
             '提示：项目未开启 hotload.dev.classfile.enabled=1，热加载不会自动生效，可在项目配置中开启后重启。') : null) : null,
         runtime?.installState ? h('div', {
@@ -725,6 +745,9 @@
             h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
               needFrontendInstall && !appActive
                 ? btn(frontendInstalling ? '安装中…' : '安装依赖', 'install', frontendInstalling, 'f10-btn--sm f10-btn--primary', 'download') : null,
+              isF9 && appStatus === 'failed' ? h('button', {
+                type: 'button', className: 'f10-btn f10-btn--sm', disabled: mavenActionsDisabled, onClick: openCleanDialog,
+              }, appActive ? '停止并重编…' : '清理并重编…') : null,
               activeTab !== 'logs' ? h('button', {
                 type: 'button', className: 'f10-btn f10-btn--sm',
                 onClick: () => setActiveTab('logs'),

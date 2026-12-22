@@ -72,6 +72,7 @@ test('混合组默认跳过后续重复端口，首步并行，等待 F9 自定�
   await tick()
   assert.deepEqual(events.map(e => e[0]), ['f9', 'f10'])
   assert.equal(events[0][1].javaHome, 'group-jdk')
+  assert.equal(events[0][1].f9Probe.path, '/ready')
   assert.deepEqual(events[0][1].skipJars, ['a.jar'])
   assert.equal(events[1][1].javaHome, undefined)
   assert.match(runner.status('frontend').startupMessage, /等待第 1 步完成.*f9.*f10/)

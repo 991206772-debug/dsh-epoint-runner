@@ -164,7 +164,7 @@ export function withFolderStartup(runner, {
       signal.throwIfAborted()
       node.waiting = false
       const state = runner.status(app.directory)
-      const launchOptions = { ...options, signal }
+      const launchOptions = { ...options, signal, f9Probe: node.probe }
       if (!state.active) await runner.start(app, launchOptions)
       else if (plan.restart) {
         await detach(app.directory)

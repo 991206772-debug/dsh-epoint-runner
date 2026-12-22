@@ -249,10 +249,12 @@ test('共用同一启动中的前置，两个并行应用使用各自调试端�
   for (const app of projects) app.maven = { toolchain: { javaHome: 'D:\\Mock JDK', mavenBin: 'D:\\Mock Maven\\bin\\mvn.cmd' } }
   const options = { debug: true, debugPort: 5005, autoDebugPort: true, debugSuspend: false }
   for (const entry of entries) entry.options = options
+  entries[0].probe = { path: '/health', method: 'GET', expect: 'ready' }
   const children = new Map()
   const runner = withF9Startup(createRunner({
     checkMavenLauncher: async () => {}, checkJavaHome: async () => {},
     portBusy: async () => false, listening: async () => true,
+    httpReady: async (_url, port, probe) => port !== soa.port || probe?.path === '/health',
     async spawnTerminal({ cwd, env }) {
       const { promise, resolve } = Promise.withResolvers()
       const output = new PassThrough()

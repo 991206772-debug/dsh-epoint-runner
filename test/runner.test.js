@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rename, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { PassThrough } from 'node:stream'
+import { createServer } from 'node:http'
+import { once } from 'node:events'
 import test from 'node:test'
 import { buildFrontendArguments, buildMavenEnv, createRunner, createTimingsStore, resolveJrebelJvmOption } from '../runner.js'
+import { watchJavaChanges } from '../jrebel.js'
 
 const f9Toolchain = {
   javaHome: 'D:\\jdk8',
@@ -888,11 +891,133 @@ test('F9 Tomcat annotation exclusions preserve local defaults and only affect th
   assert.doesNotMatch(commands.at(-1).env.MAVEN_OPTS, /-Dcatalina\.config/)
 })
 
+test('Java watcher verifies content before reporting saves, nameless events, reverts and deletions', async t => {
+  const { root } = await jrebelFixture(t)
+  const sources = join(root, 'module a', 'src', 'main', 'java')
+  const relative = join('demo', 'Service.java')
+  const file = join(sources, relative)
+  await mkdir(join(sources, 'demo'), { recursive: true })
+  await writeFile(file, 'class Service { int a; }')
+  let notify
+  const errors = []
+  const tracker = watchJavaChanges([sources], {
+    watchDirectory(dir, opts, callback) {
+      notify = callback
+      return { on() {}, close() {} }
+    },
+    onError: error => errors.push(error),
+  })
+  t.after(() => tracker.close())
+  await tracker.ready
+  const check = async (event, path, pending) => {
+    notify(event, path)
+    await tracker.snapshot()
+    assert.equal(tracker.pending, pending, `${event} ${path}`)
+  }
+  await check('change', relative, false)
+  await writeFile(file, 'class Service { int a; }')
+  await check('rename', relative, false)
+  await check('change', null, false)
+  await check('rename', '../outside.java', false)
+  await writeFile(file, 'class Service { int b; }')
+  await check('change', undefined, true)
+  await writeFile(file, 'class Service { int a; }')
+  await check('change', relative, false)
+  await rm(file)
+  await check('rename', null, true)
+  const deletion = await tracker.snapshot()
+  await tracker.clearCompiled(deletion)
+  assert.equal(tracker.pending, false)
+  await writeFile(file, 'class Service { int a; }')
+  await check('rename', relative, true)
+  await rm(file)
+  await check('rename', relative, false)
+  assert.deepEqual(errors, [])
+})
+
+test('real Java watcher ignores timestamps and same-content replacements, detects edits and package moves', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-java-watch-'))
+  const dir = join(root, 'demo')
+  const file = join(dir, 'Example.java')
+  const original = 'class Example { int a; }'
+  await mkdir(dir)
+  await writeFile(file, original)
+  const errors = []
+  const tracker = watchJavaChanges([root], {
+    moduleNames: new Map([[root, 'web']]),
+    onError: error => errors.push(error),
+  })
+  t.after(async () => {
+    tracker.close()
+    await rm(root, { recursive: true, force: true })
+  })
+  const expectFiles = async expected => {
+    for (let i = 0; i < 100 && tracker.files.length !== expected.length; i++) {
+      await new Promise(resolve => setTimeout(resolve, 30))
+    }
+    assert.deepEqual(tracker.files, expected)
+  }
+  await tracker.ready
+  await utimes(file, 1, 1)
+  await writeFile(file + '.tmp', original)
+  await rename(file + '.tmp', file)
+  await new Promise(resolve => setTimeout(resolve, 250))
+  assert.equal(tracker.pending, false)
+  await writeFile(file, 'class Example { int b; }')
+  await expectFiles(['web/demo/Example.java'])
+  await writeFile(file, original)
+  await expectFiles([])
+  await rename(dir, join(root, 'moved'))
+  await expectFiles(['web/demo/Example.java', 'web/moved/Example.java'])
+  await rename(join(root, 'moved'), dir)
+  await expectFiles([])
+  assert.deepEqual(errors, [])
+})
+
+test('Java watcher advances only the compiled snapshot, including reverts during a build and same-named modules', async t => {
+  const { root } = await jrebelFixture(t)
+  const dirs = [join(root, 'web'), join(root, 'lib')]
+  const callbacks = new Map()
+  for (const dir of dirs) {
+    await mkdir(dir, { recursive: true })
+    await writeFile(join(dir, 'Same.java'), 'class Same {}')
+  }
+  const tracker = watchJavaChanges(dirs, {
+    watchDirectory(dir, opts, cb) {
+      callbacks.set(dir, cb)
+      return { on() {}, close() {} }
+    },
+    onError: assert.fail,
+  })
+  t.after(() => tracker.close())
+  await tracker.ready
+  const save = async (dir, text) => {
+    await writeFile(join(dir, 'Same.java'), text)
+    callbacks.get(dir)('change', 'Same.java')
+  }
+  await save(dirs[0], 'class Same { int x; }')
+  const batch = await tracker.snapshot()
+  await save(dirs[0], 'class Same {}')
+  await save(dirs[1], 'class Same { int x; }')
+  await tracker.clearCompiled(batch)
+  assert.equal(tracker.pending, true)
+  await save(dirs[1], 'class Same {}')
+  await tracker.snapshot()
+  assert.equal(tracker.pending, true, 'reverting during compilation still differs from the compiled version')
+  await save(dirs[0], 'class Same { int x; }')
+  await tracker.snapshot()
+  assert.equal(tracker.pending, false)
+})
+
 test('F9 reports Java edits, no-op builds and only matching JRebel reloads', async t => {
   const { root, jdk64Dir, dll64 } = await jrebelFixture(t)
   const directory = join(root, 'web')
   const sourceDirectory = join(directory, 'src', 'main', 'java')
   const dependencySources = join(root, 'local module', 'src', 'main', 'java')
+  const service = join(dependencySources, 'demo', 'Service.java')
+  await mkdir(sourceDirectory, { recursive: true })
+  await mkdir(join(dependencySources, 'demo'), { recursive: true })
+  await writeFile(service, 'class Service {}')
   const app = {
     ...f9Project, directory,
     maven: {
@@ -926,8 +1051,8 @@ test('F9 reports Java edits, no-op builds and only matching JRebel reloads', asy
         async terminate() { child.exit(1) },
       }
       if (spec.argv.includes('compile')) {
-        setImmediate(() => {
-          if (spec.cwd === app.maven.relatedModules[0].directory) editDuringCompile?.()
+        setImmediate(async () => {
+          if (spec.cwd === app.maven.relatedModules[0].directory) await editDuringCompile?.()
           output.write(compileLog + '\n')
           child.exit(exitCode)
         })
@@ -951,10 +1076,18 @@ test('F9 reports Java edits, no-op builds and only matching JRebel reloads', asy
   const dependencyChanged = callbacks.get(dependencySources)
   dependencyChanged('change', 'application.properties')
   assert.equal(Boolean(runner.status(directory).javaChangesPending), false)
+  await writeFile(service, 'class Service { int a; }')
   dependencyChanged('rename', join('demo', 'Service.java'))
+  for (let i = 0; i < 100 && !runner.status(directory).javaChangesPending; i++) {
+    await new Promise(resolve => setTimeout(resolve, 20))
+  }
   assert.equal(runner.status(directory).javaChangesPending, true)
+  assert.deepEqual(runner.status(directory).javaChangedFiles, ['local-module/demo/Service.java'])
   compileLog = '[INFO] Compiling 1 source file to D:/example/classes'
-  editDuringCompile = () => dependencyChanged('change', join('demo', 'Service.java'))
+  editDuringCompile = async () => {
+    await writeFile(service, 'class Service { int b; }')
+    dependencyChanged('change', join('demo', 'Service.java'))
+  }
   const compiled = await runner.hotCompile(app)
   assert.match(compiled.compileState.message, /访问相关功能/)
   assert.equal(compiled.javaChangesPending, true)
@@ -972,6 +1105,7 @@ test('F9 reports Java edits, no-op builds and only matching JRebel reloads', asy
   editDuringCompile = () => serverOutput.write("JRebel: Reloading class 'demo.Service'.\n")
   const reloadedDuringCompile = await runner.hotCompile(app)
   assert.equal(reloadedDuringCompile.javaChangesPending, false)
+  assert.equal(reloadedDuringCompile.javaChangedFiles, undefined)
   assert.deepEqual(reloadedDuringCompile.compileState.reloadedClasses, ['demo.Service'])
   await runner.stop(directory)
   assert.deepEqual([...closed].sort(), [dependencySources, sourceDirectory].sort())
@@ -1483,6 +1617,7 @@ test('F9 recommends memory only from the running JVM evidence', async t => {
   })
   const app = { ...f9Project, maven: { ...f9Project.maven, toolchain: { ...f9Toolchain, javaHome: jdk64Dir } } }
   const { runner, commands, processes } = fixture({
+    httpReady: async () => true,
     checkMavenLauncher: async () => {}, checkJavaHome: async () => {}, checkFileExists: async () => {},
   })
   t.after(() => runner.dispose())
@@ -1756,6 +1891,7 @@ test('tracks structured startup stages, per-module F9 subSteps, failure locking,
   let prebuildExit = 0
   const { runner, processes } = fixture({
     timingsStore: store,
+    httpReady: async () => true,
     checkMavenLauncher: async () => {},
     checkJavaHome: async () => {},
     checkFileExists: async () => {},
@@ -1840,6 +1976,129 @@ test('tracks structured startup stages, per-module F9 subSteps, failure locking,
   assert.equal(failedSync?.subSteps?.[0]?.status, 'failed')
 })
 
+function f9StartupFixture(t, options = {}) {
+  const model = fixture({
+    checkMavenLauncher: async () => {}, checkJavaHome: async () => {}, checkFileExists: async () => {},
+    ...options,
+  })
+  t.after(() => model.runner.dispose())
+  return model
+}
+
+test('F9 keeps a failed context failed even if Tomcat listens and an earlier check succeeds late', async t => {
+  const pending = Promise.withResolvers()
+  const store = createTimingsStore()
+  const { runner, processes } = f9StartupFixture(t, { timingsStore: store, httpReady: () => pending.promise })
+  await runner.start(f9Project)
+  const child = processes[0]
+  child.output.write('[INFO] Running war on http://localhost:8080/epoint-web\n')
+  child.output.write('Caused by: java.lang.NoClassDefFoundError: demo/OldAction$1\nCaused by: java.lang.ClassNotFoundException: demo.OldAction$1\n')
+  child.output.write('#### 20261222 | org.springframework.boot.SpringApplication.reportFailure | ERROR | Application run failed\n')
+  child.output.write('严重: Context [/epoint-web] startup failed due to previous errors\n信息: Starting ProtocolHandler ["http-bio-8080"]\n')
+  pending.resolve(true)
+  await tick()
+  const state = runner.status(f9Project.directory)
+  assert.equal(state.status, 'failed')
+  assert.equal(state.active, true)
+  assert.match(state.error, /找不到类 demo\.OldAction\$1/)
+  assert.equal(state.readyAtMs, null)
+  assert.equal(state.stages.find(stage => stage.id === 'boot').status, 'failed')
+  assert.equal(state.recentEvents.some(e => e.text.startsWith('已就绪')), false)
+  assert.equal(store.get(f9Project.directory), null)
+  child.exit(0)
+  await tick()
+  const ended = runner.status(f9Project.directory)
+  assert.equal(ended.status, 'failed')
+  assert.equal(ended.active, false)
+  assert.match(ended.error, /demo\.OldAction\$1/)
+})
+
+test('F9 distinguishes fatal startup messages from unrelated errors and can stop a failed JVM', async t => {
+  const { runner, processes } = f9StartupFixture(t, { httpReady: async () => true })
+  await runner.start(f9Project)
+  processes[0].output.write('JRebel: ERROR cannot process class\n严重: Context [/other] startup failed due to previous errors\n')
+  assert.equal(runner.status(f9Project.directory).status, 'starting')
+  processes[0].output.write('SEVERE: Context [/epoint-web] startup failed due to previous errors\nServer startup in 9000 ms\n')
+  await tick()
+  assert.equal(runner.status(f9Project.directory).status, 'failed')
+  assert.equal((await runner.stop(f9Project.directory)).status, 'stopped')
+  await runner.start(f9Project)
+  processes[1].output.write('ERROR org.springframework.boot.SpringApplication - Application run failed\nCaused by: java.sql.SQLException: database unavailable\n')
+  assert.match(runner.status(f9Project.directory).error, /database unavailable/)
+  processes[1].exit(1)
+  await tick()
+  assert.match(runner.status(f9Project.directory).error, /database unavailable/)
+})
+
+test('F9 refuses 404 and 500 even after ProtocolHandler and accepts a working context', async t => {
+  let code = 404
+  const server = createServer((_req, res) => { res.writeHead(code); res.end() })
+  server.listen(0, '127.0.0.1')
+  await once(server, 'listening')
+  t.after(() => server.close())
+  const port = server.address().port
+  const app = { ...f9Project, port, url: 'http://localhost:' + port + '/epoint-web/' }
+  const { runner, processes } = f9StartupFixture(t)
+  await runner.start(app)
+  const output = processes[0].output
+  for (const [status, line] of [[404, 'Running war on ' + app.url], [500, 'Starting ProtocolHandler http-bio']]) {
+    code = status
+    output.write(line + '\n')
+    await once(server, 'request')
+    await new Promise(resolve => setTimeout(resolve, 20))
+    assert.equal(runner.list()[0].status, 'starting')
+  }
+  code = 200
+  runner.status(app.directory)
+  await once(server, 'request')
+  await new Promise(resolve => setTimeout(resolve, 20))
+  assert.equal(runner.status(app.directory).status, 'running')
+})
+
+test('F9 only rebuilds the Web project for an orphaned compiler input, before launching the JVM', async t => {
+  const directory = await mkdtemp(join(tmpdir(), 'f9 stale '))
+  t.after(() => rm(directory, { recursive: true, force: true }))
+  const src = join(directory, 'src', 'main', 'java', 'demo')
+  const classes = join(directory, 'target', 'classes', 'demo')
+  const compiler = join(directory, 'target', 'maven-status', 'maven-compiler-plugin', 'compile', 'default-compile')
+  for (const path of [src, classes, compiler]) await mkdir(path, { recursive: true })
+  await writeFile(join(src, 'Live.java'), 'class Live {}')
+  for (const name of ['Live', 'Old', 'Generated']) await writeFile(join(classes, name + '.class'), 'class')
+  const list = join(compiler, 'inputFiles.lst')
+  const entries = [join(src, 'Live.java'), join(src, 'Gone.java'), join(directory, 'generated', 'demo', 'Generated.java')]
+  await writeFile(list, entries.join('\r\n'))
+  const app = { ...f9Project, directory }
+  const { runner, commands, processes } = f9StartupFixture(t)
+  await runner.start(app)
+  assert.equal(commands.length, 1)
+  assert.ok(commands[0].argv.includes('tomcat7:run'))
+  await runner.stop(directory)
+  await writeFile(list, [...entries, join(src, 'Old.java')].join('\r\n'))
+  const start = runner.start(app, { profile: 'micro', debug: true, syncModules: false })
+  await waitForProcess(2)
+  assert.deepEqual(commands[1].argv.slice(-2), ['clean', 'compile'])
+  assert.ok(commands[1].argv.includes('-N'))
+  assert.ok(commands[1].argv.includes('-Pmicro'))
+  assert.equal(commands[1].cwd, directory)
+  assert.doesNotMatch(commands[1].env.MAVEN_OPTS, /jdwp|jrebel/i)
+  processes[1].exit(0)
+  await start
+  assert.ok(commands[2].argv.includes('tomcat7:run'))
+  assert.match(commands[2].env.MAVEN_OPTS, /jdwp/)
+  assert.match(runner.status(directory, true).logs.join('\n'), /Old\.java/)
+  await runner.stop(directory)
+  const failed = runner.start(app)
+  await waitForProcess(4)
+  processes[3].exit(1)
+  assert.equal((await failed).status, 'failed')
+  assert.equal(commands.length, 4)
+
+  async function waitForProcess(count) {
+    for (let i = 0; processes.length < count && i < 200; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    assert.equal(processes.length, count)
+  }
+})
+
 test('F9 does not mark running on early TCP bind before HTTP/ProtocolHandler ready and keeps previousTiming snapshot', async t => {
   const store = createTimingsStore()
   let httpOk = false
@@ -1895,9 +2154,13 @@ test('F9 does not mark running on early TCP bind before HTTP/ProtocolHandler rea
   assert.equal(runner.status(reactorProj.directory).status, 'starting')
   assert.equal(runner.status(reactorProj.directory).readyDurationMs, null)
 
-  // 收到 Starting ProtocolHandler 且端口监听后才真正停表
+  // Tomcat 已开启端口也必须等应用自身通过 HTTP 检查。
   processes.at(-1).output.write('INFO: Starting ProtocolHandler ["http-bio-8080"]\n')
   await tick()
+  assert.equal(runner.status(reactorProj.directory).status, 'starting')
+  httpOk = true
+  await tick()
+  runner.status(reactorProj.directory)
   await new Promise(resolve => setTimeout(resolve, 25))
   const firstReady = runner.status(reactorProj.directory)
   assert.equal(firstReady.status, 'running')

@@ -111,7 +111,7 @@
         }
         return [...map.values()]
       }
-      return { projects, projectByDir, assembledFolders: folders(), activeAppCount: projects.filter(p => p.runtime?.active).length }
+      return { projects, projectByDir, assembledFolders: folders(), runningAppCount: projects.filter(p => p.runtime?.status === 'running').length }
     }
 
     function withoutLogs(value) {
