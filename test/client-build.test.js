@@ -35,7 +35,7 @@ test('client assembly is byte stable across line endings and --check never rewri
   assert.equal(result.status, 0, result.stderr)
   const dir = await mkdtemp(join(tmpdir(), 'client build '))
   t.after(() => rm(dir, { recursive: true, force: true }))
-  for (const name of ['scripts', 'client-src']) await cp(join(root, name), join(dir, name), { recursive: true })
+  for (const name of ['scripts', 'client-src', 'log-filter.js']) await cp(join(root, name), join(dir, name), { recursive: true })
   const output = join(dir, 'client.js')
   const expected = (await readFile(join(root, 'client.js'), 'utf8')).replaceAll('\r\n', '\n')
   for (const eol of ['\n', '\r\n']) {
@@ -61,7 +61,7 @@ test('client assembly is byte stable across line endings and --check never rewri
 test('check rejects omitted static and dynamic runtime imports', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'client imports '))
   t.after(() => rm(dir, { recursive: true, force: true }))
-  for (const name of ['scripts', 'client-src', 'client.js']) await cp(join(root, name), join(dir, name), { recursive: true })
+  for (const name of ['scripts', 'client-src', 'client.js', 'log-filter.js']) await cp(join(root, name), join(dir, name), { recursive: true })
   await writeFile(join(dir, 'package.json'), JSON.stringify({ type: 'module', files: ['server.js', 'client.js'] }))
   for (const code of ["import { a } from './missing.js'", "import('./missing.js')"]) {
     await writeFile(join(dir, 'server.js'), code)
@@ -74,7 +74,7 @@ test('check rejects omitted static and dynamic runtime imports', async t => {
 test('check reports the complete cycle for static, re-exported and dynamic runtime imports', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'runner cycle '))
   t.after(() => rm(dir, { recursive: true, force: true }))
-  for (const name of ['scripts', 'client-src', 'client.js']) await cp(join(root, name), join(dir, name), { recursive: true })
+  for (const name of ['scripts', 'client-src', 'client.js', 'log-filter.js']) await cp(join(root, name), join(dir, name), { recursive: true })
   await writeFile(join(dir, 'package.json'), JSON.stringify({ type: 'module', files: ['a.js', 'b.js', 'client.js'] }))
   await writeFile(join(dir, 'a.js'), "import './b.js'")
   for (const source of ["import './a.js'", "export * from './a.js'", "await import('./a.js')"]) {

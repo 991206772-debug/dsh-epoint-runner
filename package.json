@@ -46,6 +46,8 @@
     "settings.js",
     "app-prefs.js",
     "launch-options.js",
+    "allow-restart.js",
+    "log-filter.js",
     "client.js",
     "cordis.patch.yml",
     "README.md",

@@ -9,10 +9,12 @@ import { apply as applyPlugin } from '../index.js'
 
 const apply = (ctx, options) => applyPlugin(ctx, { ...options, runnerFactory: ({ local }) => local })
 import { registerRunnerTools } from '../runtime-tools.js'
+import { resolveAllowAutoRestart, resolveProjectAllowRestart } from '../allow-restart.js'
 
-function setup(t, { runtime = {}, allowRestart = false, isDebugging = false, portBusy = false } = {}) {
+function setup(t, { runtime = {}, allowRestart = false, isDebugging = false, portBusy = false,
+  framework = 'f9', compile, launchContext } = {}) {
   const project = {
-    directory: 'test-app', name: 'Test app', framework: 'f9',
+    directory: 'test-app', name: 'Test app', framework,
     url: 'http://localhost:8080/test', port: 8080, profiles: ['test'],
   }
   const definitions = new Map()
@@ -40,12 +42,17 @@ function setup(t, { runtime = {}, allowRestart = false, isDebugging = false, por
       portInUse: async () => portBusy,
       start: (app, options) => launch('start', app, options),
       restart: (app, options) => launch('restart', app, options),
+      async hotCompile(app, options) {
+        calls.push(['hotCompile', app.directory, options])
+        return { ...state, compileState: await compile() }
+      },
     },
     resolveProject: async (session, dir) => {
       assert.equal(session, 'session-id')
       assert.equal(dir, project.directory)
       return project
     },
+    launchContext,
     allowRestart: async () => allowRestart,
     isDebugging: async () => isDebugging,
     checkDb: async () => ({ ok: true, latencyMs: 2 }),
@@ -97,6 +104,7 @@ test('a running instance is restarted only with its project permission', async t
   const reused = await denied.call('prepare')
   assert.equal(reused.action, 'reused')
   assert.equal(reused.versionVerified, false)
+  assert.match(reused.message, /未开启自动重启授权.*手动重启.*严禁手工强杀进程或翻查插件目录/)
   assert.deepEqual(denied.calls, [])
 
   const allowed = setup(t, { runtime, allowRestart: true })
@@ -117,6 +125,71 @@ test('a running instance is restarted only with its project permission', async t
   assert.equal(blocked.versionVerified, false)
   assert.match(blocked.message, /调试器已附加/)
   assert.deepEqual(debuggerAttached.calls, [])
+
+  const compiling = setup(t, { runtime: { ...runtime, compiling: true } })
+  assert.match((await compiling.call('prepare')).message, /正在编译/)
+  const reuse = await allowed.call('prepare', { forceRestart: false })
+  assert.match(reuse.message, /forceRestart/)
+  assert.doesNotMatch(reuse.message, /未开启/)
+})
+
+test('hot compile uses running backend options and returns only the redacted compile summary', async t => {
+  const tools = setup(t, {
+    runtime: { active: true, status: 'running', jrebel: true, hotloadReady: true, selectedProfile: 'test',
+      logs: ['private-log'], compileState: { status: 'failed' } },
+    launchContext: async () => ({ appPrefs: { javaHome: 'custom JDK' }, group: { f9: { mavenBin: 'custom Maven' } } }),
+    compile: () => ({ status: 'ok', mode: 'classes', durationMs: 321, message: '编译完成 token=hidden-value',
+      targets: ['private-target'] }),
+  })
+  const schema = tools.definitions.get('epoint_runner_hot_compile').parameters
+  assert.deepEqual(schema.required, ['projectDir'])
+  assert.equal(schema.properties.profile.type, 'string')
+  const result = await tools.call('hot_compile')
+  assert.deepEqual(tools.calls, [['hotCompile', 'test-app', {
+    profile: 'test', javaHome: 'custom JDK', mavenBin: 'custom Maven', mode: 'classes',
+  }]])
+  assert.equal(result.ok, true)
+  assert.equal(result.compileState.status, 'ok')
+  assert.equal(result.compileState.durationMs, 321)
+  assert.match(result.compileState.message, /编译完成 token=\[已隐藏\]/)
+  assert.doesNotMatch(JSON.stringify(result), /private-|hidden-value/)
+})
+
+test('hot compile reports F10 failures and does not claim hot reload without a ready monitor', async t => {
+  const opts = { framework: 'f10', runtime: { active: true, status: 'running', profile: 'test' } }
+  const tools = setup(t, { ...opts, compile: () => ({
+    status: 'failed', mode: 'classes', durationMs: 12, message: '失败 password=hidden-value',
+  }) })
+  const result = await tools.call('hot_compile', { profile: 'test' })
+  assert.deepEqual(tools.calls, [['hotCompile', 'test-app', { profile: 'test', mode: 'classes' }]])
+  assert.equal(result.ok, false)
+  assert.equal(result.compileState.status, 'failed')
+  assert.match(result.compileState.message, /失败 password=\[已隐藏\]/)
+  const success = setup(t, { ...opts, compile: () => ({ status: 'ok', mode: 'classes', message: '编译完成' }) })
+  assert.match((await success.call('hot_compile')).hint, /未确认.*热加载/)
+  const failed = setup(t, { ...opts, compile: () => { throw new Error('编译失败 Authorization: Bearer hidden-value') } })
+  await assert.rejects(() => failed.call('hot_compile'), /编译失败 Authorization: \[已隐藏\]$/)
+})
+
+test('hot compile refuses frontend, inactive, starting, compiling and unmonitored F9 instances', async t => {
+  const running = { active: true, status: 'running' }
+  for (const [framework, runtime, expected] of [
+    ['frontend', running, /前端/],
+    ['f10', { ...running, active: false }, /启动/],
+    ['f9', { ...running, status: 'starting' }, /启动/],
+    ['f10', { ...running, compiling: true }, /正在编译/],
+    ['f9', { ...running, jrebel: false, hotloadReady: true }, /JRebel.*重启/],
+    ['f9', { ...running, jrebel: true, hotloadReady: false }, /JRebel.*监控/],
+  ]) {
+    const tools = setup(t, { framework, runtime })
+    await assert.rejects(() => tools.call('hot_compile'), expected)
+    assert.deepEqual(tools.calls, [])
+  }
+  const tools = setup(t, { framework: 'f10', runtime: { ...running, profile: 'dev' } })
+  for (const profile of [false, 'missing', 'test']) {
+    await assert.rejects(() => tools.call('hot_compile', { profile }), /profile|依赖配置/)
+  }
+  assert.deepEqual(tools.calls, [])
 })
 
 test('a busy external port is reported with no start or stop', async t => {
@@ -135,6 +208,36 @@ test('status limits log output and checks the DB only on request', async t => {
   const status = await tools.call('status', { tailLogs: 2, checkDb: true })
   assert.deepEqual(status.logs, ['ready', 'password=[已隐藏]'])
   assert.equal(status.dbCheck.ok, true)
+})
+
+test('status errorOnly keeps Java traces across GC, redacts secrets and honors explicit zero and raw logs', async t => {
+  const trace = ['ERROR save token=private', 'java.lang.IllegalStateException', '    at demo.Service.save(Service.java:12)',
+    '    Suppressed: java.io.IOException: close', '        ... 1 more',
+    'Caused by: java.lang.OutOfMemoryError: GC overhead limit exceeded', '    ... 2 common frames omitted']
+  const logs = ['INFO before', ...trace.slice(0, 2), '[0.1s][info][gc] GC(4) Pause Young', ...trace.slice(2),
+    'INFO after', '    at demo.Unrelated.run(Test.java:1)']
+  const tools = setup(t, { runtime: { logs } })
+  assert.equal(tools.definitions.get('epoint_runner_status').parameters.properties.errorOnly.type, 'boolean')
+  const errors = ['ERROR save token=[已隐藏]', ...trace.slice(1)]
+  assert.deepEqual((await tools.call('status', { errorOnly: true })).logs, errors)
+  assert.deepEqual((await tools.call('status', { errorOnly: true, tailLogs: 2, waitSeconds: 1 })).logs, errors.slice(-2))
+  assert.equal((await tools.call('status', { errorOnly: true, tailLogs: 0 })).logs, undefined)
+  for (const args of [{}, { errorOnly: false }]) {
+    assert.deepEqual((await tools.call('status', { ...args, tailLogs: 2 })).logs, logs.slice(-2))
+  }
+  await assert.rejects(() => tools.call('status', { errorOnly: 'true' }), /errorOnly/)
+})
+
+test('status errorOnly limits matching lines and total bytes even for oversized records', async t => {
+  const logs = Array.from({ length: 210 }, (_, i) => 'ERROR ' + i)
+  const tools = setup(t, { runtime: { logs } })
+  assert.deepEqual((await tools.call('status', { errorOnly: true })).logs, logs.slice(-80))
+  assert.deepEqual((await tools.call('status', { errorOnly: true, tailLogs: 200 })).logs, logs.slice(-200))
+  logs.push(...Array(50).fill('ERROR ' + '错'.repeat(2000)), 'ERROR last')
+  const result = await tools.call('status', { errorOnly: true })
+  assert.equal(result.logs.at(-1), 'ERROR last')
+  assert.ok(Buffer.byteLength(JSON.stringify(result.logs)) <= 16 * 1024)
+  assert.equal(result.logsTruncated, true)
 })
 
 test('status waitSeconds validates arguments, returns early on ready/failed, and times out cleanly', async t => {
@@ -178,6 +281,64 @@ test('status waitSeconds validates arguments, returns early on ready/failed, and
   const timedOut = await pendingTools.call('status', { waitSeconds: 1 })
   assert.equal(timedOut.status, 'starting')
   pendingTools.finish({ status: 'running', active: true, startedAt: 'later' })
+})
+
+test('allowRestart reads multi-app local.e2eApps by normalized module path', () => {
+  const ws = 'C:\\Work\\Workspace'
+  // 相对路径斜杠与大小写不敏感，命中 true
+  assert.equal(resolveAllowAutoRestart(
+    { e2eApps: { 'apps/Backend': { allowAutoRestart: true } } },
+    { directory: 'c:/work/workspace/apps/backend', workspaceRoot: ws },
+  ), true)
+  // 命中 false 时直接返回 false，不串用其他应用
+  assert.equal(resolveAllowAutoRestart(
+    { e2eApps: { backend: { allowAutoRestart: false }, frontend: { allowAutoRestart: true } } },
+    { directory: 'C:/Work/Workspace/backend', workspaceRoot: ws },
+  ), false)
+  // 完整路径不一致时仅匹配无路径前缀的纯模块名，不跨父目录串用同名模块授权
+  assert.equal(resolveAllowAutoRestart(
+    { e2eApps: { backend: { allowAutoRestart: true } } },
+    { directory: 'C:/Work/Workspace/packages/backend', workspaceRoot: ws },
+  ), true)
+  assert.equal(resolveAllowAutoRestart(
+    { e2eApps: { 'svc-a/web': { allowAutoRestart: true } } },
+    { directory: 'C:/Work/Workspace/svc-b/web', workspaceRoot: ws },
+  ), undefined)
+  // 工作区根应用匹配 '.'
+  assert.equal(resolveAllowAutoRestart(
+    { e2eApps: { '.': { allowAutoRestart: true } } },
+    { directory: 'C:\\Work\\Workspace', workspaceRoot: ws },
+  ), true)
+  // 未命中任何应用项时回退顶层 local.e2e
+  assert.equal(resolveAllowAutoRestart(
+    { e2eApps: {}, e2e: { allowAutoRestart: true } },
+    { directory: 'C:/Work/Workspace/backend', workspaceRoot: ws },
+  ), true)
+  // 回退旧版 local.e2e；无配置时返回 undefined 以便继续查看上层
+  assert.equal(resolveAllowAutoRestart({ e2e: { allowAutoRestart: true } }, { directory: 'C:/x', workspaceRoot: ws }), true)
+  assert.equal(resolveAllowAutoRestart(null, { directory: 'C:/x', workspaceRoot: ws }), undefined)
+})
+
+test('allowRestart reads DEVFLOW_CONFIG_HOME project config for local.e2eApps', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'dsh-allow-restart-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const workspace = join(root, 'workspace')
+  const backend = join(workspace, 'backend')
+  const configHome = join(root, 'config-home')
+  await Promise.all([
+    mkdir(join(backend, '.devflow'), { recursive: true }),
+    mkdir(join(configHome, 'projects'), { recursive: true }),
+  ])
+  await writeFile(join(backend, '.devflow', 'config.json'), JSON.stringify({ projectId: 'proj-1' }))
+  await writeFile(join(configHome, 'projects', 'proj-1.json'), JSON.stringify({ e2eApps: { backend: { allowAutoRestart: true } } }))
+  assert.equal(await resolveProjectAllowRestart(
+    { directory: backend, workspaceRoot: workspace },
+    { env: { DEVFLOW_CONFIG_HOME: configHome } },
+  ), true)
+  assert.equal(await resolveProjectAllowRestart(
+    { directory: backend, workspaceRoot: workspace },
+    { env: {} },
+  ), false)
 })
 
 test('resolveRuntimeProject preserves workspaceRoot after refresh for allowAutoRestart hierarchy', async t => {

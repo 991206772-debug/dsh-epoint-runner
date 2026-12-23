@@ -1,13 +1,26 @@
 import { randomUUID } from 'node:crypto'
 import { resolveLaunchOptions } from './launch-options.js'
+import { filterLogs } from './log-filter.js'
 
 const MAX_WAIT_SECONDS = 120
+const MAX_ERROR_LOG_BYTES = 16 * 1024
 
 function safeText(value) {
   return String(value ?? '').slice(0, 1600)
     .replace(/((?:authorization|cookie|set-cookie)\s*[:=]\s*).*$/i, '$1[已隐藏]')
     .replace(/((?:password|passwd|pwd|token|secret|密码)\s*[:=]\s*)(?:"[^"]*"|'[^']*'|[^\s&,;]+)/gi, '$1[已隐藏]')
     .replace(/(https?:\/\/|jdbc:[\w:]+:\/\/)[^\s/@]+:[^\s/@]+@/gi, '$1[已隐藏]@')
+}
+
+// 保留尾部最新行，确保脱敏后的错误日志 JSON 不超过字节上限。
+function capLogsByBytes(lines) {
+  let kept = lines
+  let truncated = false
+  while (kept.length > 1 && Buffer.byteLength(JSON.stringify(kept)) > MAX_ERROR_LOG_BYTES) {
+    kept = kept.slice(1)
+    truncated = true
+  }
+  return { logs: kept, truncated }
 }
 
 const projectDir = { type: 'string', description: '当前 DSH 工作区或其中选定应用的绝对目录。' }
@@ -151,12 +164,17 @@ export function registerRunnerTools(ctx, { runner, resolveProject, listProjects,
       return withCompanions({ ...result, action: 'waiting', message: '请继续查询同一次启动的状态。' }, project, exec)
     }
     if (runtime.active && (!canRestart || debugging || runtime.compiling)) {
-      return withCompanions({
-        ...result, action: 'reused', versionVerified: false,
-        message: debugging
-          ? '当前调试器已附加，请先断开调试会话或在侧栏手动重启后再验收。'
-          : '当前实例尚未确认加载本次改动。请在侧栏核对或重启测试实例后再验收。',
-      }, project, exec)
+      let message
+      if (debugging) {
+        message = '当前调试器已附加，请先断开调试会话或在侧栏手动重启后再验收。'
+      } else if (runtime.compiling) {
+        message = '应用正在编译，请等待编译完成后再验收。'
+      } else if (args.forceRestart === false) {
+        message = '你已传入 forceRestart: false，本次不重启实例。请确认改动后改为 forceRestart: true，或手动重启测试实例后再验收。'
+      } else {
+        message = '当前项目未开启自动重启授权，实例尚未确认加载本次改动。请在侧栏手动重启或在 DevFlow 项目配置中开启自动重启授权，严禁手工强杀进程或翻查插件目录。'
+      }
+      return withCompanions({ ...result, action: 'reused', versionVerified: false, message }, project, exec)
     }
     if (!runtime.active && portBusy) {
       return withCompanions({
@@ -176,7 +194,9 @@ export function registerRunnerTools(ctx, { runner, resolveProject, listProjects,
   }
 
   async function status(args, exec) {
-    const tail = args.tailLogs ?? 0
+    if (args.errorOnly !== undefined && typeof args.errorOnly !== 'boolean') throw new Error('errorOnly 必须是布尔值。')
+    const errorOnly = args.errorOnly === true
+    const tail = args.tailLogs ?? (errorOnly ? 80 : 0)
     if (!Number.isInteger(tail) || tail < 0 || tail > 200) throw new Error('tailLogs 必须是 0 到 200 的整数。')
     if (args.checkDb !== undefined && typeof args.checkDb !== 'boolean') throw new Error('checkDb 必须是布尔值。')
     const waitSeconds = args.waitSeconds ?? 0
@@ -211,12 +231,61 @@ export function registerRunnerTools(ctx, { runner, resolveProject, listProjects,
       }
     }
     const result = snapshot(project, runtime, jobs.get(project.directory))
-    if (tail) result.logs = (runtime.logs ?? []).slice(-tail).map(safeText)
+    if (errorOnly) {
+      if (tail > 0) {
+        const matched = filterLogs(runtime.logs ?? [], 'all', true, '').lines.slice(-tail).map(safeText)
+        const capped = capLogsByBytes(matched)
+        result.logs = capped.logs
+        if (capped.truncated) result.logsTruncated = true
+      }
+    } else if (tail) {
+      result.logs = (runtime.logs ?? []).slice(-tail).map(safeText)
+    }
     if (args.checkDb) {
       if (project.framework === 'frontend') throw new Error('纯前端项目没有本机后端 JDBC 配置。')
       result.dbCheck = await checkDb(project)
     }
     return withCompanions(result, project, exec)
+  }
+
+  async function hotCompile(args, exec) {
+    if (args.profile !== undefined && typeof args.profile !== 'string') throw new Error('profile 必须是文本。')
+    if (runner.refresh) await runner.refresh()
+    const project = await target(args, exec, true)
+    const runtime = runner.status(project.directory)
+    if (project.framework === 'frontend') throw new Error('纯前端项目不支持热编译，请在终端执行构建。')
+    if (!runtime.active || runtime.status !== 'running') throw new Error('应用尚未运行或正在启动，请先启动完成后再编译。')
+    if (runtime.compiling) throw new Error('应用正在编译，请稍候再试。')
+    const runningProfile = runtime.selectedProfile ?? runtime.profile
+    if (args.profile !== undefined) {
+      if (runningProfile && args.profile !== runningProfile) {
+        throw new Error('运行中的应用使用的依赖配置是 ' + runningProfile + '，暂不支持切换到 ' + args.profile + '。')
+      }
+      if (!project.profiles?.includes(args.profile)) throw new Error('该项目没有指定的依赖配置。')
+    }
+    if (project.framework === 'f9') {
+      if (!runtime.jrebel) throw new Error('当前 F9 应用未启用 JRebel，热编译无法热加载，请开启 JRebel 后重启。')
+      if (!runtime.hotloadReady) throw new Error('JRebel 已开启但热加载监控尚未就绪，请等待启动完成后再编译。')
+    }
+    const context = await launchContext?.(project)
+    const options = resolveLaunchOptions({ ...context, project, action: 'hot-compile', request: { profile: args.profile }, runtime })
+    let compiled
+    try {
+      compiled = await runner.hotCompile(project, { ...options, mode: 'classes' })
+    } catch (error) {
+      throw new Error(safeText(error?.message) || '热编译失败。')
+    }
+    const state = compiled?.compileState ?? {}
+    const compileState = {
+      status: state.status ?? 'failed',
+      mode: state.mode ?? 'classes',
+      ...(typeof state.durationMs === 'number' ? { durationMs: state.durationMs } : {}),
+      message: safeText(state.message),
+    }
+    const hint = compileState.status === 'ok' && !runtime.hotloadReady
+      ? '未确认应用热加载监控已就绪，编译结果仅供参考，请在应用日志中核对是否已热加载。'
+      : ''
+    return { ok: compileState.status === 'ok', compileState, ...(hint ? { hint } : {}) }
   }
 
   async function list(args, exec) {
@@ -256,7 +325,11 @@ export function registerRunnerTools(ctx, { runner, resolveProject, listProjects,
       tailLogs: { type: 'integer', minimum: 0, maximum: 200 },
       checkDb: { type: 'boolean' },
       waitSeconds: { type: 'integer', minimum: 0, maximum: MAX_WAIT_SECONDS, description: `实例处于启动中时最多等待的秒数（0 到 ${MAX_WAIT_SECONDS}），脱离启动中即刻提前返回。` },
+      errorOnly: { type: 'boolean', description: '只看错误日志并保留 Java 异常栈；省略 tailLogs 时默认最多返回 80 行。' },
     }, status],
+    ['hot_compile', '对正在运行的后端应用执行增量热编译（F9 需已开启 JRebel 且热加载监控就绪）。返回脱敏后的精简编译结果。', {
+      profile: { type: 'string', description: '可选的依赖配置，须与运行中应用一致。' },
+    }, hotCompile],
   ]) {
     ctx.effect(() => ctx.tools.register({
       name: 'epoint_runner_' + name, description, output, execute,

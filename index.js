@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { readFile, stat } from 'node:fs/promises'
+import { stat } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
@@ -19,6 +19,7 @@ import { validateJvmMemoryOptions } from './maven-env.js'
 import { normalizeProbe, withF9Startup } from './f9-startup.js'
 import { withFolderStartup } from './folder-startup.js'
 import { registerRunnerTools } from './runtime-tools.js'
+import { resolveProjectAllowRestart } from './allow-restart.js'
 import { createSystemMonitor } from './monitor.js'
 import { createAppPrefsStore } from './app-prefs.js'
 import { resolveLaunchOptions } from './launch-options.js'
@@ -99,36 +100,7 @@ export function apply(ctx, options = {}) {
     launchContext,
     listProjects: listRuntimeProjects,
     async allowRestart(project) {
-      const dirs = [...new Set([project.directory, project.workspaceRoot].filter(Boolean))]
-      for (const directory of dirs) {
-        const local = await readFile(join(directory, '.devflow', 'local.json'), 'utf8')
-          .then(raw => JSON.parse(raw.replace(/^\uFEFF/, '')))
-          .catch(error => {
-            if (error?.code === 'ENOENT') return null
-            throw new Error('无法读取项目的本机验收配置。')
-          })
-        if (local?.e2e) return local.e2e.allowAutoRestart === true
-      }
-      const configHome = process.env.DEVFLOW_CONFIG_HOME?.trim()
-      if (configHome) {
-        for (const directory of dirs) {
-          for (const rel of [['.devflow', 'config.json'], ['devflow.json']]) {
-            const cfg = await readFile(join(directory, ...rel), 'utf8')
-              .then(raw => JSON.parse(raw.replace(/^\uFEFF/, '')))
-              .catch(() => null)
-            const projectId = typeof cfg?.projectId === 'string' ? cfg.projectId.trim() : ''
-            if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$/.test(projectId)) continue
-            const local = await readFile(join(configHome, 'projects', `${projectId}.json`), 'utf8')
-              .then(raw => JSON.parse(raw.replace(/^\uFEFF/, '')))
-              .catch(error => {
-                if (error?.code === 'ENOENT') return null
-                throw new Error('无法读取项目的本机验收配置。')
-              })
-            if (local?.e2e) return local.e2e.allowAutoRestart === true
-          }
-        }
-      }
-      return false
+      return resolveProjectAllowRestart(project)
     },
     async checkDb(project) {
       const config = await readStructuredConfig(project)
