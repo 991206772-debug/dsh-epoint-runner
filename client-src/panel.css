@@ -854,9 +854,15 @@
   align-items: center;
   justify-content: center;
   gap: 5px;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   text-decoration: none;
   transition: background .15s,border-color .15s;
+}
+
+.f10-btn svg {
+  flex: none;
 }
 
 .f10-btn:hover:not(:disabled) {
@@ -2439,12 +2445,166 @@
 .f10-input-group {
   display: flex;
   gap: 6px;
-  align-items: center;
+  align-items: stretch;
 }
 
-.f10-input-group input {
-  flex: 1 1 auto;
+.f10-panel .f10-input-group > input {
+  flex: 1 1 0%;
+  width: auto;
   min-width: 0;
+}
+
+.f10-input-group > .f10-btn {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.f10-switch-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 12px;
+  border: 1px solid var(--f10-line);
+  border-radius: 8px;
+  background: var(--f10-surface);
+  cursor: pointer;
+  transition: border-color .15s, background .15s;
+}
+
+.f10-switch-row:hover {
+  border-color: color-mix(in srgb,var(--f10-accent) 45%,var(--f10-line));
+}
+
+.f10-switch-meta {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.f10-switch-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--f10-ink);
+}
+
+.f10-switch {
+  position: relative;
+  appearance: none;
+  -webkit-appearance: none;
+  flex: none;
+  width: 36px;
+  height: 20px;
+  margin: 0;
+  border-radius: 999px;
+  border: 1px solid var(--f10-line-strong, var(--f10-line));
+  background: color-mix(in srgb,var(--f10-faint) 24%,var(--f10-raised));
+  cursor: pointer;
+  transition: background .16s ease, border-color .16s ease;
+}
+
+.f10-switch::before {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, .28);
+  transition: transform .16s ease;
+}
+
+.f10-switch:checked {
+  background: var(--f10-ok);
+  border-color: var(--f10-ok);
+}
+
+.f10-switch:checked::before {
+  transform: translateX(16px);
+}
+
+.f10-switch:disabled {
+  cursor: not-allowed;
+  opacity: .5;
+}
+
+.f10-switch--sm {
+  width: 30px;
+  height: 17px;
+}
+
+.f10-switch--sm::before {
+  width: 11px;
+  height: 11px;
+}
+
+.f10-switch--sm:checked::before {
+  transform: translateX(13px);
+}
+
+.f10-side-keepbar {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 10px;
+  border-top: 1px solid var(--f10-line);
+  background: var(--f10-surface);
+  font-size: 11.5px;
+  color: var(--f10-ink);
+}
+
+.f10-side-keepbar-label {
+  min-width: 0;
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  user-select: none;
+}
+
+.f10-side-keepbar-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--f10-muted);
+  font-weight: 500;
+}
+
+.f10-side-keepbar-label[data-checked=true] .f10-side-keepbar-text {
+  color: var(--f10-ink);
+  font-weight: 600;
+}
+
+.f10-side-keepbar-tag {
+  flex: none;
+  padding: 1px 6px;
+  border-radius: 999px;
+  border: 1px solid color-mix(in srgb,var(--f10-warn) 50%,transparent);
+  background: color-mix(in srgb,var(--f10-warn) 14%,transparent);
+  color: var(--f10-warn);
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.f10-side-keepbar-tag:hover {
+  background: color-mix(in srgb,var(--f10-warn) 22%,transparent);
 }
 
 .f10-editor {
@@ -2647,7 +2807,12 @@
   color: var(--f10-bad);
 }
 
-.f10-env-field--warn input,.f10-env-field--focus input {
+.f10-env-field--warn input:not([type=checkbox]),.f10-env-field--focus input:not([type=checkbox]) {
+  border-color: var(--f10-warn);
+  box-shadow: 0 0 0 1px color-mix(in srgb,var(--f10-warn) 35%,transparent);
+}
+
+.f10-env-field--focus .f10-switch-row {
   border-color: var(--f10-warn);
   box-shadow: 0 0 0 1px color-mix(in srgb,var(--f10-warn) 35%,transparent);
 }

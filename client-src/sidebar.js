@@ -322,6 +322,8 @@
       const [expandedMap, setExpandedMap] = useState({})
       const [listFilter, setListFilter] = useState('all')
       const [listSearch, setListSearch] = useState('')
+      const [keepSaving, setKeepSaving] = useState(false)
+      const [optimisticKeep, setOptimisticKeep] = useState(null)
       useCommittedRef(treeControls, { expandedMap, setExpandedMap, listSearch })
 
       function hasProjectIssue(item) {
@@ -580,6 +582,34 @@
       }
 
       if (!visible) return null
+      const background = data?.background
+      const keepRunning = optimisticKeep !== null ? optimisticKeep : background?.keepRunning === true
+      const keepStatusTag = connectionError && /后台/.test(connectionError)
+        ? { label: '重连中', title: connectionError, focus: 'defaults.keepRunningOnExit' }
+        : background?.mode === 'upgrade'
+          ? { label: '待升级', title: background.message || '所有任务完成后自动切换新版后台', focus: 'defaults.keepRunningOnExit' }
+          : background?.mode === 'local' && keepRunning
+            ? { label: '仅本次 DSH 有效', title: background.message || '请配置独立 Node.js 22+ 与 PowerShell 7', focus: 'defaults.nodePath' }
+            : null
+
+      async function toggleKeepRunning(next) {
+        if (keepSaving) return
+        setKeepSaving(true)
+        setOptimisticKeep(next)
+        try {
+          await json('/settings', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+            body: JSON.stringify({ patchDefaults: { keepRunningOnExit: next } }),
+          })
+          triggerRefresh()
+        } catch (error) {
+          setToast({ placement: 'sidebar', title: '保存后台运行设置失败', message: error.message })
+        } finally {
+          setKeepSaving(false)
+          setOptimisticKeep(null)
+        }
+      }
       return h('aside', { className: 'f10-sidebar', 'data-open': mobileListOpen ? 'true' : 'false', 'aria-label': 'Epoint 文件夹与项目列表' },
         h('div', { className: 'f10-side-head' },
           h('div', { className: 'f10-side-title-row' },
@@ -775,5 +805,28 @@
             title: '关闭提示',
             onClick: () => setToast(null),
           }, '×')) : null,
+        data ? h('div', { className: 'f10-side-keepbar' },
+          h('label', {
+            className: 'f10-side-keepbar-label',
+            'data-checked': keepRunning ? 'true' : 'false',
+            title: keepRunning
+              ? '已开启：退出或重启 DSH 后由本插件启动的项目继续在后台运行（点击可改回随 DSH 关闭，不会中断当前服务）'
+              : '默认随最后一个 DSH 退出自动关闭托管服务；开启后退出或重启 DSH 时保持项目继续运行',
+          },
+          h('span', { className: 'f10-side-keepbar-text' }, '退出 DSH 后保持运行'),
+          h('input', {
+            type: 'checkbox',
+            role: 'switch',
+            className: 'f10-switch f10-switch--sm',
+            checked: keepRunning,
+            disabled: keepSaving,
+            onChange: event => { void toggleKeepRunning(event.target.checked) },
+          })),
+          keepStatusTag ? h('button', {
+            type: 'button',
+            className: 'f10-side-keepbar-tag',
+            title: keepStatusTag.title,
+            onClick: () => openSettingsModal(keepStatusTag.focus),
+          }, keepStatusTag.label) : null) : null,
         h(MonitorBar, { runtimeStore, monitor }))
     }

@@ -128,22 +128,29 @@ export function createStateBuilder({
         f9: getConfigFilesForFramework('f9'),
         frontend: getConfigFilesForFramework('frontend'),
       },
+      background: runner.background?.(),
     }
     const catalogVersion = createHash('sha256').update(JSON.stringify([session, workspace, settings, scope.stamps, catalog]))
       .digest('hex').slice(0, 32)
 
     const requested = query.get('project')
     const selected = projects.find(app => app.directory === requested) ?? projects[0]
+    const pages = selected && await runner.logPages?.(selected.directory, query.get('logCursor'),
+      query.get('frontendLogCursor'), !!selected.frontend && selected.framework !== 'frontend')
     const projectSummaries = Object.create(null)
     let runtime = null
     let frontendRuntime = null
-    // status 也会重试启动就绪检查。每个应用都要读取，选中项从带日志的结果提取摘要。
+    // 仅选中项读取日志，游标属于本次请求，多个面板互不覆盖。
     for (const app of projects) {
       const dir = app.directory
       const includeLogs = app === selected
       const main = runner.status(dir, includeLogs, includeLogs ? query.get('logCursor') : null)
       const front = app.framework !== 'frontend' && app.frontend
         ? runner.statusFrontend(dir, includeLogs, includeLogs ? query.get('frontendLogCursor') : null) : null
+      if (includeLogs && pages) {
+        if (pages.main.logCursor || pages.main.logs.length) Object.assign(main, pages.main)
+        if (front && pages.front) Object.assign(front, pages.front)
+      }
       projectSummaries[dir] = { runtime: withoutLogs(main), frontendRuntime: withoutLogs(front) }
       if (includeLogs) {
         runtime = main

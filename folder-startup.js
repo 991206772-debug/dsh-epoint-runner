@@ -167,13 +167,27 @@ export function withFolderStartup(runner, {
       const launchOptions = { ...options, signal, f9Probe: node.probe }
       if (!state.active) await runner.start(app, launchOptions)
       else if (plan.restart) {
-        await detach(app.directory)
+        if (runner.refresh) launchOptions.beforeStop = () => detach(app.directory)
+        else await detach(app.directory)
         signal.throwIfAborted()
         await runner.restart(app, launchOptions)
       }
       const deadline = Date.now() + timeoutMs
+      let refreshFailures = 0
       while (true) {
         signal.throwIfAborted()
+        if (runner.refresh) {
+          try {
+            await runner.refresh()
+            refreshFailures = 0
+          } catch (error) {
+            signal.throwIfAborted()
+            if (++refreshFailures > 5 || Date.now() >= deadline) throw error
+            await delay(intervalMs, undefined, { signal })
+            continue
+          }
+          signal.throwIfAborted()
+        }
         const current = runner.status(app.directory)
         if (!current.active || ['failed', 'stopping'].includes(current.status)) throw new Error(current.error || '进程已停止')
         if (current.status === 'running' && (app.framework !== 'f9' || await probe(app, node.probe, signal))) {
@@ -286,6 +300,10 @@ export function withFolderStartup(runner, {
       }
       return runner.startPlan(params)
     },
+    clearLogs(directory, target) {
+      failures.delete(directory)
+      return runner.clearLogs?.(directory, target)
+    },
     stop(directory) {
       const job = pending.get(directory)
       if (job) finish(job.plan, job.node.app.name + ' 已停止，已取消后续步骤')
@@ -295,6 +313,11 @@ export function withFolderStartup(runner, {
     cancelFolder(folderPath) {
       const plan = plans.get(groupKey(folderPath))
       if (plan) finish(plan)
+    },
+    cancelPlans() {
+      closed = true
+      for (const plan of plans.values()) finish(plan)
+      runner.cancelPlans?.()
     },
     dispose() {
       closed = true

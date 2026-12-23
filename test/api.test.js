@@ -5,7 +5,9 @@ import { PassThrough } from 'node:stream'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { apply } from '../index.js'
+import { apply as applyPlugin } from '../index.js'
+
+const apply = (ctx, options) => applyPlugin(ctx, { ...options, runnerFactory: ({ local }) => local })
 
 async function setup(t, extraWorkspaces = [], options = {}) {
   const project = await mkdtemp(join(tmpdir(), 'dsh-f10-api-'))
@@ -1045,6 +1047,17 @@ test('settings HTTP endpoints probe, validate, persist settings.json, and popula
   assert.equal(stateAfter.envSummary.defaultDebugPort, 5012)
   assert.equal(stateAfter.envSummary.f10.gradleLauncher, customLauncher)
   assert.equal(stateAfter.projects[0].f10?.toolchain?.gradleLauncher, customLauncher)
+
+  // patchDefaults 局部切换 keepRunningOnExit 不破坏已保存的工具路径和端口
+  const patchPost = await call('/api/f10-runner/settings', 'POST', {
+    headers: { 'Content-Type': 'application/json', 'X-F10-Action': '1' },
+    body: JSON.stringify({ patchDefaults: { keepRunningOnExit: true } }),
+  })
+  assert.equal(patchPost.status, 200)
+  const patchBody = await patchPost.json()
+  assert.equal(patchBody.settings.defaults.keepRunningOnExit, true)
+  assert.equal(patchBody.settings.defaults.debugPort, 5012)
+  assert.equal(patchBody.settings.f10.gradleLauncher, customLauncher)
 })
 
 test('envSummary missingItems includes affected app names when a required tool is missing', async t => {

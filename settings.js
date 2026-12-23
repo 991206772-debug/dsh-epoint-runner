@@ -6,6 +6,7 @@ import { promisify } from 'node:util'
 import { findJrebelDll, javaArchitecture } from './jrebel.js'
 import { DEFAULT_DEBUG_PORT, validateJvmMemoryOptions } from './maven-env.js'
 import { normalizeSkipJars } from './f9-speed.js'
+import { resolveRuntime } from './daemon-runtime.js'
 
 const execFileAsync = promisify(execFile)
 
@@ -40,6 +41,8 @@ export function createEmptySettings() {
     },
     defaults: {
       debugPort: DEFAULT_DEBUG_PORT,
+      keepRunningOnExit: false,
+      nodePath: '',
     },
   }
 }
@@ -198,6 +201,8 @@ export function normalizeSettings(raw) {
     },
     defaults: {
       debugPort: parseDebugPort(defaults.debugPort, base.defaults.debugPort),
+      keepRunningOnExit: defaults.keepRunningOnExit === true,
+      nodePath: cleanPathInput(defaults.nodePath),
     },
   }
 }
@@ -1061,6 +1066,10 @@ export async function inspectEffectiveEnvironment(settings, { forceRefresh = fal
 
 export async function validateSettingsBeforeSave(nextSettings, { env = process.env } = {}) {
   const norm = normalizeSettings(nextSettings)
+  if (norm.defaults.nodePath) {
+    const runtime = await resolveRuntime(norm.defaults.nodePath, env)
+    if (!runtime.node) throw new Error(runtime.message)
+  }
   const inspected = await inspectEffectiveEnvironment(norm, { env })
   const errors = []
   const checks = [
@@ -1114,11 +1123,37 @@ export function createSettingsStore({ filePath = DEFAULT_SETTINGS_FILE, env = pr
   }
 
   async function save(nextSettings, { validate = true } = {}) {
+    const previous = await load()
+    nextSettings = { ...nextSettings, defaults: {
+      keepRunningOnExit: previous.defaults.keepRunningOnExit,
+      nodePath: previous.defaults.nodePath,
+      ...nextSettings?.defaults,
+    } }
     const normalized = validate
       ? await validateSettingsBeforeSave(nextSettings, { env })
       : normalizeSettings(nextSettings)
     if (nextSettings?.groups === undefined) normalized.groups = (await load()).groups
     else if (validate) await Promise.all(Object.values(normalized.groups).map(group => validateGroup(group, env)))
+    return persist(normalized)
+  }
+
+  async function patchDefaults(patch) {
+    const previous = await load()
+    const next = {
+      ...previous,
+      defaults: {
+        ...previous.defaults,
+        ...(typeof patch?.keepRunningOnExit === 'boolean' ? { keepRunningOnExit: patch.keepRunningOnExit } : {}),
+        ...(patch?.nodePath !== undefined ? { nodePath: patch.nodePath } : {}),
+        ...(patch?.debugPort !== undefined ? { debugPort: patch.debugPort } : {}),
+      },
+    }
+    const normalized = normalizeSettings(next)
+    if (patch?.nodePath !== undefined && normalized.defaults.nodePath) {
+      const runtime = await resolveRuntime(normalized.defaults.nodePath, env)
+      if (!runtime.node) throw new Error(runtime.message)
+    }
+    normalized.groups = previous.groups
     return persist(normalized)
   }
 
@@ -1140,6 +1175,18 @@ export function createSettingsStore({ filePath = DEFAULT_SETTINGS_FILE, env = pr
     return inspectEffectiveEnvironment(settings, { forceRefresh, env })
   }
 
+  async function inspectGlobal(options) {
+    const view = await inspect(options)
+    const manual = view.settings.defaults.nodePath
+    const runtime = await resolveRuntime(manual, env)
+    view.resolved.defaults.nodePath = {
+      value: runtime.node || '', version: runtime.version, detected: manual ? '' : runtime.node,
+      status: runtime.node ? (manual ? 'manual' : 'auto') : (manual ? 'invalid' : 'missing'),
+      message: runtime.message,
+    }
+    return view
+  }
+
   function clearCache() {
     cache = null
     machineDetectCache = { scannedAt: 0, envKey: '', value: null }
@@ -1150,6 +1197,7 @@ export function createSettingsStore({ filePath = DEFAULT_SETTINGS_FILE, env = pr
     filePath,
     load,
     save: (...args) => enqueue(() => save(...args)),
+    patchDefaults: (...args) => enqueue(() => patchDefaults(...args)),
     saveGroup: (...args) => enqueue(() => saveGroup(...args)),
     fillF9Defaults: fields => enqueue(async () => {
       const current = await load()
@@ -1164,6 +1212,7 @@ export function createSettingsStore({ filePath = DEFAULT_SETTINGS_FILE, env = pr
       return changed
     }),
     inspect,
+    inspectGlobal,
     clearCache,
   }
 }

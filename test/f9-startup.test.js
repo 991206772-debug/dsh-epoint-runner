@@ -318,3 +318,58 @@ test('选填代理端口后，直连和代理都必须返回约定内容', async
   servers[1].removeAllListeners('request').on('request', (req, res) => res.end('ready'))
   assert.equal(await checkF9Ready(project, probe), true)
 })
+
+test('等待就绪时容忍短暂后台重连，清空日志可清理依赖失败提示并透传 cancelPlans', async t => {
+  const projects = [{
+    directory: '/workspace/soa', workspaceRoot: '/workspace', framework: 'f9', name: 'soa',
+    port: 8400, contextPath: '/soa', profiles: ['dev'], url: 'http://localhost:8400/soa',
+  }]
+  const runs = new Map()
+  let refreshCalls = 0
+  let canceledInner = 0
+  let clearedInner = 0
+  const runner = withF9Startup({
+    status: d => runs.get(d) ?? { active: false, status: 'idle' },
+    list: () => [...runs.values()],
+    start: async app => { runs.set(app.directory, { ...app, active: true, target: 'backend', status: 'running', selectedProfile: 'dev' }) },
+    restart: async () => {},
+    portInUse: async () => false,
+    stop: async d => { runs.delete(d) },
+    clearLogs: () => { clearedInner++ },
+    cancelPlans: () => { canceledInner++ },
+    refresh: async () => { if (++refreshCalls <= 2) throw new Error('后台重连中') },
+    dispose() {}, appendStartupLog() {},
+  }, { verifyRoute: async () => {}, inspect: async app => app, probe: async () => true, intervalMs: 2, timeoutMs: 1500 })
+  t.after(() => runner.dispose())
+  await runner.startPlan({
+    project: projects[0], projects, entries: [{ directory: projects[0].directory, dependsOn: [], options: { profile: 'dev' } }],
+    options: { profile: 'dev' },
+  })
+  await until(() => runner.status(projects[0].directory).status === 'running')
+  assert.ok(refreshCalls >= 3)
+
+  // 连续重连失败超过阈值时报错，清空日志可移除合成的 [F9 依赖] 失败日志
+  runs.clear()
+  const failing = withF9Startup({
+    status: d => runs.get(d) ?? { active: false, status: 'idle' },
+    list: () => [...runs.values()],
+    start: async app => { runs.set(app.directory, { ...app, active: true, target: 'backend', status: 'starting', selectedProfile: 'dev' }) },
+    restart: async () => {}, portInUse: async () => false, stop: async () => {},
+    clearLogs: () => { clearedInner++ },
+    refresh: async () => { throw new Error('后台重连中') },
+    dispose() {}, appendStartupLog() {},
+  }, { verifyRoute: async () => {}, inspect: async app => app, probe: async () => true, intervalMs: 2, timeoutMs: 1500 })
+  t.after(() => failing.dispose())
+  await failing.startPlan({
+    project: projects[0], projects, entries: [{ directory: projects[0].directory, dependsOn: [], options: { profile: 'dev' } }],
+    options: { profile: 'dev' },
+  })
+  await until(() => failing.status(projects[0].directory).status === 'failed')
+  runs.clear()
+  assert.match(failing.status(projects[0].directory, true).logs[0], /\[F9 依赖\]/)
+  await failing.clearLogs(projects[0].directory, 'backend')
+  assert.equal(failing.status(projects[0].directory, true).status, 'idle')
+  assert.equal(clearedInner, 1)
+  runner.cancelPlans()
+  assert.equal(canceledInner, 1)
+})

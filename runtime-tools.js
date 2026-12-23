@@ -128,6 +128,7 @@ export function registerRunnerTools(ctx, { runner, resolveProject, listProjects,
       throw new Error('forceRestart 必须是布尔值。')
     }
     if (args.profile !== undefined && typeof args.profile !== 'string') throw new Error('profile 必须是文本。')
+    if (runner.refresh) await runner.refresh()
     const project = await target(args, exec, true)
     const initialJob = jobs.get(project.directory)
     const context = await launchContext?.(project)
@@ -183,6 +184,7 @@ export function registerRunnerTools(ctx, { runner, resolveProject, listProjects,
       throw new Error(`waitSeconds 必须是 0 到 ${MAX_WAIT_SECONDS} 的整数。`)
     }
     const project = await target(args, exec)
+    if (runner.refresh) await runner.refresh(tail && !waitSeconds ? project.directory : undefined)
     let currentJob = jobs.get(project.directory)
     const initialRunId = currentJob?.id ?? null
     let runtime = runner.status(project.directory, tail > 0 && waitSeconds === 0)
@@ -195,6 +197,7 @@ export function registerRunnerTools(ctx, { runner, resolveProject, listProjects,
           const remaining = deadline - Date.now()
           if (remaining <= 0) break
           await waitStep(Math.min(200, remaining), exec.signal)
+          if (runner.refresh) await runner.refresh()
           if (exec.signal?.aborted) throw new Error('查询状态已取消。')
           currentJob = jobs.get(project.directory)
           runtime = runner.status(project.directory, false)
@@ -202,7 +205,10 @@ export function registerRunnerTools(ctx, { runner, resolveProject, listProjects,
           if (initialRunId && currentJob?.id !== initialRunId) break
         }
       }
-      if (tail > 0) runtime = runner.status(project.directory, true)
+      if (tail > 0) {
+        if (runner.refresh) await runner.refresh(project.directory)
+        runtime = runner.status(project.directory, true)
+      }
     }
     const result = snapshot(project, runtime, jobs.get(project.directory))
     if (tail) result.logs = (runtime.logs ?? []).slice(-tail).map(safeText)
@@ -219,6 +225,7 @@ export function registerRunnerTools(ctx, { runner, resolveProject, listProjects,
     if (args?.projectDir !== undefined && (typeof args.projectDir !== 'string' || !args.projectDir.trim())) {
       throw new Error('projectDir 必须是工作区或应用目录的绝对路径。')
     }
+    if (runner.refresh) await runner.refresh()
     const apps = await listProjects(exec.agent.id, args?.projectDir?.trim() || undefined)
     const rows = (Array.isArray(apps) ? apps : []).map(app => {
       const runtime = runtimeOf(app)

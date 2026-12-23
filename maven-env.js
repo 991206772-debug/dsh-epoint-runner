@@ -57,12 +57,12 @@ function jvmMemoryKey(argument) {
   return ''
 }
 
-export function mavenJvmOptions(env) {
+export function mavenJvmOptions(env, baseEnv = process.env) {
   // HotSpot 8 reads JAVA_TOOL_OPTIONS before the JVM arguments and _JAVA_OPTIONS after them.
   return [
-    ...jvmArguments(env.JAVA_TOOL_OPTIONS ?? process.env.JAVA_TOOL_OPTIONS, true),
+    ...jvmArguments(env.JAVA_TOOL_OPTIONS ?? baseEnv.JAVA_TOOL_OPTIONS, true),
     ...jvmArguments(env.MAVEN_OPTS),
-    ...jvmArguments(env._JAVA_OPTIONS ?? process.env._JAVA_OPTIONS, true),
+    ...jvmArguments(env._JAVA_OPTIONS ?? baseEnv._JAVA_OPTIONS, true),
   ]
 }
 
@@ -78,13 +78,14 @@ export function readJvmMemorySizes(args) {
   return sizes
 }
 
-export function validateJvmMemoryOptions(value, javaHome) {
+export function validateJvmMemoryOptions(value, javaHome, baseEnv) {
   const normalized = normalizeJvmMemoryOptions(value)
-  if (normalized) buildMavenEnv({ javaHome, jvmMemoryOptions: normalized })
+  if (normalized) buildMavenEnv({ javaHome, jvmMemoryOptions: normalized, baseEnv })
   return normalized
 }
 
 export function buildMavenEnv({
+  baseEnv = process.env,
   javaHome = '',
   mavenBin = '',
   debug = false,
@@ -99,7 +100,7 @@ export function buildMavenEnv({
   if (javaHome) {
     env.JAVA_HOME = javaHome
     const javaBin = win32.join(javaHome, 'bin')
-    const currentPath = process.env.Path || process.env.PATH || ''
+    const currentPath = baseEnv.Path || baseEnv.PATH || ''
     env.Path = currentPath ? `${javaBin};${currentPath}` : javaBin
     env.PATH = env.Path
   }
@@ -115,11 +116,11 @@ export function buildMavenEnv({
   const overriddenMemory = new Set(memoryOptions.map(jvmMemoryKey))
   const keepArgument = (argument, javaEnvironment = false) =>
     !isManagedJvmAgent(argument, configuredAgent, javaEnvironment) && !overriddenMemory.has(jvmMemoryKey(argument))
-  const opts = jvmArguments(process.env.MAVEN_OPTS).filter(argument => keepArgument(argument))
+  const opts = jvmArguments(baseEnv.MAVEN_OPTS).filter(argument => keepArgument(argument))
   opts.push(...memoryOptions)
   const existingOpts = opts.join(' ')
   for (const key of ['JAVA_TOOL_OPTIONS', 'JDK_JAVA_OPTIONS', '_JAVA_OPTIONS']) {
-    const inherited = jvmArguments(process.env[key], true)
+    const inherited = jvmArguments(baseEnv[key], true)
     const filtered = inherited.filter(argument => keepArgument(argument, true))
     if (filtered.length !== inherited.length) env[key] = filtered.join(' ')
   }
@@ -134,7 +135,7 @@ export function buildMavenEnv({
   if (jrebel && jrebelJar) opts.push(resolveJrebelJvmOption(jrebelJar, javaHome))
   env.MAVEN_OPTS = opts.join(' ')
   if (memoryOptions.length || observeGc) {
-    const effectiveOptions = mavenJvmOptions(env)
+    const effectiveOptions = mavenJvmOptions(env, baseEnv)
     if (memoryOptions.length) {
       const { '-Xms': initialMb, '-Xmx': maxMb } = readJvmMemorySizes(effectiveOptions)
       if (initialMb > maxMb) {

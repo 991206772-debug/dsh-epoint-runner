@@ -21,8 +21,8 @@ const LOG_LIMIT = 2000
 const MAX_LINE_LENGTH = 4096
 const UTF8_JAVA_TOOL_OPTIONS = '-Dfile.encoding=UTF-8 -Dstdout.encoding=UTF-8 -Dstderr.encoding=UTF-8'
 
-function javaUtf8Env() {
-  const existing = process.env.JAVA_TOOL_OPTIONS ? process.env.JAVA_TOOL_OPTIONS.trim() + ' ' : ''
+function javaUtf8Env(baseEnv) {
+  const existing = baseEnv.JAVA_TOOL_OPTIONS ? baseEnv.JAVA_TOOL_OPTIONS.trim() + ' ' : ''
   return { JAVA_TOOL_OPTIONS: existing + UTF8_JAVA_TOOL_OPTIONS }
 }
 
@@ -54,12 +54,12 @@ function applicationHttpReady(targetUrl, port, probe, signal) {
   return checkF9Ready({ port, contextPath: URL.parse(targetUrl)?.pathname || '/' }, probe, signal)
 }
 
-async function checkExecutable(command) {
+async function checkExecutable(command, baseEnv) {
   if (command.includes('\\') || command.includes('/')) {
     await access(command)
     return
   }
-  const pathEnv = process.env.PATH || process.env.Path || ''
+  const pathEnv = baseEnv.PATH || baseEnv.Path || ''
   for (const dir of pathEnv.split(';').filter(Boolean)) {
     try {
       await access(win32.join(dir, command))
@@ -323,10 +323,12 @@ export function createTimingsStore({ filePath = '' } = {}) {
 export function createRunner({
   spawnTerminal,
   getEnvironment = null,
+  getBaseEnv = () => process.env,
+  readyRetryMs = 1000,
   timingsStore = null,
   checkLauncher,
-  checkFrontendLauncher = (launcher = PNPM_LAUNCHER) => checkExecutable(launcher),
-  checkMavenLauncher = mavenBin => checkExecutable(mavenBin),
+  checkFrontendLauncher = (launcher = PNPM_LAUNCHER) => checkExecutable(launcher, getBaseEnv()),
+  checkMavenLauncher = mavenBin => checkExecutable(mavenBin, getBaseEnv()),
   checkJavaHome = javaHome => access(win32.join(javaHome, 'bin', 'java.exe')),
   checkFileExists = filePath => access(filePath),
   portBusy = portIsBusy,
@@ -339,8 +341,15 @@ export function createRunner({
   const hasCustomCheckLauncher = typeof checkLauncher === 'function'
   const verifyLauncherBin = hasCustomCheckLauncher
     ? checkLauncher
-    : (launcher => checkExecutable(launcher))
+    : (launcher => checkExecutable(launcher, getBaseEnv()))
   const runs = new Map()
+  const pending = new Set()
+  function track(work) {
+    pending.add(work)
+    const finish = () => pending.delete(work)
+    work.then(finish, finish)
+    return work
+  }
   const jrebelCache = new Map()
   let closed = false
 
@@ -474,6 +483,7 @@ export function createRunner({
     if (!run.startupFailure && (failedContext || springFailed)) {
       run.startupFailure = failedContext ? 'Tomcat 应用 ' + path + ' 启动失败' : 'Spring 应用启动失败'
       run.status = 'failed'
+      clearTimeout(run.readyTimer)
       run.readyAtMs = run.readyDurationMs = null
       finishRunStages(run, 'failed')
       recordEvent(run, 'error', run.startupFailure)
@@ -589,7 +599,8 @@ export function createRunner({
   }
 
   async function markReady(run, recheckIfBusy = false) {
-    if (!run.active || run.readyAtMs != null || (!run.startMarker && !run.tomcatLoading) || run.status === 'stopping') return
+    clearTimeout(run.readyTimer)
+    if (!run.active || run.readyAtMs != null || (!run.startMarker && !run.tomcatLoading) || run.status !== 'starting') return
     if (run.checkingReady) {
       if (recheckIfBusy) run.recheckReady = true
       return
@@ -610,19 +621,22 @@ export function createRunner({
       recordEvent(run, 'ok', `已就绪${durText}${readyUrl ? '：' + readyUrl : ''}`)
       const timingDir = run.timingKey || run.project?.directory
       if (timingDir && typeof run.readyDurationMs === 'number') {
-        void effectiveTimingsStore.record({
+        track(effectiveTimingsStore.record({
           directory: timingDir,
           framework: run.framework || run.project.framework || 'f10',
           name: run.target === 'frontend' ? (run.frontendSpec?.name || run.project.name || '') : (run.project.name || ''),
           durationMs: run.readyDurationMs,
           stages: run.stages,
-        }).catch(() => {})
+        }).catch(() => {}))
       }
     } finally {
       run.checkingReady = false
       if (run.recheckReady && run.active && run.readyAtMs == null && run.status === 'starting') {
         run.recheckReady = false
         void markReady(run)
+      } else if (run.active && run.status === 'starting' && run.readyAtMs == null) {
+        run.readyTimer = setTimeout(() => void markReady(run), readyRetryMs)
+        run.readyTimer.unref()
       }
     }
   }
@@ -755,6 +769,7 @@ export function createRunner({
     handle.output.once('end', flush)
     handle.output.on('error', error => append(run, `${logTag(run)} 日志读取失败：` + message(error)))
     const finish = async (outcome, error) => {
+      clearTimeout(run.readyTimer)
       flush()
       run.javaChanges?.close()
       run.javaChanges = null
@@ -771,10 +786,10 @@ export function createRunner({
       append(run, `${logTag(run)} ` + (run.error ?? '进程已退出。'))
       await cleanupF9LaunchFiles(run)
     }
-    run.completion = handle.done.then(
+    run.completion = track(handle.done.then(
       outcome => finish(outcome),
       error => finish(null, error),
-    )
+    ))
   }
 
   function collectActiveRunPorts() {
@@ -982,7 +997,8 @@ export function createRunner({
   }
 
   async function resolveF9Dependencies(run, toolchain, env, updateSnapshots, modules, report) {
-    const fingerprint = () => jrebelCacheKey(run, toolchain, mavenJvmOptions(env), modules).catch(() => null)
+    const baseEnv = getBaseEnv()
+    const fingerprint = () => jrebelCacheKey(run, toolchain, mavenJvmOptions(env, baseEnv), modules, baseEnv).catch(() => null)
     const key = await fingerprint()
     const cached = jrebelCache.get(run.cwd)
     if (key && !updateSnapshots && cached?.key === key) {
@@ -1103,7 +1119,7 @@ export function createRunner({
       if (!prepared || run.controller.signal.aborted) return
       const argv = Array.isArray(prepared) ? prepared : prepared.argv
       const env = Array.isArray(prepared)
-        ? (run.target === 'backend' ? javaUtf8Env() : undefined)
+        ? (run.target === 'backend' ? javaUtf8Env(getBaseEnv()) : undefined)
         : prepared.env
       const displayStart = Math.max(4, argv.indexOf('&&') + 1)
       recordEvent(run, 'info', '开始启动…')
@@ -1367,7 +1383,7 @@ export function createRunner({
     const toolchain = isF9
       ? resolveF9ToolchainOptions(project, { javaHome, mavenBin, mavenSettings, jrebelJar }, envSnap)
       : null
-    const jvmMemoryOptions = isF9 ? validateJvmMemoryOptions(opts.jvmMemoryOptions, toolchain.javaHome) : ''
+    const jvmMemoryOptions = isF9 ? validateJvmMemoryOptions(opts.jvmMemoryOptions, toolchain.javaHome, getBaseEnv()) : ''
     const skipJars = isF9 ? normalizeSkipJars(opts.skipJars) : []
     const explicitAgent = (typeof jrebelJar === 'string' && jrebelJar.trim()) || envSnap?.settings?.f9?.jrebelJar
     const f10Launcher = isF9 ? '' : resolveF10LauncherPath(project, { gradleLauncher }, envSnap)
@@ -1449,6 +1465,7 @@ export function createRunner({
       run.launch = launch(run, async () => {
         const observeGc = ['x64', 'arm64'].includes(javaArchitecture(toolchain.javaHome))
         const startupEnv = buildMavenEnv({
+          baseEnv: getBaseEnv(),
           javaHome: toolchain.javaHome,
           mavenBin: toolchain.mavenBin,
           debug: run.debug,
@@ -1460,6 +1477,7 @@ export function createRunner({
           observeGc,
         })
         const preEnv = buildMavenEnv({
+          baseEnv: getBaseEnv(),
           javaHome: toolchain.javaHome,
           mavenBin: toolchain.mavenBin,
           jrebelJar: toolchain.jrebelJar,
@@ -1491,7 +1509,8 @@ export function createRunner({
         const extraArgs = run.jrebel ? await prepareF9Jrebel(run, toolchain, preEnv, updateSnapshots) : []
         if (skipJars.length && !run.controller.signal.aborted) {
           try {
-            const option = await prepareTomcatConfig(run, toolchain, mavenJvmOptions(startupEnv), preEnv)
+            const baseEnv = getBaseEnv()
+            const option = await prepareTomcatConfig(run, toolchain, mavenJvmOptions(startupEnv, baseEnv), preEnv, baseEnv)
             startupEnv.MAVEN_OPTS += ' ' + option
             append(run, '[F9] 已配置 Tomcat 注解扫描排除项：' + skipJars.join('、'), false)
           } catch (error) {
@@ -1503,7 +1522,7 @@ export function createRunner({
         }
         if (observeGc) {
           run.jvmMemory = {
-            sizes: readJvmMemorySizes(mavenJvmOptions(startupEnv)),
+            sizes: readJvmMemorySizes(mavenJvmOptions(startupEnv, getBaseEnv())),
             heap: { fullGcCount: 0, pauseMs: 0 },
             metaspace: { fullGcCount: 0, pauseMs: 0 },
           }
@@ -1654,7 +1673,7 @@ export function createRunner({
     return formatStatus(run, true, 'frontend')
   }
 
-  async function runCompileStep(run, cwd, argv, label, env = javaUtf8Env(), logPrefix = '[F10 热编译]', onLine) {
+  async function runCompileStep(run, cwd, argv, label, env = javaUtf8Env(getBaseEnv()), logPrefix = '[F10 热编译]', onLine) {
     const controller = new AbortController()
     run.compileController = controller
     const displayStart = Math.max(4, argv.indexOf('&&') + 1)
@@ -1810,6 +1829,7 @@ export function createRunner({
         const batch = run.jrebel && !isSyncMode ? { changes: sources?.changes, reloaded: new Map() } : null
         run.jrebelCompile = batch
         const env = buildMavenEnv({
+          baseEnv: getBaseEnv(),
           javaHome: toolchain.javaHome,
           mavenBin: toolchain.mavenBin,
           jrebelJar: toolchain.jrebelJar,
@@ -2051,6 +2071,7 @@ export function createRunner({
     if (!run?.active) return formatStatus(run, true, target)
     if (run.stop) return run.stop
     run.status = 'stopping'
+    clearTimeout(run.readyTimer)
     run.error = undefined
     run.controller.abort()
     run.stop = (async () => {
@@ -2139,7 +2160,7 @@ export function createRunner({
       const value = overrides.jvmMemoryOptions !== undefined ? overrides.jvmMemoryOptions : opts.jvmMemoryOptions
       if (value !== undefined && value !== '') {
         const toolchain = resolveF9ToolchainOptions(project, opts, await readEnvSnapshot())
-        opts.jvmMemoryOptions = validateJvmMemoryOptions(value, toolchain.javaHome)
+        opts.jvmMemoryOptions = validateJvmMemoryOptions(value, toolchain.javaHome, getBaseEnv())
       } else {
         opts.jvmMemoryOptions = ''
       }
@@ -2178,7 +2199,10 @@ export function createRunner({
   function list() {
     const items = []
     for (const run of runs.values()) {
+      run.runId ??= randomUUID()
       items.push({
+        runId: run.runId,
+        standalone: run.project.framework === 'frontend',
         directory: run.project.directory,
         framework: run.framework || run.project.framework || 'f10',
         target: run.target,
@@ -2228,6 +2252,7 @@ export function createRunner({
     hotCompile,
     clearLogs,
     list,
+    busy: () => pending.size > 0 || [...runs.values()].some(run => run.active || run.compiling || run.installing || run.stop),
     async dispose() {
       closed = true
       await Promise.all([...runs.entries()].map(async ([key, run]) => {
@@ -2241,6 +2266,7 @@ export function createRunner({
         }
         return stopKey(key, run.target)
       }))
+      await Promise.allSettled([...pending])
     },
   }
 }

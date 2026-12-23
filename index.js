@@ -14,6 +14,7 @@ import {
 import { createWorkspaceManager } from './workspace.js'
 import { createStateBuilder } from './state.js'
 import { createRunner, createTimingsStore } from './runner.js'
+import { createDaemonClient } from './daemon-client.js'
 import { validateJvmMemoryOptions } from './maven-env.js'
 import { normalizeProbe, withF9Startup } from './f9-startup.js'
 import { withFolderStartup } from './folder-startup.js'
@@ -56,19 +57,35 @@ export function apply(ctx, options = {}) {
     inspect, checkLocation, reInspectProject, inspectProjectWithEnv, invalidateCache, updateFolders,
     resolveScopedProjects, findProjectInScope, resolveRuntimeProject, listRuntimeProjects,
   } = createWorkspaceManager({ ctx, storeFile, settingsStore, listRuns: () => runner.list() })
-  const runner = withFolderStartup(withF9Startup(createRunner({
+  const local = createRunner({
     spawnTerminal: spec => ctx.subprocess.spawnTerminal(spec),
     getEnvironment,
     timingsStore,
-  }), { inspect }), { inspect, detach: dir => debuggerManager.detach(dir) })
+  })
+  const engine = (options.runnerFactory || createDaemonClient)({
+    local, storeFile, settingsFile, timingsFile, settingsStore, env: options.env,
+  })
+  const runner = withFolderStartup(withF9Startup(engine, { inspect }), { inspect, detach: dir => debuggerManager.detach(dir) })
   const getUpdate = createUpdateChecker({ fetchFn: options.fetchRelease })
   const buildState = createStateBuilder({
     resolveScopedProjects, settingsStore, appPrefsStore, timingsStore, runner, debuggerManager, systemMonitor,
   })
 
-  ctx.effect(() => () => {
-    void debuggerManager.dispose()
-    void runner.dispose()
+  ctx.effect(() => async () => {
+    const bounded = async (work, ms) => {
+      let timer
+      const task = Promise.resolve(work)
+      task.catch(() => {})
+      try {
+        await Promise.race([task, new Promise(resolve => {
+          timer = setTimeout(resolve, ms)
+          timer.unref?.()
+        })])
+      } finally { clearTimeout(timer) }
+    }
+    runner.cancelPlans()
+    try { await bounded(debuggerManager.dispose(), 2500) }
+    finally { await bounded(runner.dispose(), 6000) }
   })
 
   async function launchContext(project) {
@@ -133,6 +150,9 @@ export function apply(ctx, options = {}) {
       requestBody: 'buffered',
       async fetch(request) {
         try {
+          if (['/state', '/action', '/folders', '/debug/state', '/debug/action', '/system/ports', '/system/kill-port'].includes(path)) {
+            await runner.refresh?.()
+          }
           return await fetch(request)
         } catch (error) {
           return json({ error: error.message }, error.status === 409 ? 409 : 400)
@@ -147,7 +167,7 @@ export function apply(ctx, options = {}) {
     if (request.method === 'GET') {
       const query = new URL(request.url, 'http://localhost').searchParams
       const forceRefresh = query.get('refresh') === '1'
-      const inspected = await settingsStore.inspect({ forceRefresh })
+      const inspected = await settingsStore.inspectGlobal({ forceRefresh })
       return json({
         storePath: settingsStore.filePath,
         ...inspected,
@@ -157,9 +177,14 @@ export function apply(ctx, options = {}) {
     if (request.method === 'POST') {
       if (request.headers.get('X-F10-Action') !== '1') return json({ error: '无效的操作请求' }, 403)
       const body = await request.json()
-      await settingsStore.save(body || {}, { validate: true })
+      if (body?.patchDefaults && typeof body.patchDefaults === 'object') {
+        await settingsStore.patchDefaults(body.patchDefaults)
+      } else {
+        await settingsStore.save(body || {}, { validate: true })
+      }
+      await runner.settingsChanged?.()
       invalidateCache()
-      const inspected = await settingsStore.inspect({ forceRefresh: true })
+      const inspected = await settingsStore.inspectGlobal({ forceRefresh: true })
       return json({
         storePath: settingsStore.filePath,
         ...inspected,
@@ -362,7 +387,7 @@ export function apply(ctx, options = {}) {
     const isFirstClassFrontend = found.project.framework === 'frontend'
     const target = isFirstClassFrontend ? 'frontend' : (body.target === 'frontend' ? 'frontend' : 'backend')
     if (body.action === 'clear-logs') {
-      runner.clearLogs(found.project.directory, target)
+      await runner.clearLogs(found.project.directory, target)
       return json({
         runtime: runner.status(found.project.directory, true),
         frontendRuntime: !isFirstClassFrontend && found.project.frontend

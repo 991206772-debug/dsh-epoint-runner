@@ -235,3 +235,21 @@ test('显式 stages 与 edges 允许包含尚未落盘移出旧 disabled 的联�
   await tick()
   assert.deepEqual(events.map(e => e[0]), ['f9', 'f10'])
 })
+
+test('文件夹联启等待就绪容忍短暂重连抖动，清空日志可清除联启失败态', async t => {
+  let refreshes = 0
+  const { runner, events } = setup(t, {
+    refresh: async () => { if (++refreshes <= 2) throw new Error('后台重连中') },
+  })
+  await runner.startFolder({ ...plan, stages: [[entry('f9')], [entry('frontend')]] })
+  for (let i = 0; i < 60 && events.length < 2; i++) await new Promise(r => setTimeout(r, 5))
+  assert.deepEqual(events.map(e => e[0]), ['f9', 'frontend'])
+  assert.ok(refreshes >= 3)
+
+  const failing = setup(t, { refresh: async () => { throw new Error('后台重连中') } })
+  await failing.runner.startFolder({ ...plan, stages: [[entry('f9')], [entry('frontend')]] })
+  for (let i = 0; i < 60 && failing.runner.status('f9').status !== 'failed'; i++) await new Promise(r => setTimeout(r, 5))
+  assert.equal(failing.runner.status('f9').status, 'failed')
+  await failing.runner.clearLogs('f9', 'backend')
+  assert.notEqual(failing.runner.status('f9').status, 'failed')
+})

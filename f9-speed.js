@@ -50,7 +50,7 @@ async function optionalText(path) {
 }
 
 // 与实际 Maven 子进程使用同一份 settings 和本地仓库，无法确定时走正常启动。
-async function mavenContext(cwd, toolchain, options) {
+async function mavenContext(cwd, toolchain, options, baseEnv = process.env) {
   const home = homedir()
   const user = await optionalText(resolve(cwd, toolchain.mavenSettings || join(home, '.m2/settings.xml')))
   const global = isAbsolute(toolchain.mavenBin)
@@ -59,7 +59,7 @@ async function mavenContext(cwd, toolchain, options) {
     .findLast(option => option.startsWith('-Dmaven.repo.local='))?.slice('-Dmaven.repo.local='.length)
   const configured = explicit || readLocalRepository(user) || readLocalRepository(global) || join(home, '.m2/repository')
   const path = configured.replace(/\$\{(user\.home|env\.[^}]+)\}/g, (raw, name) =>
-    name === 'user.home' ? home : (process.env[name.slice(4)] || raw))
+    name === 'user.home' ? home : (baseEnv[name.slice(4)] || raw))
   if (/\$\{/.test(path)) throw new Error('无法确定 Maven 本地仓库')
   return { repository: resolve(cwd, path), user, global }
 }
@@ -106,8 +106,8 @@ function value(text, node, name) {
 }
 
 // 只缓存可核实的直接依赖。传递依赖、由 BOM 决定的版本等仍交给 Maven 判断。
-export async function jrebelCacheKey(run, toolchain, options, modules) {
-  const context = await mavenContext(run.cwd, toolchain, options)
+export async function jrebelCacheKey(run, toolchain, options, modules, baseEnv = process.env) {
+  const context = await mavenContext(run.cwd, toolchain, options, baseEnv)
   const chain = await pomChain(join(run.cwd, 'pom.xml'), context.repository, run.selectedProfile)
   const text = chain[0].text
   const root = child(pomElements(text), 'project')
@@ -115,7 +115,7 @@ export async function jrebelCacheKey(run, toolchain, options, modules) {
   const properties = Object.assign({}, ...chain.map(item => item.properties).reverse())
   const hash = createHash('sha256')
   hash.update(JSON.stringify([run.cwd, run.selectedProfile, run.project.maven.relatedModules, toolchain,
-    options, context, chain, process.env.MAVEN_ARGS, process.env.MAVEN_CONFIG]))
+    options, context, chain, baseEnv.MAVEN_ARGS, baseEnv.MAVEN_CONFIG]))
   const configs = await Promise.all(['maven.config', 'jvm.config', 'extensions.xml']
     .map(file => optionalText(join(run.cwd, '.mvn', file))))
   hash.update(JSON.stringify(configs))
@@ -164,24 +164,24 @@ async function tomcatCore(cwd, repository, profile) {
   return artifactPath(repository, 'org.apache.tomcat.embed', 'tomcat-embed-core', core) + '.jar'
 }
 
-async function embeddedConfig(run, toolchain, options, env, directory) {
-  const { repository } = await mavenContext(run.cwd, toolchain, options)
+async function embeddedConfig(run, toolchain, options, env, directory, baseEnv = process.env) {
+  const { repository } = await mavenContext(run.cwd, toolchain, options, baseEnv)
   const jar = await tomcatCore(run.cwd, repository, run.selectedProfile)
   const entry = 'org/apache/catalina/startup/catalina.properties'
   await runFile(join(toolchain.javaHome, 'bin', 'jar.exe'), ['xf', jar, entry], {
-    cwd: directory, windowsHide: true, env: { ...process.env, ...env }, signal: run.controller.signal, timeout: 15000,
+    cwd: directory, windowsHide: true, env: { ...baseEnv, ...env }, signal: run.controller.signal, timeout: 15000,
   })
   return readFile(join(directory, entry), 'latin1')
 }
 
 // CatalinaProperties 会用内置配置覆盖同名 JVM 属性。保留整个原文件，仅追加注解扫描的专用名单。
-export async function prepareTomcatConfig(run, toolchain, options, env) {
+export async function prepareTomcatConfig(run, toolchain, options, env, baseEnv = process.env) {
   if (options.some(option => option.includes('-Dcatalina.config='))) throw new Error('JVM 已指定自定义 catalina.config')
   const directory = await mkdtemp(join(tmpdir(), 'dsh-f9-tomcat-'))
   run.cleanupTomcatConfig = () => rm(directory, { recursive: true, force: true })
   const source = await readFile(join(run.cwd, 'target/tomcat/conf/catalina.properties'), 'latin1').catch(error => {
     if (error.code !== 'ENOENT') throw error
-    return embeddedConfig(run, toolchain, options, env, directory)
+    return embeddedConfig(run, toolchain, options, env, directory, baseEnv)
   })
   const lines = source.replace(/\\\r?\n[ \t]*/g, '').split(/\r?\n/).map(line => line.trim())
   const inherited = lines.findLast(line => line.startsWith(SKIP_PROPERTY) && /^[\s=:]/.test(line[SKIP_PROPERTY.length]))

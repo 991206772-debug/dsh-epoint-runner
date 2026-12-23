@@ -16,6 +16,26 @@ import {
   validateSettingsBeforeSave,
 } from '../settings.js'
 
+test('保持运行默认关闭，旧客户端保存时保留显式开启和独立 Node 路径', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'runner defaults-'))
+  t.after(() => rm(root, { recursive: true, force: true }))
+  const store = createSettingsStore({ filePath: join(root, 'settings.json') })
+  assert.equal((await store.load()).defaults.keepRunningOnExit, false)
+  await store.save({ defaults: { keepRunningOnExit: true, nodePath: process.execPath } }, { validate: false })
+  const saved = await store.save({ defaults: { debugPort: 5555 } }, { validate: false })
+  assert.deepEqual(saved.defaults, { debugPort: 5555, keepRunningOnExit: true, nodePath: process.execPath })
+  const disabled = await store.save({ defaults: { keepRunningOnExit: false } }, { validate: false })
+  assert.equal(disabled.defaults.keepRunningOnExit, false)
+
+  // patchDefaults 只改默认开关，不清空用户已填的其他工具路径
+  await store.save({ f10: { gradleLauncher: 'C:\\tools\\gradle21.cmd' }, defaults: { debugPort: 5666, keepRunningOnExit: false, nodePath: process.execPath } }, { validate: false })
+  const patched = await store.patchDefaults({ keepRunningOnExit: true })
+  assert.equal(patched.defaults.keepRunningOnExit, true)
+  assert.equal(patched.defaults.debugPort, 5666)
+  assert.equal(patched.defaults.nodePath, process.execPath)
+  assert.equal(patched.f10.gradleLauncher, 'C:\\tools\\gradle21.cmd')
+})
+
 test('项目组按 Windows 路径去重，分次保存及旧版全局保存都保留启动配置', async t => {
   const root = await mkdtemp(join(tmpdir(), 'group tools-'))
   t.after(() => rm(root, { recursive: true, force: true }))

@@ -414,7 +414,51 @@
         renderEnvField('frontend', 'npmBin', 'npm 命令 (npm.cmd)', '留空从 PATH 探测 npm.cmd', { required: false }),
         renderEnvField('frontend', 'yarnBin', 'yarn 命令 (yarn.cmd)', '留空从 PATH 探测 yarn.cmd', { required: false }))
 
+      const keepRunningChecked = envDraft?.defaults?.keepRunningOnExit === true
       const envCards = [
+        {
+          id: 'defaults',
+          title: '运行行为与通用偏好',
+          hasIssue: resMap.defaults?.nodePath?.status === 'invalid',
+          node: h('section', { key: 'defaults', className: 'f10-cfg-card' + (resMap.defaults?.nodePath?.status === 'invalid' ? ' f10-cfg-card--warn' : '') },
+            h('div', { className: 'f10-cfg-card-head' },
+              h('span', { className: 'f10-cfg-title' }, '运行行为与通用偏好'),
+              h('span', { className: 'f10-cfg-sub' }, '退出 DSH 策略与默认端口')),
+            h('div', { className: 'f10-form-grid' },
+              h('div', {
+                'data-env-key': 'defaults.keepRunningOnExit',
+                className: 'f10-field f10-field--full' + (envFocusKey === 'defaults.keepRunningOnExit' ? ' f10-env-field--focus' : ''),
+              },
+                h('label', { className: 'f10-switch-row' },
+                  h('span', { className: 'f10-switch-meta' },
+                    h('span', { className: 'f10-switch-title' },
+                      h('span', null, '退出 DSH 后保持项目运行'),
+                      h('span', { className: 'f10-badge ' + (keepRunningChecked ? 'f10-badge--ok' : '') },
+                        keepRunningChecked ? '保持后台运行' : '默认随 DSH 关闭')),
+                    h('span', { className: 'f10-env-hint' },
+                      '默认关闭：最后一个 DSH 退出时自动停止由本插件启动的服务。开启后，退出或重启 DSH 时保持服务继续运行（保存即生效，不会中断当前服务）。')),
+                  h('input', {
+                    type: 'checkbox',
+                    role: 'switch',
+                    className: 'f10-switch',
+                    checked: keepRunningChecked,
+                    disabled: envLoading || envSaving,
+                    onChange: event => updateEnvDraft('defaults', 'keepRunningOnExit', event.target.checked),
+                  }))),
+              renderEnvField('defaults', 'nodePath', '后台运行用 Node.js（22 及以上）', '留空自动探测独立 node.exe', { required: false }),
+              resMap.defaults?.nodePath?.status === 'missing'
+                ? h('div', {
+                  className: 'f10-field--full f10-env-hint' + (keepRunningChecked ? ' f10-env-hint--warn' : ''),
+                }, (keepRunningChecked ? '仅本次 DSH 有效。' : '如需开启退出后保持运行：') + resMap.defaults.nodePath.message) : null,
+              field('默认断点调试端口', h('input', {
+                type: 'number',
+                min: 1,
+                max: 65535,
+                disabled: envLoading || envSaving,
+                value: envDraft?.defaults?.debugPort ?? 5005,
+                onChange: event => updateEnvDraft('defaults', 'debugPort', event.target.value),
+              })))),
+        },
         {
           id: 'f10',
           title: 'F10 运行与调试环境（Gradle / JDK 21）',
@@ -456,23 +500,6 @@
             h('span', { className: 'f10-cfg-title' }, 'Web 前端环境（Node 包管理器）'),
             h('span', { className: 'f10-cfg-sub' }, '留空优先自动查找系统 PATH')),
           feEnvBody),
-        },
-        {
-          id: 'defaults',
-          title: '通用默认偏好',
-          hasIssue: false,
-          node: h('section', { key: 'defaults', className: 'f10-cfg-card' },
-            h('div', { className: 'f10-cfg-card-head' },
-              h('span', { className: 'f10-cfg-title' }, '通用默认偏好')),
-            h('div', { className: 'f10-form-grid' },
-              field('默认断点调试端口', h('input', {
-                type: 'number',
-                min: 1,
-                max: 65535,
-                disabled: envLoading || envSaving,
-                value: envDraft?.defaults?.debugPort ?? 5005,
-                onChange: event => updateEnvDraft('defaults', 'debugPort', event.target.value),
-              })))),
         },
       ]
       // 缺失或错误卡片置顶，当前工作区不含的干净技术栈折叠收纳

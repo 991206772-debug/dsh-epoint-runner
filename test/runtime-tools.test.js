@@ -9,7 +9,9 @@ import test from 'node:test'
 import { createAppPrefsStore } from '../app-prefs.js'
 import { createSettingsStore, groupKey } from '../settings.js'
 import { registerRunnerTools } from '../runtime-tools.js'
-import { apply } from '../index.js'
+import { apply as applyPlugin } from '../index.js'
+
+const apply = (ctx, options) => applyPlugin(ctx, { ...options, runnerFactory: ({ local }) => local })
 
 async function setup(t, framework, prefs, busy = false) {
   const root = await mkdtemp(join(tmpdir(), 'runner mcp-'))

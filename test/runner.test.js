@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdir, mkdtemp, readFile, rename, rm, utimes, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, mkdtemp, readFile, rename, rm, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -101,6 +101,34 @@ test('runs Gradle in the F10 directory and waits for the Spring Boot startup log
   assert.equal((await runner.stop(project.directory)).status, 'stopped')
   assert.equal(processes[0].signals, 1)
   assert.equal(processes[0].forced, 0)
+})
+
+test('后台无面板轮询时重试就绪探测，停止后不再探测', async t => {
+  let probes = 0
+  const { runner, processes } = fixture({
+    readyRetryMs: 15, listening: async () => ++probes === 2,
+  })
+  t.after(() => runner.dispose())
+  await runner.start(project)
+  processes[0].output.write('Started FrameEsfApplication in 1 second\n')
+  await new Promise(resolve => setTimeout(resolve, 100))
+  assert.equal(runner.list()[0].status, 'running')
+  assert.equal(probes, 2)
+  await runner.restart(project)
+  processes[1].output.write('Started FrameEsfApplication in 1 second\n')
+  await tick()
+  await runner.stop(project.directory)
+  await new Promise(resolve => setTimeout(resolve, 50))
+  assert.equal(probes, 3)
+})
+
+test('explicit Maven environment overrides inherited JVM settings without mutating either', () => {
+  const inherited = process.env.MAVEN_OPTS
+  const baseEnv = Object.freeze({ MAVEN_OPTS: '-Dcustom=1 -Xmx960m', JAVA_TOOL_OPTIONS: '-javaagent:jrebel.jar -Dtest=2' })
+  const env = buildMavenEnv({ baseEnv })
+  assert.match(env.MAVEN_OPTS, /-Dcustom=1 -Xmx960m/)
+  assert.equal(env.JAVA_TOOL_OPTIONS, '-Dtest=2')
+  assert.equal(process.env.MAVEN_OPTS, inherited)
 })
 
 test('concurrent readiness checks retry a closed port and record each startup once', async t => {
@@ -783,7 +811,8 @@ test('F9 only caches matching runtime versions and regenerates the JRebel launch
     + '<artifactId>web</artifactId><dependencies><dependency><groupId>demo</groupId><artifactId>feature</artifactId>'
     + '<version>1-SNAPSHOT</version></dependency></dependencies><build><plugins><plugin><artifactId>tomcat7-maven-plugin</artifactId>'
     + '</plugin></plugins></build></project>'
-  const settingsText = '<settings><localRepository>' + repository + '</localRepository></settings>'
+  const settingsText = '<settings><localRepository>${env.MAVEN_CONFIG}</localRepository></settings>'
+  const baseEnv = { MAVEN_CONFIG: repository }
   await writeFile(launcher, '')
   await writeFile(parent, base)
   await writeFile(join(web, 'pom.xml'), pom)
@@ -799,6 +828,7 @@ test('F9 only caches matching runtime versions and regenerates the JRebel launch
   const launches = []
   let version = '1-SNAPSHOT'
   const { runner } = fixture({
+    getBaseEnv: () => baseEnv,
     checkMavenLauncher: async () => {}, checkJavaHome: async () => {}, checkFileExists: async () => {},
     async spawnTerminal(spec) {
       const output = new PassThrough()
@@ -851,6 +881,53 @@ test('F9 only caches matching runtime versions and regenerates the JRebel launch
   assert.ok(!launches.at(-1).argv.includes('-f'))
   await runner.restart(app)
   assert.equal(reports.length, 11)
+})
+
+test('F9 缓存按本次 Maven 参数和配置隔离', async t => {
+  const { root } = await jrebelFixture(t)
+  const { jrebelCacheKey } = await import('../f9-speed.js')
+  const run = { cwd: root, project: f9Project }
+  const settings = join(root, 'settings.xml')
+  await writeFile(settings, '<settings/>')
+  await writeFile(join(root, 'pom.xml'), '<project><artifactId>app</artifactId></project>')
+  const key = env => jrebelCacheKey(run, { mavenBin: 'mvn.cmd', mavenSettings: settings }, [], [], env)
+  const initial = await key({})
+  assert.notEqual(await key({ MAVEN_ARGS: '-Palt' }), initial)
+  assert.notEqual(await key({ MAVEN_CONFIG: root }), initial)
+  assert.equal(await key({}), initial)
+})
+
+test('F9 内置 Tomcat 配置按本次环境解析仓库并传给 jar 子进程', { skip: process.platform !== 'win32' }, async t => {
+  const { root, jdk64Dir } = await jrebelFixture(t)
+  const settings = join(root, 'settings.xml')
+  await writeFile(settings, '<settings><localRepository>${env.MAVEN_CONFIG}</localRepository></settings>')
+  await writeFile(join(root, 'pom.xml'), '<project><artifactId>web</artifactId><build><plugins><plugin>'
+    + '<artifactId>tomcat7-maven-plugin</artifactId><dependencies><dependency><groupId>org.apache.tomcat.embed</groupId>'
+    + '<artifactId>tomcat-embed-core</artifactId><version>7.0.99</version></dependency></dependencies>'
+    + '</plugin></plugins></build></project>')
+  // 用当前 Node 模拟 jar.exe，检查真实子进程收到的参数和环境。
+  await copyFile(process.execPath, join(jdk64Dir, 'bin', 'jar.exe'))
+  const probe = join(root, 'probe.cjs')
+  await writeFile(probe, [
+    "const fs = require('node:fs'), path = require('node:path')",
+    'const [, , jar, entry] = process.argv',
+    "if (jar !== path.join(process.env.MAVEN_CONFIG, 'org/apache/tomcat/embed/tomcat-embed-core/7.0.99/tomcat-embed-core-7.0.99.jar')) process.exit(1)",
+    'fs.mkdirSync(path.dirname(entry), { recursive: true })',
+    "fs.writeFileSync(entry, 'probe=' + process.env.MAVEN_ARGS)",
+    'process.exit(0)',
+  ].join('\n'))
+  const baseEnv = { SystemRoot: process.env.SystemRoot, MAVEN_CONFIG: root, MAVEN_ARGS: '-Ptest',
+    NODE_OPTIONS: '--require="' + probe.replaceAll('\\', '/') + '"' }
+  const { runner, commands } = fixture({
+    getBaseEnv: () => baseEnv,
+    checkMavenLauncher: async () => {}, checkJavaHome: async () => {}, checkFileExists: async () => {},
+  })
+  t.after(() => runner.dispose())
+  const toolchain = { javaHome: jdk64Dir, mavenBin: 'mvn.cmd', mavenSettings: settings }
+  const result = await runner.start({ ...f9Project, directory: root, maven: { toolchain } }, { skipJars: ['test.jar'] })
+  const option = commands[0].env.MAVEN_OPTS.match(/-Dcatalina.config=([^\s"]+)/)
+  assert.ok(option, result.logs.join('\n'))
+  assert.match(await readFile(fileURLToPath(option[1]), 'utf8'), /probe=-Ptest/)
 })
 
 test('F9 Tomcat annotation exclusions preserve local defaults and only affect the runtime process', async t => {

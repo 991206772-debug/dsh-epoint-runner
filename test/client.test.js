@@ -880,7 +880,7 @@ async function folderSuitePanel(options = {}) {
     if (url.startsWith('/api/f10-runner/state?')) {
       const qProj = new URL(url, 'http://localhost').searchParams.get('project')
       const selApp = apps.find(a => a.directory === qProj) || apps.find(a => a.directory === (options.selected || web.directory)) || web
-      return Response.json({ projects: apps, ...(options.folders ? { folders: options.folders } : {}), selected: selApp.directory, runtime: selApp.runtime, groupSettings, configFilesMap: options.configFilesMap })
+      return Response.json({ projects: apps, ...(options.folders ? { folders: options.folders } : {}), selected: selApp.directory, runtime: selApp.runtime, groupSettings, configFilesMap: options.configFilesMap, background: options.background })
     }
     if (url.startsWith('/api/f10-runner/system/ports?')) return Response.json({ ports: [] })
     if (url.startsWith('/api/f10-runner/group-config?')) return Response.json({ folderPath: folder, apps: groupConfigApps })
@@ -931,7 +931,13 @@ async function folderSuitePanel(options = {}) {
       calls.configPosts.push(body)
       return Response.json({ project: body.project, config: body, writtenFiles: options.writtenFiles ?? [] })
     }
-    if (url.startsWith('/api/f10-runner/settings')) return Response.json({ settings: { f10: {}, f9: {}, frontend: {}, defaults: { debugPort: 5005 } }, resolved: {} })
+    if (url.startsWith('/api/f10-runner/settings')) {
+      if (opts.method === 'POST') calls.settings = JSON.parse(opts.body)
+      return Response.json({
+        settings: calls.settings || { f10: {}, f9: {}, frontend: {}, defaults: { debugPort: 5005 } },
+        resolved: options.settingsResolved || {},
+      })
+    }
     assert.fail('Unexpected request ' + url)
   }, { viewMode: options.viewMode || 'folder', selectedFolder: folder, selected: options.selected || web.directory, ...(options.prefs || {}) }, () => 0, true)
   const tick = () => new Promise(resolve => setImmediate(resolve))
@@ -947,6 +953,51 @@ async function folderSuitePanel(options = {}) {
   await tick()
   return { render, tick, calls, soa, base, web, ui, foreign, folder, byText, clickText }
 }
+
+test('侧栏快捷开关可直接切换退出后保持运行，全局配置首位展示开关与降级定位', async () => {
+  // 默认关闭时，侧栏底部直接提供「退出 DSH 后保持运行」开关，不弹降级警告
+  const idle = await folderSuitePanel({
+    background: { mode: 'local', keepRunning: false, message: '未找到独立 Node.js 22' },
+    settingsResolved: { defaults: { nodePath: { status: 'missing', message: '未找到独立 Node.js 22' } } },
+  })
+  assert.doesNotMatch(textContent(idle.render()), /仅本次 DSH 有效/)
+  const sideBarLabel = findElement(idle.render(), node => node.props?.className === 'f10-side-keepbar-label')
+  assert.ok(sideBarLabel)
+  const sideSwitch = findElement(sideBarLabel, node => node.type === 'input' && node.props.role === 'switch')
+  assert.equal(sideSwitch.props.checked, false)
+  sideSwitch.props.onChange({ target: { checked: true } })
+  await idle.tick()
+  assert.deepEqual(idle.calls.settings, { patchDefaults: { keepRunningOnExit: true } })
+
+  // 全局配置弹窗中「运行行为与通用偏好」置顶展示，且缺失提示随开关态切换样式
+  idle.calls.settings = null
+  await idle.clickText('全局配置')
+  const firstCard = findElement(idle.render(), node => typeof node.props?.className === 'string' && node.props.className.includes('f10-cfg-card'))
+  assert.match(textContent(firstCard), /运行行为与通用偏好/)
+  const modalSwitchRow = findElement(idle.render(), node => node.props?.className === 'f10-switch-row')
+  const modalSwitch = findElement(modalSwitchRow, node => node.type === 'input' && node.props.role === 'switch')
+  assert.equal(modalSwitch.props.checked, false)
+  const quietHint = findElement(idle.render(), node => typeof node.props.className === 'string' && node.props.className.includes('f10-env-hint') && textContent(node).includes('如需开启退出后保持运行'))
+  assert.ok(quietHint)
+  assert.doesNotMatch(quietHint.props.className, /f10-env-hint--warn/)
+  modalSwitch.props.onChange({ target: { checked: true } })
+  const warnAfterCheck = findElement(idle.render(), node => typeof node.props.className === 'string' && node.props.className.includes('f10-env-hint--warn') && textContent(node).includes('仅本次 DSH 有效'))
+  assert.match(warnAfterCheck.props.className, /f10-field--full/)
+  const nodeField = findElement(idle.render(), node => node.props['data-env-key'] === 'defaults.nodePath')
+  findElement(nodeField, node => node.type === 'input').props.onChange({ target: { value: process.execPath } })
+  await idle.clickText('保存并生效')
+  assert.deepEqual(idle.calls.settings.defaults, { debugPort: 5005, keepRunningOnExit: true, nodePath: process.execPath })
+  assert.equal(idle.calls.actions.length, 0)
+
+  // 开启保活但缺少独立运行环境时，侧栏底栏显示「仅本次 DSH 有效」并点击直达 nodePath
+  const degraded = await folderSuitePanel({
+    background: { mode: 'local', keepRunning: true, message: '未找到独立 Node.js 22' },
+    settingsResolved: { defaults: { nodePath: { status: 'missing', message: '未找到独立 Node.js 22' } } },
+  })
+  assert.match(textContent(degraded.render()), /仅本次 DSH 有效/)
+  await degraded.clickText('仅本次 DSH 有效')
+  assert.match(findElement(degraded.render(), node => node.props['data-env-key'] === 'defaults.nodePath').props.className, /f10-env-field--focus/)
+})
 
 test('folder dual-tab puts workflow canvas on primary tab, applies recommended edges, saves group settings and triggers start-folder', async () => {
   const { render, calls, soa, base, web, ui, folder, clickText } = await folderSuitePanel()

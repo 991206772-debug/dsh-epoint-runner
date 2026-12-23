@@ -185,8 +185,21 @@ export function withF9Startup(runner, {
     const { app } = node
     // 端口可能比业务接口提前数分钟开放，不能因 runner 进入 running 就缩短等待时间。
     const deadline = Date.now() + timeoutMs
+    let refreshFailures = 0
     while (true) {
       signal.throwIfAborted()
+      if (runner.refresh) {
+        try {
+          await runner.refresh()
+          refreshFailures = 0
+        } catch (error) {
+          signal.throwIfAborted()
+          if (++refreshFailures > 5 || Date.now() >= deadline) throw error
+          await delay(intervalMs, undefined, { signal })
+          continue
+        }
+        signal.throwIfAborted()
+      }
       const state = runner.status(app.directory)
       if (!state.active || state.status === 'failed') throw new Error(app.name + ' 启动失败：' + (state.error || '进程已退出'))
       if (state.status === 'running' && checkInstance(node) && await probe(app, node.probe, signal)) return
@@ -321,11 +334,20 @@ export function withF9Startup(runner, {
     start: (project, opts) => direct('start', project, opts),
     restart: (project, opts) => direct('restart', project, opts),
     hotCompile: (project, opts) => direct('hotCompile', project, opts),
+    clearLogs(directory, target) {
+      if (target !== 'frontend') failures.delete(directory)
+      return runner.clearLogs?.(directory, target)
+    },
     stop(directory) {
       const job = pending.get(directory)
       if (job) cancel(job)
       failures.delete(directory)
       return runner.stop(directory)
+    },
+    cancelPlans() {
+      closed = true
+      for (const job of pending.values()) cancel(job)
+      runner.cancelPlans?.()
     },
     dispose() {
       closed = true

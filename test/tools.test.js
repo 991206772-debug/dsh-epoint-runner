@@ -5,7 +5,9 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { PassThrough } from 'node:stream'
 import test from 'node:test'
-import { apply } from '../index.js'
+import { apply as applyPlugin } from '../index.js'
+
+const apply = (ctx, options) => applyPlugin(ctx, { ...options, runnerFactory: ({ local }) => local })
 import { registerRunnerTools } from '../runtime-tools.js'
 
 function setup(t, { runtime = {}, allowRestart = false, isDebugging = false, portBusy = false } = {}) {
